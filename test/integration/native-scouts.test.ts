@@ -9,6 +9,7 @@ import { MockLlm, type Script } from "../e2e/mock-llm/server.ts";
 import { REPO, runOmp, tool } from "../e2e/scenario.ts";
 import { paddedAdd } from "../fixtures/zero-filled.ts";
 import { until } from "../helpers/harness.ts";
+import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "../helpers/daemon.ts";
 
 const finish = tool("swarm", { action: "finish", summary: "Scout evidence verified." });
 const probe = (action: string) => tool("scouts_probe", { action });
@@ -49,6 +50,7 @@ async function compiled(script: Script, options: {
 	captureMainLedger?: boolean;
 }) {
 	const root = mkdtempSync(join(tmpdir(), "omp-native-scouts-"));
+	const daemonDir = join(root, "daemon");
 	const log = join(root, "scouts.log");
 	const requestMark = join(root, "scout-requested");
 	const mock = new MockLlm(script);
@@ -72,6 +74,7 @@ async function compiled(script: Script, options: {
 				SWARM_SCOUT_REQUEST_MARK: requestMark,
 				XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
 				XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"),
+				...isolatedDaemonEnv(daemonDir),
 			},
 		}, false);
 		let barrierError: unknown;
@@ -107,6 +110,7 @@ async function compiled(script: Script, options: {
 	} finally {
 		options.held?.resolve();
 		mock.stop();
+		await shutdownIsolatedDaemon(daemonDir);
 		rmSync(root, { recursive: true, force: true });
 	}
 }

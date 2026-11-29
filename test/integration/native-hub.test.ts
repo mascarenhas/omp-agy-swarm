@@ -6,9 +6,11 @@ import type { RosterFile } from "../../src/board/types.ts";
 import { type Ctx, type Metrics, readJson } from "../e2e/check.ts";
 import { MockLlm } from "../e2e/mock-llm/server.ts";
 import { REPO, runOmp, tool } from "../e2e/scenario.ts";
+import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "../helpers/daemon.ts";
 
 test("compiled Headless: real CAS and reservations, board wait, stop-gate, terminal fencing and root disposal", async () => {
 	const root = mkdtempSync(join(tmpdir(), "omp-native-hub-"));
+	const daemonDir = join(root, "daemon");
 	const probe = join(root, "hub.log");
 	const mock = new MockLlm({
 		coord: {
@@ -65,6 +67,7 @@ test("compiled Headless: real CAS and reservations, board wait, stop-gate, termi
 				SWARM_TEST_HUB_LOG: probe, HOME: home, OMP_PROFILE: "", PI_PROFILE: "", XDG_CONFIG_HOME: join(home, "config"),
 				PI_CONFIG_DIR: ".omp",
 				XDG_DATA_HOME: join(home, "data"), XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"),
+				...isolatedDaemonEnv(daemonDir),
 			},
 		};
 		const result = await runOmp(ctx, { ...launch, prompt: "start-hub-registry" }, true);
@@ -117,6 +120,7 @@ test("compiled Headless: real CAS and reservations, board wait, stop-gate, termi
 		expect(existsSync(join(ctx.agent, "agents"))).toBe(false);
 	} finally {
 		mock.stop();
+		await shutdownIsolatedDaemon(daemonDir);
 		rmSync(root, { recursive: true, force: true });
 	}
 }, 60_000);

@@ -6,9 +6,11 @@ import type { RosterFile } from "../../src/board/types.ts";
 import { type Ctx, readJson } from "../e2e/check.ts";
 import { MockLlm } from "../e2e/mock-llm/server.ts";
 import { runOmp, tool } from "../e2e/scenario.ts";
+import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "../helpers/daemon.ts";
 
 test("compiled --continue in the same terminal resumes Main, not its most recent worker", async () => {
 	const root = mkdtempSync(join(tmpdir(), "omp-swarm-continue-"));
+	const daemonDir = join(root, "daemon");
 	const mock = new MockLlm({
 		coord: {
 			rules: [
@@ -33,6 +35,7 @@ test("compiled --continue in the same terminal resumes Main, not its most recent
 			HOME: home, OMP_PROFILE: "", PI_PROFILE: "", PI_CONFIG_DIR: ".omp",
 			XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
 			XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"),
+			...isolatedDaemonEnv(daemonDir),
 			// Two headless child processes stand in for two launches in the same Tern PTY.
 			ZELLIJ_SESSION_NAME: "swarm-continue", ZELLIJ_PANE_ID: "17",
 		};
@@ -63,6 +66,7 @@ test("compiled --continue in the same terminal resumes Main, not its most recent
 		expect(readFileSync(workerFile, "utf8")).toBe(workerBefore);
 	} finally {
 		mock.stop();
+		await shutdownIsolatedDaemon(daemonDir);
 		rmSync(root, { recursive: true, force: true });
 	}
 }, 60_000);

@@ -1,6 +1,6 @@
 # omp-agy-swarm
 
-An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.2.1**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
+An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.3.0**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
 
 - **In-process workers, zero persistent agent profiles:** workers run as restricted `createAgentSession` instances registered in omp's global `AgentRegistry`—making live workers inspectable via `/hub`, native transcript focus, and (in tray-capable hosts like Tern) Tray cards without touching `~/.omp/agent/agents/` (worker transcripts stay under `<swarm_dir>/sessions/`).
 - **Full per-worker model and exact reasoning effort control:** inherit the coordinator's model and effort by default, or pin any runnable `provider/id` and exact effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — never `auto`) with live boundary model switching, immediate effort-only switching, and no silent fallback downgrades.
@@ -12,7 +12,7 @@ An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.
 
 ## Installation & Loading
 
-Requires **omp `19.2.1`** (`@oh-my-pi/pi-coding-agent: 19.2.1`), **Bun**, and **git** (for `share`/`branch` workspaces).
+Requires **omp `19.3.0`** (`@oh-my-pi/pi-coding-agent: 19.3.0`), **Bun**, and **git** (for `share`/`branch` workspaces).
 
 ```sh
 # 1. Link a local checkout for persistent use in omp
@@ -59,7 +59,7 @@ omp -p "Read skill://swarm. Add two workers to implement and test feature X, ver
 In headless runs (`print` and `json` modes):
 - `swarm{action:"add"}` and `swarm{action:"status"}` report `mode: "headless"` and `open_board: ""`.
 - The coordinator stays in `swarm_wait` while workers run; premature turn stops while task workers are live or posts/notices are unread are refused by the stop-gate.
-- Coordinator background work is supported: while a headless swarm is active, the plugin leases omp's print wake (`async.printWake = true`) if it is not already enabled, and restores the prior override on completion or close unless a later operator override or clear changed it.
+- Coordinator background work is supported: while a headless swarm is active, the plugin leases omp's print wake (`async.printWake = true`) if it is not already enabled, and restores the prior override on completion or close unless a later operator override or clear changed it (when effective `async.printWake` is `false` at headless startup—for example, persisted `async.printWake: false` without `--wait-async`—omp disables automatic `bash`/`eval` backgrounding at startup and acquiring the lease later does not re-enable it; explicit `async: true` still works).
 - The coordinator finishes via `swarm{action:"finish", summary:"…"}` (or posting `[done] <summary>` with no `@mentions`) and then prints its final answer.
 - Outcomes (`complete`, `complete_with_abandonment`, `quiescent_no_done`, `incomplete`, `coordinator_failed`, `aborted`), swarm-level `spend` (`{ tokens, cost, ceiling, unknown? }`), and per-member token/USD spend (`tokens`/`cost` for the member's own requests, `scout_tokens`/`scout_cost` for its native scouts) are written atomically to `<swarm_dir>/metrics.json`.
 
@@ -97,13 +97,13 @@ Omit unused `effort`, `workspace`, `role`, and `op` fields. If a caller must sen
 ### Role tool sets & permissions
 
 - **Coordinator (main session):** full access to all 4 swarm tools (with main-session approval tiers above) and all main-session tools.
-- **Task worker (`role: "worker"`):** all 4 swarm tools + `OMP_SWARM_WORKER_TOOLS` (default: `read, bash, edit, write, glob, grep, eval, task, todo, web_search, lsp, ast_grep, ast_edit`), intersected with the main session's active tools. Hard-excluded tools (`wait`, `manage_skill`, `new_context`, `yield`, `irc`, `async`, `job`) are always stripped. Task workers get omp-managed background jobs (`async.enabled: true`, following omp's `bash`/`eval` auto-background defaults) and, when `task` is active, native `task` (and eval `agent()`/`workpool()`) restricted by the SDK to the `scout` agent.
+- **Task worker (`role: "worker"`):** all 4 swarm tools + `OMP_SWARM_WORKER_TOOLS` (default: `read, bash, edit, write, glob, grep, eval, task, todo, web_search, lsp, ast_grep, ast_edit`), intersected with the main session's active tools. Hard-excluded tools (`wait`, `manage_skill`, `new_context`, `yield`, `irc`, `async`, `job`) are always stripped. Task workers get omp-managed background jobs (`async.enabled: true`, inheriting the coordinator's effective `bash`/`eval` auto-background settings) and, when `task` is active, native `task` (and eval `agent()`/`workpool()`) restricted by the SDK to the `scout` agent.
 - **Narrator (`role: "narrator"`):** `read_board`, `swarm_wait`, plus `read, write, edit, bash, glob, grep` (intersected with active tools). Has no `post_message`, no `swarm` tool, cannot spawn subagents, and has async/auto-backgrounding disabled.
 - **Monitor (`role: "monitor"`):** `read_board`, `swarm_wait`, `post_message` only (no `swarm`, no filesystem/shell/cron tools, cannot spawn subagents, and has async/auto-backgrounding disabled).
 
 ### Worker background jobs, scouts & liveness
 
-- **Managed background jobs:** task workers (`role: "worker"`) share a per-swarm `AsyncJobManager` (`async.enabled: true`, inheriting omp's `bash`/`eval` auto-background defaults). Long or noisy commands should run in the background (`bash` with `async: true`) rather than blocking, since 10 minutes without activity while `working` trips the stuck check. Background jobs share the worker's working copy/worktree while it edits.
+- **Managed background jobs:** task workers (`role: "worker"`) share a per-swarm `AsyncJobManager` (`async.enabled: true`, inheriting the coordinator's effective `bash`/`eval` auto-background settings; if headless startup had `async.printWake: false`, omp disables automatic backgrounding while explicit `async: true` still works). Long or noisy commands should run in the background (`bash` with `async: true`) rather than blocking, since 10 minutes without activity while `working` trips the stuck check. Background jobs share the worker's working copy/worktree while it edits.
 - **Parking & wakeups:** when a worker ends its turn awaiting a native wake source (`agent_pause{awaiting: true}`), it becomes `waiting` (`detail: "waiting on background work"` — idle on the board, still live, not flagged stuck, and not prematurely nudged). Both job results and directed board posts wake it. Calling untimed `swarm_wait{}` while jobs run shows `detail: "in swarm_wait, with background work"` and returns `woke: "job"` when omp has background work ready to deliver next; do not poll.
 - **Mid-turn delivery:** posts addressing a busy member (`@name`, group prefix, `@all`, or a subscribed `@#channel`) and its targeted notices arrive at the next tool-batch or stop boundary (starting another model turn in the same run) through omp's aside queue (the same channel as native IRC). Foreground tools are not interrupted, though omp's native interruptible waits can be; unaddressed chatter still waits for the next normal `read_board` or wake. A single long blocking tool call delays delivery until it returns (managed background jobs keep boundaries frequent). Applies to eligible working workers, narrator, monitor, and TUI/RPC coordinators (headless coordinator stop-gate behavior is unchanged). After an assistant error (workers or interactive/RPC coordinator), one aside already queued in the host may resume the same native run, but no further pushed asides are sent until the run settles or omp's native auto-retry succeeds (`auto_retry_end` with `success: true`; an exhausted retry does not lift the fence—including while paused on background work, where wakes stay blocked until that work finishes—and same-ID `/clear` or same-file `/resume` resets the latch). At most one pushed page is in flight per member and can coexist with an explicit `read_board`; receiving a mid-turn aside does not reset the stuck clock or nudge cycle, and switch, non-coordinator spend, kill, and finish fences apply before dispatch (an eligible TUI/RPC coordinator keeps receiving reporting wakes whether idle or streaming; `finish{abandon:true}` also detaches task workers with a queued mid-turn wake).
 - **Owner-scoped job control (`proc://`):** workers inspect and cancel only their own jobs via native `proc://` (`read proc://`, `read proc://<id>`, `write proc://<id>/kill` with empty content). There is no `job` tool, and worker jobs do not appear in Main's jobs sheet.
@@ -308,7 +308,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs the deterministic suites (ty
 
 ## Known Limits & Platform Notes
 
-- **omp `19.2.1` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.2.1`; loading under another host version logs a warning on stderr.
+- **omp `19.3.0` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.3.0`; loading under another host version logs a warning on stderr.
 - **Linux `/proc/self/fd` file containment:** `safeRead` (`src/ui/view-files.ts`) verifies opened regular-file descriptors via `/proc/self/fd/<fd>` after `O_NOFOLLOW` open so symlink swaps cannot escape `<swarm_dir>` or `OMP_SWARM_UI_ROOTS`. On non-Linux platforms this check fails closed (`unverifiable`), so `plan.json`, `view.json`, `view.html`, `/api/frame`, and `/api/file` reads are refused.
 - **Explicit revival after restart:** after a process restart, non-killed members attach in `stopped` state and previous background jobs are not resumed. Board posts never auto-revive unattended agents; the coordinator must invoke `swarm{action:"revive"}` (exec-tier) to restart them and replay owed posts.
 - **Private package & vendored frontend:** `web/vendor/` holds verbatim copies of Antigravity's swarm board frontend (`NOTICE.md`). `test/unit/static.test.ts` enforces both SHA-256 integrity and `"private": true` in `package.json`.
