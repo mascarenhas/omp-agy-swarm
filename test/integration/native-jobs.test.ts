@@ -6,16 +6,20 @@ import { type Ctx, metrics, roster } from "../e2e/check.ts";
 import { MockLlm, type Script } from "../e2e/mock-llm/server.ts";
 import { REPO, runOmp, type RunSpec, tool } from "../e2e/scenario.ts";
 import { until } from "../helpers/harness.ts";
+import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "../helpers/daemon.ts";
+
+const PRINT_WAKE_OFF = "async:\n  printWake: false\n";
 
 async function probe(script: Script, run: Partial<RunSpec> = {}, prepare?: (cwd: string) => void, config = "", drive?: (c: Ctx) => Promise<void>) {
 	const root = mkdtempSync(join(tmpdir(), "omp-native-jobs-"));
+	const daemonDir = join(root, "daemon");
 	const log = join(root, "probe.log");
 	const mock = new MockLlm(script);
 	const c: Ctx = { id: "jobs", T: root, repo: join(root, "work"), swarm: join(root, "swarm"), agent: join(root, "agent"), sessions: join(root, "sessions"), mock, runs: [] };
 	try {
 		const home = join(root, "home");
 		for (const dir of [c.repo, c.agent, home]) mkdirSync(dir);
-		writeFileSync(join(c.agent, "config.yml"), `async:\n  printWake: false\n${config}`);
+		writeFileSync(join(c.agent, "config.yml"), config);
 		prepare?.(c.repo);
 		mock.start();
 		const running = runOmp(c, {
@@ -25,7 +29,8 @@ async function probe(script: Script, run: Partial<RunSpec> = {}, prepare?: (cwd:
 			env: {
 				SWARM_JOBS_LOG: log, HOME: home, PI_CONFIG_DIR: ".omp", OMP_PROFILE: "", PI_PROFILE: "",
 				XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
-				XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"), ...run.env,
+				XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"),
+				...isolatedDaemonEnv(daemonDir), ...run.env,
 			},
 		}, false);
 		try { await drive?.(c); } catch (err) {
@@ -40,6 +45,7 @@ async function probe(script: Script, run: Partial<RunSpec> = {}, prepare?: (cwd:
 			requests: mock.requests(), config: readFileSync(join(c.agent, "config.yml"), "utf8") };
 	} finally {
 		mock.stop();
+		await shutdownIsolatedDaemon(daemonDir);
 		rmSync(root, { recursive: true, force: true });
 	}
 }
@@ -157,14 +163,23 @@ for (const mode of ["print", "json", "cli-wait"] as const) {
 				],
 			},
 		}, { args: mode === "json" ? ["--mode", "json"] : mode === "cli-wait" ? ["--wait-async"] : [],
-			env: mode === "json" ? { SWARM_JOBS_PRIOR_OVERRIDE: "false" } : undefined });
+			env: mode === "json" ? { SWARM_JOBS_PRIOR_OVERRIDE: "false" } : undefined }, undefined, PRINT_WAKE_OFF);
 		expect(rows.filter(r => r.stage === "main-result"), diagnostic).toHaveLength(1);
 		expect(rows.filter(r => r.stage === "gate-reminder")).toHaveLength(0);
 		expect(rows.find(r => r.stage === "main-paused")).toMatchObject({ effective: true });
+		const expected = mode === "print"
+			? { effective: false, override: undefined }
+			: mode === "json"
+				? { effective: false, override: false }
+				: { effective: true, override: true };
 		const start = rows.find(r => r.stage === "start");
 		const end = rows.find(r => r.stage === "shutdown");
-		expect(end?.effective, diagnostic).toBe(start?.effective);
-		expect(end?.override).toBe(start?.override);
+		expect(start, diagnostic).toBeDefined();
+		expect(end, diagnostic).toBeDefined();
+		expect(start?.effective, diagnostic).toBe(expected.effective);
+		expect(start?.override, diagnostic).toBe(expected.override);
+		expect(end?.effective, diagnostic).toBe(expected.effective);
+		expect(end?.override, diagnostic).toBe(expected.override);
 		expect(outcome).toBe("complete");
 		expect(config).toContain("printWake: false");
 	}, 60_000);
@@ -197,7 +212,7 @@ test("compiled stock print without a swarm does not acquire the print-wake lease
 			{ when: "^user:.*start-native-jobs$", reply: { tools: [tool("jobs_probe", { action: "hold" })] } },
 			{ when: "^tool: JOBS-PROBE-hold", reply: { text: "Stock behaviour" } },
 		] },
-	});
+	}, {}, undefined, PRINT_WAKE_OFF);
 	expect(rows.find(r => r.stage === "main-paused"), diagnostic).toMatchObject({ effective: false });
 	expect(rows.filter(r => r.stage === "main-result")).toHaveLength(0);
 	expect(outcome).toBeUndefined();
@@ -209,7 +224,7 @@ test("compiled print restores its lease when the active swarm exits without fini
 			{ when: "^user:.*start-native-jobs$", reply: { tools: [tool("swarm", { action: "title", title: "No completion marker" })] } },
 			{ when: '"title":"No completion marker"', reply: { text: "Quiescent" } },
 		] },
-	});
+	}, {}, undefined, PRINT_WAKE_OFF);
 	expect(rows.find(r => r.stage === "session-stop"), diagnostic).toMatchObject({ effective: true, override: true });
 	const shutdown = rows.find(r => r.stage === "shutdown");
 	expect(shutdown).toMatchObject({ effective: false });

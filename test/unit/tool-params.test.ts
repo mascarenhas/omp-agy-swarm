@@ -131,7 +131,7 @@ const fields: Record<Tool, Record<string, string>> = {
 	swarm_wait: { since: "integer", mentions_only: "boolean", timeout_seconds: "integer" },
 };
 
-test("main and member schemas survive Claude CCA, Cursor and Antigravity CLI conversion", async () => {
+test("main and member schemas survive Google, Cursor and Antigravity CLI conversion", async () => {
 	const h = new Harness();
 	try {
 		expect((await h.swarm({ action: "add", name: "probe", brief: "probe schemas" })).isError).toBeUndefined();
@@ -142,21 +142,20 @@ test("main and member schemas survive Claude CCA, Cursor and Antigravity CLI con
 			boundCwd: () => h.binding.cwd, runtime: () => h.rt, ensure: () => h.rt, refusal: () => undefined,
 		});
 		const memberTools = makeMemberTools(h.rt, member, member.gen, { schemas, caps: h.deps.caps, binding: () => h.binding });
-		const claude = { compat: { ccaLegacyParametersSchema: true } } as Parameters<typeof convertGoogleTools>[1];
 		for (const tools of [mainTools, memberTools]) {
-			const cca = convertGoogleTools(tools, claude)?.[0]?.functionDeclarations ?? [];
+			const google = convertGoogleTools(tools)?.[0]?.functionDeclarations ?? [];
 			const cursor = buildMcpToolDefinitions(tools, true);
 			// Antigravity CLI advertises this schema over MCP and validates incoming args
 			// against it before handing the call to the host's argument normalizer.
 			const agy = new Map(tools.map(tool => [tool.name, normalizeSchemaForMCP(toolWireSchema(tool))]));
-			expect(cca.map(tool => tool.name)).toEqual(Object.keys(fields));
+			expect(google.map(tool => tool.name)).toEqual(Object.keys(fields));
 			expect(cursor.map(tool => tool.name)).toEqual(Object.keys(fields));
 			expect([...agy.keys()]).toEqual(Object.keys(fields));
 			for (const name of Object.keys(fields) as Tool[]) {
 				const encoded = cursor.find(tool => tool.name === name)?.inputSchema;
-				const ccaParams = cca.find(tool => tool.name === name)?.parameters;
+				const googleParams = google.find(tool => tool.name === name)?.parametersJsonSchema;
 				const cursorParams = encoded && decodeJsonValue(encoded);
-				for (const raw of [ccaParams, cursorParams, agy.get(name)]) {
+				for (const raw of [googleParams, cursorParams, agy.get(name)]) {
 					const schema = raw as { type: string; required?: string[]; properties: Record<string, { type: string | string[]; enum?: string[] }> };
 					expect(schema.type).toBe("object");
 					expect(schema.required ?? []).toEqual(name === "swarm" ? ["action"] : name === "post_message" ? ["text"] : []);

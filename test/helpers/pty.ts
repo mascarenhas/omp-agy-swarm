@@ -8,9 +8,11 @@ import { join } from "node:path";
 import { encodeTspJson, parseTspApc, TspChunkReader, type TspHelloReply } from "@oh-my-pi/pi-tui/native/apc";
 import { TSP_APC_ID, TSP_KINDS, TSP_VERSION, type TspClose, type TspEvent, type TspFrame, type TspKind, type TspNode, type TspOpen } from "@oh-my-pi/pi-wire";
 import { resolveOmpBin, stripNodeModulesBins } from "../../scripts/omp-bin.ts";
+import { raceTimeout } from "../../src/env.ts";
 import { listeningSockets } from "../e2e/check.ts";
 import { MockLlm, type Script } from "../e2e/mock-llm/server.ts";
 import { REPO } from "./harness.ts";
+import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "./daemon.ts";
 
 const PROVIDER = join(REPO, "test", "e2e", "mock-llm", "provider.ts");
 const TSP_PREFIX = `\x1b_${TSP_APC_ID};`;
@@ -207,6 +209,7 @@ export class PtyOmp {
 	readonly root: string;
 	readonly swarm: string;
 	readonly #mock: MockLlm | undefined;
+	readonly #daemonDir: string | undefined;
 	readonly resumeFile: string | undefined;
 	readonly debugSocket: string | undefined;
 	readonly native: NativePeer | undefined;
@@ -230,11 +233,12 @@ export class PtyOmp {
 			// No first-run wizard, splash or update check in the isolated agent dir; fast retries.
 			writeFileSync(
 				join(agent, "config.yml"),
-				"startup:\n  setupWizard: false\n  showSplash: false\n  checkUpdate: false\nretry:\n  maxRetries: 1\n  baseDelayMs: 20\n",
+				"startup:\n  setupWizard: false\n  showSplash: false\n  checkUpdate: false\ncomposer:\n  predictions: false\nretry:\n  maxRetries: 1\n  baseDelayMs: 20\n",
 			);
 		}
 		this.swarm = join(this.root, "swarm");
 		const home = join(this.root, "home");
+		const daemonDir = launch ? undefined : join(this.root, "daemon");
 		if (!launch) mkdirSync(home);
 		const native = typeof persist === "object" ? persist : undefined;
 		const cliArgs: string[] = persist === true || native?.id ? [] : ["--no-session"];
@@ -270,8 +274,11 @@ export class PtyOmp {
 			XDG_STATE_HOME: join(home, "state"),
 			XDG_CACHE_HOME: join(home, "cache"),
 			OMP_SWARM_DIR: this.swarm,
+			...isolatedDaemonEnv(daemonDir!),
 			...env,
 		};
+		this.#daemonDir = daemonDir && childEnv.OMP_DAEMON_DIR === daemonDir ? daemonDir : undefined;
+		for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
 		if (persist === true || native?.id) delete childEnv.OMP_SWARM_DIR;
 		if (!launch) {
 			delete childEnv.TMUX;
@@ -404,16 +411,39 @@ export class PtyOmp {
 	}
 
 	async close(): Promise<void> {
-		try {
-			this.proc.kill("SIGTERM");
-		} catch {}
-		await Promise.race([this.proc.exited, Bun.sleep(3000)]);
-		try {
-			this.proc.kill("SIGKILL");
-		} catch {}
+		let exitError: Error | undefined;
+		if (this.proc.exitCode === null && this.proc.signalCode === null) {
+			let termErr: unknown;
+			try {
+				this.proc.kill("SIGTERM");
+			} catch (err) {
+				termErr = err;
+			}
+			const first = await raceTimeout(this.proc.exited, 3_000, "timeout" as const);
+			if (first === "timeout" && this.proc.exitCode === null && this.proc.signalCode === null) {
+				let killErr: unknown;
+				try {
+					this.proc.kill("SIGKILL");
+				} catch (err) {
+					killErr = err;
+				}
+				const second = await raceTimeout(this.proc.exited, 3_000, "timeout" as const);
+				if (second === "timeout" && this.proc.exitCode === null && this.proc.signalCode === null) {
+					const cause = killErr ?? termErr;
+					exitError = new Error(
+						`PTY process ${this.proc.pid} did not exit after SIGKILL${cause ? ` (${cause})` : ""}; preserving ${this.root}`,
+					);
+				}
+			}
+		}
+		if (exitError) {
+			this.#mock?.stop();
+			throw exitError;
+		}
 		this.proc.terminal?.close();
 		if (this.#mock) {
 			this.#mock.stop();
+			if (this.#daemonDir) await shutdownIsolatedDaemon(this.#daemonDir);
 			if (process.env.PTY_KEEP) writeFileSync(join(this.root, "raw.txt"), this.#raw);
 			else rmSync(this.root, { recursive: true, force: true });
 		}

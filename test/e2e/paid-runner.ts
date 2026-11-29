@@ -7,6 +7,7 @@ import { APP_NAME, getActiveProfile, getAgentDbPath, getAgentDir, getProfileRoot
 import { resolveOmpBin, stripNodeModulesBins } from "../../scripts/omp-bin.ts";
 import { SUPPORTED_HOST } from "../../src/env.ts";
 import { PtyOmp } from "../helpers/pty.ts";
+import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "../helpers/daemon.ts";
 import { Checks, metrics, treeHash } from "./check.ts";
 import { MockLlm, type Script } from "./mock-llm/server.ts";
 import { COORDINATOR, EFFORT, OBSERVER, type PaidScenario, SCOUT_PROVIDERS } from "./paid-contract.ts";
@@ -122,11 +123,15 @@ export async function runPaidCase(s: PaidScenario, options: CaseOptions): Promis
 	delete env.PI_SESSION_ID;
 	delete env.PI_TOOL_CALL_ID;
 	let agentDir = getAgentDir();
+	let daemonDir: string | undefined;
 	if (loopback) {
 		const home = join(T, "home");
+		daemonDir = join(T, "daemon");
 		agentDir = s.pty ? join(home, ".omp", "agent") : join(T, "agent");
 		Object.assign(env, { HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
-			XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"), PI_CONFIG_DIR: ".omp" });
+			XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"), PI_CONFIG_DIR: ".omp",
+			...isolatedDaemonEnv(daemonDir) });
+		delete env.OMP_DAEMON_TCP;
 		if (!s.pty) env.PI_CODING_AGENT_DIR = agentDir;
 		delete env.OMP_PROFILE;
 		delete env.PI_PROFILE;
@@ -140,6 +145,11 @@ export async function runPaidCase(s: PaidScenario, options: CaseOptions): Promis
 		delete env.OMP_SWARM_DIR;
 		delete env.PI_SESSION_ORIGIN;
 		env.XDG_STATE_HOME = stateHome;
+		if (!daemonDir) {
+			daemonDir = join(T, "daemon");
+			Object.assign(env, isolatedDaemonEnv(daemonDir));
+			delete env.OMP_DAEMON_TCP;
+		}
 	}
 	const config = join(T, "config.yml");
 	const approved = loopback ? ["mock"] : [...PAID_PROVIDERS, ...(s.mock ? ["mock"] : [])];
@@ -155,6 +165,7 @@ export async function runPaidCase(s: PaidScenario, options: CaseOptions): Promis
 	let killed: string | undefined;
 	let profileTrees: ProfileSnapshot[] = [];
 	let profileProblem: string | undefined;
+	let teardownProblem: string | undefined;
 	try {
 		if (seconds <= 0) throw new Error("suite has insufficient time to leave its shutdown margin");
 		if (s.pty) {
@@ -229,9 +240,15 @@ export async function runPaidCase(s: PaidScenario, options: CaseOptions): Promis
 		clearTimeout(timer);
 		clearTimeout(grace);
 		clearInterval(watch);
-		if (tty) await tty.close();
-		else if (child && child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await child.exited; }
-		mock?.stop();
+		try {
+			if (tty) await tty.close();
+			else if (child && child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await child.exited; }
+			if (daemonDir) await shutdownIsolatedDaemon(daemonDir, { ompBin: omp });
+		} catch (err) {
+			teardownProblem = `isolated teardown: ${err}`;
+		} finally {
+			mock?.stop();
+		}
 		try {
 			for (const tree of profileTrees) tree.after = treeHash(join(agentDir, tree.kind));
 			if (profileTrees.some(tree => tree.before !== tree.after)) profileProblem = "active profile agents/ or managed-skills/ changed; stop and check for concurrent maintenance";
@@ -247,6 +264,7 @@ export async function runPaidCase(s: PaidScenario, options: CaseOptions): Promis
 		writeFileSync(join(T, "stderr.txt"), c.stderr);
 	}
 	if (killed) k.failures.push(killed);
+	if (teardownProblem) k.failures.push(teardownProblem);
 	if (profileProblem) k.failures.push(profileProblem);
 	k.eq(c.code, 0, "omp process exit code");
 	const outcome = metrics(c)?.outcome?.value;
@@ -267,7 +285,7 @@ export async function runPaidCase(s: PaidScenario, options: CaseOptions): Promis
 	} catch (err) { k.failures.push(`checks: ${err}`); }
 	writeFileSync(join(T, "result.json"), `${JSON.stringify({ scenario: s.id, cap, model, effort: EFFORT, ...measured, swarm: c.swarm,
 		exitCode: c.code, profiles: { agentDir, trees: profileTrees }, failures: k.failures }, null, 2)}\n`);
-	return { c, k, cost: measured.cost, unsound: profileProblem ?? measured.unknown };
+	return { c, k, cost: measured.cost, unsound: teardownProblem ?? profileProblem ?? measured.unknown };
 }
 
 export async function runPaid(ids: string[], list: PaidScenario[]): Promise<number> {

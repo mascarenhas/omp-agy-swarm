@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveOmpBin } from "../../scripts/omp-bin.ts";
+import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "../helpers/daemon.ts";
 import { Checks, type Ctx, treeHash } from "./check.ts";
 import { MockLlm } from "./mock-llm/server.ts";
 import { planPaid, runPaid } from "./paid-runner.ts";
@@ -30,6 +31,7 @@ function fixtureRepo(repo: string): void {
 
 async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-swarm-e2e-${s.id}-`));
+	const daemonDir = join(T, "daemon");
 	const c: Ctx = {
 		id: s.id,
 		T,
@@ -54,7 +56,7 @@ async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; m
 		for (const run of s.runs) {
 			if (run.script) c.mock.setScript(run.script(c));
 			run.before?.(c);
-			const r = await runOmp(c, run, !!s.noSwarmDirEnv);
+			const r = await runOmp(c, { ...run, env: { ...isolatedDaemonEnv(daemonDir), ...run.env } }, !!s.noSwarmDirEnv);
 			c.runs.push(r);
 			k.ok(r.code !== null, `run ${c.runs.length}: the process did not exit`);
 			k.eq(r.listeners, 0, `run ${c.runs.length}: listening sockets in omp`);
@@ -66,6 +68,11 @@ async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; m
 		k.failures.push(`harness error: ${(err as Error).stack ?? err}`);
 	} finally {
 		c.mock.stop();
+		try {
+			await shutdownIsolatedDaemon(daemonDir);
+		} catch (err) {
+			k.failures.push(`daemon cleanup: ${(err as Error).message ?? err}`);
+		}
 	}
 	const ms = performance.now() - t0;
 	if (k.failures.length) {
