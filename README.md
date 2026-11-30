@@ -1,8 +1,8 @@
 # omp-agy-swarm
 
-An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.3.0**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
+An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.4.0**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
 
-- **In-process workers, zero persistent agent profiles:** workers run as restricted `createAgentSession` instances registered in omp's global `AgentRegistry`—making live workers inspectable via `/hub`, native transcript focus, and (in tray-capable hosts like Tern) Tray cards without touching `~/.omp/agent/agents/` (worker transcripts stay under `<swarm_dir>/sessions/`).
+- **In-process workers, zero persistent agent profiles:** workers run as restricted `createAgentSession` instances registered in omp's global `AgentRegistry`—making live workers inspectable via Agent Hub (`/hub` in terminals, `Ctrl+S` in Tern), native transcript focus, and (in tray-capable hosts like Tern) Tray cards and Fleet Tape (`/hub`) without touching `~/.omp/agent/agents/` (worker transcripts stay under `<swarm_dir>/sessions/`).
 - **Full per-worker model and exact reasoning effort control:** inherit the coordinator's model and effort by default, or pin any runnable `provider/id` and exact effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — never `auto`) with live boundary model switching, immediate effort-only switching, and no silent fallback downgrades.
 - **Native Tern & ANSI TUI (`/swarm`) + opt-in local web board (`/swarm-ui`):** `/swarm` provides four read-only, keyboard-driven views (Overview, Board, Members, Transcript) plus a live status widget under the editor with **zero open network ports**—rendering natively with pointer support on terminals that negotiate TSP (such as Tern) and falling back to ANSI where TSP is not negotiated (plain terminals and ordinary SSH). `/swarm-ui` starts a separate optional read-only loopback web board only when explicitly requested.
 - **First-class headless (`omp -p`) execution:** stop-gate, stall/quiescence detection, spend ceilings, monotonic deadlines, and durable `metrics.json` outcomes.
@@ -12,7 +12,7 @@ An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.
 
 ## Installation & Loading
 
-Requires **omp `19.3.0`** (`@oh-my-pi/pi-coding-agent: 19.3.0`), **Bun**, and **git** (for `share`/`branch` workspaces).
+Requires **omp `19.4.0`** (`@oh-my-pi/pi-coding-agent: 19.4.0`), **Bun**, and **git** (for `share`/`branch` workspaces).
 
 ```sh
 # 1. Link a local checkout for persistent use in omp
@@ -44,7 +44,7 @@ Read skill://swarm and split the parser rewrite across two authors (lexer and pa
 
 - A status widget appears below the editor (ANSI: `swarm · <title> · ●2 ○1 · #12 · /swarm`; native TSP: wrapping text with word counts such as `2 working · 1 waiting`).
 - Run `/swarm` at any time to open the full-screen terminal board (or `/swarm board`, `/swarm members`, `/swarm transcript <name>`).
-- Open omp's **Agent Hub** (`/hub` → `1` Agents → select → `Enter`)—or click a **Tern Tray** card in a tray-capable host—to focus a live member's native omp transcript.
+- Open omp's **Agent Hub** (`/hub` → `1` Agents in a terminal, or `Ctrl+S` in Tern where `/hub` opens the Fleet Tape) → select → `Enter`—or click a **Tern Tray** card in a tray-capable host—to focus a live member's native omp transcript.
 - Optionally run `/swarm-ui start` to start the read-only loopback web board: in TUI the status widget immediately shows `http://127.0.0.1:<port>/` (even mid-turn; native wraps the full URL, while ANSI clips it only if the URL alone exceeds the terminal width), and a copyable transcript notice appears immediately when idle or when the active run ends (a brief toast is also sent, though it may not appear when idle—notably in Tern—and neither display depends on it).
 - Send a direct message to any live swarm participant right from the main composer with `@<handle> <message>` (e.g. `@parser focus on the edge cases`): the plugin intercepts it before dispatch and steers that participant directly without waking the coordinator or posting to the board.
 
@@ -133,7 +133,7 @@ Binds no network ports, is strictly read-only (nothing in `/swarm` moves any age
   - **1 Overview:** goal and outcome work threads, attention items, recent flagged screenshot captions (up to 8), and jump actions to the selected member or board post (Overview/header file info refreshes every 2 s; in native mode, timed waits format the saved deadline in the host locale without reading `Date.now()`).
   - **2 Board:** in native mode, selected post detail above the feed (with expand/collapse and sender link), filter toolbar, bounded 50-post feed with unread divider (leaving follow keeps the current window and slides at its edges; Older/Newer page explicitly), plus focused search (`/`) and `#seq` jump inputs in the page; in ANSI mode, visible post blocks lay out by available rows and expose filters via keys and the status line.
   - **3 Members:** grouped roster (coordinator, task workers/groups/helpers, narrator/monitor) with killed toggle (`K`), selected member facts, and **View transcript** (`Enter` / `t` in native; `t` in ANSI).
-  - **4 Transcript:** read-only conversation history for live and historical members (newest-first, content-budgeted right after the member line in native, with paging moving the window; search typing/`Esc` keep your place), plus member cycling and follow. To watch a live worker in omp's native transcript instead: close `/swarm`, open `/hub`, press `1`, select the displayed registry ID (e.g., `swarm~parser`), and press `Enter`—or click its Tern Tray card (stopped, killed, and coordinator entries show no live-focus hint).
+  - **4 Transcript:** read-only conversation history for live and historical members (newest-first, content-budgeted right after the member line in native, with paging moving the window; search typing/`Esc` keep your place), plus member cycling and follow. To watch a live worker in omp's native transcript instead: close `/swarm`, open Agent Hub (`/hub` → `1` in terminals, or `Ctrl+S` in Tern where `/hub` opens the Fleet Tape), select the displayed registry ID (e.g., `swarm~parser`), and press `Enter`—or click its Tern Tray card (stopped, killed, and coordinator entries show no live-focus hint).
 
 ```text
 /swarm [overview | board | members | transcript [name]]
@@ -157,11 +157,11 @@ In `rpc` mode, `/swarm` prints a compact text summary notification.
 | **4 Transcript** | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` | Page backwards/forwards across the full conversation branch |
 | | `f`, `[` / `]`, `/`, `Esc` | Toggle follow, cycle member, search loaded items, go back |
 
-### Native omp Agent Hub & Tern Tray (`/hub`)
+### Native omp Agent Hub, Tern Tray & Fleet Tape (`/hub`, `Ctrl+S`)
 
-Live workers (including `narrator` and `monitor`) register in omp's global `AgentRegistry` without writing any agent profiles (`~/.omp/agent/agents/` is never touched). In interactive sessions, they appear in `/hub` (subject to the persisted-root filter below) and in Tray on tray-capable native hosts such as Tern with agent display enabled (which may group settled members).
+Live workers (including `narrator` and `monitor`) register in omp's global `AgentRegistry` without writing any agent profiles (`~/.omp/agent/agents/` is never touched). In interactive sessions, they appear in Agent Hub (`/hub` in plain terminals, `Ctrl+S` everywhere; subject to the persisted-root filter below), and in Tray and Fleet Tape (`/hub`) on tray-capable native hosts such as Tern with agent display enabled (which may group settled members).
 
-- **Native transcript focus & input:** open `/hub` → `1` (Agents) → select a member → `Enter` (or click its Tray card) to view the worker's live native omp transcript (`Esc` returns to Main when the composer is empty; otherwise it clears the draft first). Submitting sends live human input to the focused worker—steering an active run or starting an idle one.
+- **Native transcript focus & input:** open Agent Hub (`/hub` → `1` Agents in a terminal, or `Ctrl+S` directly on Agents in Tern) → select a member → `Enter` (or click its Tray card) to view the worker's live native omp transcript (`Esc` returns to Main when the composer is empty; otherwise it clears the draft first). Submitting sends live human input to the focused worker—steering an active run or starting an idle one.
 - **Direct participant steering (`@<handle> <message>`):** from the main composer (TUI or RPC), starting a message with `@<handle> <message>` (or `@<handle>:` / `@<handle>,` — and optional attached images) for an existing non-coordinator participant intercepts the input before it reaches the coordinator and steers that participant's session directly (interrupting a parked `swarm_wait`, steering an active run, or starting a turn when idle) without posting to the shared board. Unrecognized handles (including `@file` mentions) and `@coordinator` pass through to the coordinator untouched.
 - **Live activity:** Tray cards and Hub rows show live tool/activity updates; a worker parked in `swarm_wait` shows `waiting on board`.
 - **Registry IDs:** new allocations and collision fallbacks use `swarm~<name>` (adding `~2`, `~3`, … only on collision), persisted in `members.json` and preferred on `revive` (an available persisted legacy ID is reused verbatim). The assigned ID is shown in Tray and Hub and returned as `agent_id` in `swarm{action:"add"}` and `swarm{action:"status"}` results.
@@ -308,7 +308,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs the deterministic suites (ty
 
 ## Known Limits & Platform Notes
 
-- **omp `19.3.0` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.3.0`; loading under another host version logs a warning on stderr.
+- **omp `19.4.0` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.4.0`; loading under another host version logs a warning on stderr.
 - **Linux `/proc/self/fd` file containment:** `safeRead` (`src/ui/view-files.ts`) verifies opened regular-file descriptors via `/proc/self/fd/<fd>` after `O_NOFOLLOW` open so symlink swaps cannot escape `<swarm_dir>` or `OMP_SWARM_UI_ROOTS`. On non-Linux platforms this check fails closed (`unverifiable`), so `plan.json`, `view.json`, `view.html`, `/api/frame`, and `/api/file` reads are refused.
 - **Explicit revival after restart:** after a process restart, non-killed members attach in `stopped` state and previous background jobs are not resumed. Board posts never auto-revive unattended agents; the coordinator must invoke `swarm{action:"revive"}` (exec-tier) to restart them and replay owed posts.
 - **Private package & vendored frontend:** `web/vendor/` holds verbatim copies of Antigravity's swarm board frontend (`NOTICE.md`). `test/unit/static.test.ts` enforces both SHA-256 integrity and `"private": true` in `package.json`.

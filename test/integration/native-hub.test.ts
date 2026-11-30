@@ -89,7 +89,7 @@ test("compiled Headless: real CAS and reservations, board wait, stop-gate, termi
 		expect(row("host-park")).toMatchObject({ noRef: true, disposed: true });
 		expect(row("direct-dispose")).toMatchObject({ noRef: true, error: "injected transcript close failure", closeCalls: 2, sameConversation: true, sameFile: true, baseUnchanged: true });
 		expect(row("external-unregister")).toMatchObject({
-			removed: true, before: "active", observer: "aborted", noRef: true, sameProgress: true, lifecycleFrames: ["aborted"],
+			removed: true, before: "active", observer: "aborted", noRef: true, progressFrames: [], keptPriorProgress: true, lifecycleFrames: ["aborted"],
 		});
 		expect(row("explicit-kill")).toMatchObject({
 			noRef: true, cannotRefocus: true, disposed: true, sameConversation: true, explicitOrder: ["abort finished", "dispose started"],
