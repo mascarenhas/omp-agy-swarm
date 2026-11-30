@@ -447,7 +447,7 @@ test("native Transcript pages and searches without ANSI render, follows source e
 	let tr = page(o);
 	expect(json(tr.body)).toContain("TAIL-UNIQUE");
 	expect(json(tr.body)).toContain("swarm~parser~2");
-	expect(json(tr.body)).toContain("(Agents), select ");
+	expect(json(tr.body)).toContain("(Agent Hub), select ");
 	expect(json(tr.body)).not.toContain("FIRST-UNIQUE");
 	assertTree(tr.body);
 	const entryKeys = () => entries(tr.body).flatMap(e => e.node.key?.startsWith("entry:") ? [e.node.key] : []);

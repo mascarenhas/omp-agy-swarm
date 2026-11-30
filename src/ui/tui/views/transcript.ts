@@ -328,9 +328,9 @@ export class TranscriptView implements View {
 		]));
 		out.push(tools);
 		if (live && member.liveAgentId && member.role !== "coordinator") out.push(text("live-focus", [
-			span("For omp’s live transcript: close "), span("/swarm", "key"), span(", open "), span("/hub", "key"),
-			span(", press "), span("1", "key"), span(" (Agents), select "), span(member.liveAgentId, "mono strong"),
-			span(", press "), span("Enter", "key"), span(". Or select its Tern Tray card."),
+			span("For omp’s live transcript: close "), span("/swarm", "key"), span(", press "), span("Ctrl+S", "key"),
+			span(" (Agent Hub), select "), span(member.liveAgentId, "mono strong"),
+			span(", press "), span("Enter", "key"), span(" — or select its Tern Tray card ("), span("/hub", "key"), span(" opens Fleet Tape)."),
 		]));
 		return out;
 	}

@@ -6,7 +6,7 @@ import { HistoryProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { sessionFileBelongsToRoot } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import { SessionObserverRegistry, TASK_SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecyclePayload } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { SessionObserverRegistry, TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL, type SubagentLifecyclePayload, type SubagentProgressPayload } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { z } from "@oh-my-pi/omptype/zod";
 import { CoordinatorBinding } from "../../src/runtime/coordinator.ts";
@@ -142,9 +142,14 @@ export default function hubProbe(pi: ExtensionAPI): void {
 				const before = current?.status;
 				const progress = current?.progress;
 				const lifecycleFrames: string[] = [];
-				const stopCounting = pi.events.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
+				const progressFrames: string[] = [];
+				const stopLifecycle = pi.events.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
 					const frame = data as SubagentLifecyclePayload;
 					if (frame.id === ref.id) lifecycleFrames.push(frame.status);
+				});
+				const stopProgress = pi.events.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
+					const frame = data as SubagentProgressPayload;
+					if (frame.progress.id === ref.id) progressFrames.push(frame.progress.status);
 				});
 				try {
 					const removed = registry.unregister(ref.id, ref);
@@ -152,9 +157,14 @@ export default function hubProbe(pi: ExtensionAPI): void {
 					await raw.waitForIdle();
 					const observed = observer.getSession(ref.id);
 					emit({ stage: "external-unregister", removed, before, noRef: !registry.get(ref.id),
-						observer: observed?.status, sameProgress: observed?.progress === progress, lifecycleFrames });
+						observer: observed?.status, progressFrames,
+						keptPriorProgress: observed?.progress?.status === progress?.status
+							&& observed?.progress?.currentTool === progress?.currentTool
+							&& observed?.progress?.currentToolArgs === undefined,
+						lifecycleFrames });
 				} finally {
-					stopCounting();
+					stopLifecycle();
+					stopProgress();
 				}
 			} else if (action === "before_kill") {
 				await waitFor(() => parkedOnBoard(revivedCycleId), signal);

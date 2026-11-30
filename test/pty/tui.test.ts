@@ -3,9 +3,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import type { TspNode } from "@oh-my-pi/pi-wire";
 import type { RosterFile } from "../../src/board/types.ts";
 import type { Script } from "../e2e/mock-llm/server.ts";
 import { PtyOmp } from "../helpers/pty.ts";
+
+function findNode(node: TspNode | undefined, pred: (n: TspNode) => boolean): TspNode | undefined {
+	if (!node || pred(node)) return node;
+	for (const child of node.c ?? []) {
+		const match = findNode(child, pred);
+		if (match) return match;
+	}
+}
 
 const EVIL = "evil \u001b]0;PWNED\u0007 and \u001b[2J clear";
 
@@ -144,8 +153,15 @@ describe("omp TUI with the swarm plugin", () => {
 		expect(roster.id).toBe(id);
 		expect(roster.members.lens?.agent_id).toBe("swarm~lens");
 		await submit(t, "/hub");
-		await t.waitForNative(doc => JSON.stringify(doc ?? "").includes('"tab":"activity"'), "native Agent Hub Activity tab");
-		t.write("1");
+		const tape = await t.waitForNative(doc => {
+			const text = JSON.stringify(doc ?? "");
+			return text.includes('"role":"omp.tape"') && text.includes('"role":"omp.tape.lane"') && text.includes('"ref":"swarm~lens"');
+		}, "native Fleet Tape lane");
+		const tapeNode = findNode(tape.doc, n => n.p?.role === "omp.tape");
+		if (!tapeNode) throw new Error("native Fleet Tape node missing");
+		t.nativeEvent({ ev: "action", sf: tape.doc.id, id: tapeNode.id, act: "fleet.tape", value: "off" });
+		await t.waitForNative(doc => !JSON.stringify(doc ?? "").includes('"role":"omp.tape"'), "native Fleet Tape closed");
+		t.write("\x13");
 		await t.waitForNative(doc => {
 			const text = JSON.stringify(doc ?? "");
 			return text.includes('"tab":"agents"') && text.includes('"id":"swarm~lens"');
