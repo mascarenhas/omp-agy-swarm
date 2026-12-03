@@ -191,7 +191,7 @@ describe("kill fence and shutdown (I11, SW-06)", () => {
 				expect(s.waitTransitions.map(w => w.waiting)).toEqual([true, false]);
 			}
 			const tool = s.tools.get("post_message");
-			const late = await tool?.execute("late", { text: "@coordinator late" }, undefined, { sessionManager: { getSessionId: () => s.sessionId } });
+			const late = await tool?.execute("late", { text: "@coordinator late" }, undefined, undefined, { sessionManager: { getSessionId: () => s.sessionId } });
 			expect(late?.details.error).toBe(NOT_A_MEMBER);
 			expect(h.rt.board.head).toBe(head);
 			const joining = h.rt.kill(m, { discardIgnored: false, keepWorkspace: false });
@@ -310,7 +310,7 @@ describe("kill fence and shutdown (I11, SW-06)", () => {
 		await until(() => h.rt.members.get("helper")?.phase === "parked" && h.member("lead").phase === "parked", 2000, "both parked");
 		const leadTools = h.session("lead").tools;
 		await h.swarm({ action: "kill", name: "lead" });
-		const r = await leadTools.get("post_message")?.execute("x1", { text: "still here?" }, undefined, { sessionManager: { getSessionId: () => h.session("lead").sessionId, getBranch: () => [] } });
+		const r = await leadTools.get("post_message")?.execute("x1", { text: "still here?" }, undefined, undefined, { sessionManager: { getSessionId: () => h.session("lead").sessionId, getBranch: () => [] } });
 		expect(r?.details.error).toBe(NOT_A_MEMBER);
 		expect(h.member("helper").killed).toBe(false);
 		const again = await h.swarm({ action: "add", name: "lead", brief: "x" });

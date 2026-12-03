@@ -8,8 +8,12 @@ import type { CoordinatorBinding } from "../runtime/coordinator.ts";
 import type { ThinkingCaps } from "../runtime/ports.ts";
 import type { SwarmRuntime } from "../runtime/runtime.ts";
 import {
+	earlierBoardOrEffect,
+	type EarlierCallLike,
+	everyEarlierCall,
 	fail,
 	NOT_A_MEMBER,
+	ok,
 	type OpsContext,
 	type PostParams,
 	postMessageOp,
@@ -18,16 +22,19 @@ import {
 	type SwarmParams,
 	swarmOp,
 	swarmWaitOp,
+	type ToolCallBatchContext,
 	type ToolResult,
 	type WaitParams,
+	waitEarlierCalls,
 } from "./ops.ts";
 import { callLine, lineComponent, resultLine } from "./render.ts";
 import { DESCRIPTIONS, type Schemas } from "./schemas.ts";
 
-// The host forwards these scheduling flags even though ToolDefinition doesn't declare them.
-type ToolScheduling = Pick<AgentSession["state"]["tools"][number], "interruptible" | "concurrency">;
+// The host forwards `interruptible` and `effect` even though ToolDefinition doesn't declare them.
+// Batch ordering in omp 19.4.2 uses `ctx.toolContext.toolCall.earlierSettled` in the agent loop
+// and `effect` (`resolveToolEffect`) on bridges such as Cursor MCP that schedule by tool effect.
+type ToolScheduling = Pick<AgentSession["state"]["tools"][number], "interruptible" | "effect">;
 export type MainTool = ToolDefinition & ToolScheduling;
-
 export interface MainToolHost {
 	schemas: Schemas;
 	caps: ThinkingCaps;
@@ -64,19 +71,32 @@ export function swarmApproval(cwd: () => string) {
 
 export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 	const run = async <P>(
+		name: keyof Schemas,
 		toolCallId: string,
 		params: P,
 		signal: AbortSignal | undefined,
 		ctx: ExtensionContext,
 		op: (o: OpsContext, p: P) => ToolResult | Promise<ToolResult>,
+		waitMatches: (call: EarlierCallLike) => boolean,
 	): Promise<ToolResult> => {
 		if (ctx.agent.kind !== "main") return fail(NOT_A_MEMBER);
+		const aborted = () => (name === "swarm_wait" ? ok({ woke: "aborted" }, true) : fail("aborted"));
+		if (signal?.aborted) return aborted();
+		const toolCall = ctx.toolContext?.toolCall as ToolCallBatchContext | undefined;
+		const barrier = waitEarlierCalls(toolCall, signal, waitMatches);
+		if (barrier) {
+			await barrier;
+			if (signal?.aborted) return aborted();
+		}
 		const binding = host.bind(ctx);
 		const rt = host.runtime(binding.sessionId);
 		if (!rt) {
 			const refusal = host.refusal(binding.sessionId);
 			if (refusal) return fail(refusal);
 		} else rt.rebind(binding);
+		const batch = toolCall?.toolCalls?.length
+			? toolCall.toolCalls.map(call => call.id)
+			: rt?.coordinator.tracker.batchOf(toolCallId);
 		const o: OpsContext = {
 			rt: rt ?? null,
 			caller: rt?.coordinator ?? null,
@@ -86,7 +106,7 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 			caps: host.caps,
 			toolCallId,
 			signal,
-			batch: rt?.coordinator.tracker.batchOf(toolCallId),
+			batch,
 			isWorker: false,
 		};
 		return op(o, params);
@@ -96,6 +116,7 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 		parameters: ZodLikeSchema<P>,
 		approval: MainTool["approval"],
 		op: (o: OpsContext, p: P) => ToolResult | Promise<ToolResult>,
+		waitMatches: (call: EarlierCallLike) => boolean = everyEarlierCall,
 		flags: ToolScheduling = {},
 	): MainTool => ({
 		name,
@@ -113,13 +134,15 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 			return text ? lineComponent(text) : undefined;
 		},
 		execute: (toolCallId, params, signal, _onUpdate, ctx) =>
-			run(toolCallId, (params ?? {}) as P, signal, ctx, op),
+			run(name, toolCallId, (params ?? {}) as P, signal, ctx, op, waitMatches),
 	});
 	return [
 		// The approval prompt runs before execute: its cwd comes from the binding session_start set.
-		define<SwarmParams>("swarm", host.schemas.swarm, swarmApproval(() => host.boundCwd() ?? process.cwd()), swarmOp),
+		// `effect: "write"` keeps `swarm` and `swarm_wait` serialized behind earlier batch calls on
+		// effect-scheduled bridges (e.g. Cursor MCP) without raising their approval tiers.
+		define<SwarmParams>("swarm", host.schemas.swarm, swarmApproval(() => host.boundCwd() ?? process.cwd()), swarmOp, everyEarlierCall, { effect: "write" }),
 		define<PostParams>("post_message", host.schemas.post_message, "write", postMessageOp),
-		define<ReadParams>("read_board", host.schemas.read_board, "read", readBoardOp),
-		define<WaitParams>("swarm_wait", host.schemas.swarm_wait, "read", swarmWaitOp, { interruptible: true, concurrency: "exclusive" }),
+		define<ReadParams>("read_board", host.schemas.read_board, "read", readBoardOp, earlierBoardOrEffect),
+		define<WaitParams>("swarm_wait", host.schemas.swarm_wait, "read", swarmWaitOp, everyEarlierCall, { interruptible: true, effect: "write" }),
 	];
 }

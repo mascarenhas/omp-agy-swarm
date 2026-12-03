@@ -125,6 +125,53 @@ export interface OpsContext {
 	isWorker: boolean;
 }
 
+export interface EarlierCallLike {
+	readonly name: string;
+	readonly effect?: string;
+}
+
+export interface ToolCallBatchContext {
+	readonly toolCalls?: readonly { readonly id: string }[];
+	earlierSettled?(matches: (call: EarlierCallLike) => boolean): Promise<void> | undefined;
+}
+
+/** Earlier calls that `read_board` must follow: board/swarm operations or any non-read tool call. */
+export function earlierBoardOrEffect(call: EarlierCallLike): boolean {
+	return call.name === "swarm" || call.name === "post_message" || call.name === "read_board" || call.effect !== "read";
+}
+
+/** Every earlier tool call in the same assistant response. */
+export function everyEarlierCall(): boolean {
+	return true;
+}
+
+/**
+ * Returns a promise that resolves once matching earlier tool calls of the same assistant message
+ * settle or `signal` aborts, or `undefined` when no earlier calls match (keeping the fast path
+ * synchronous). Callers MUST recheck `signal?.aborted` immediately before dispatching the op.
+ */
+export function waitEarlierCalls(
+	toolCall: ToolCallBatchContext | undefined,
+	signal: AbortSignal | undefined,
+	matches: (call: EarlierCallLike) => boolean,
+): Promise<void> | undefined {
+	if (signal?.aborted) return undefined;
+	const settled = toolCall?.earlierSettled?.(matches);
+	if (!settled) return undefined;
+	if (!signal) return settled;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	let done = false;
+	const finish = () => {
+		if (done) return;
+		done = true;
+		signal.removeEventListener("abort", finish);
+		resolve();
+	};
+	signal.addEventListener("abort", finish, { once: true });
+	void settled.then(finish, finish);
+	return promise;
+}
+
 // ---------------------------------------------------------------------------
 // Parameter shapes (validated per action here; schemas are flat)
 // ---------------------------------------------------------------------------

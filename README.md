@@ -1,6 +1,6 @@
 # omp-agy-swarm
 
-An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.4.1**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
+An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.4.2**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
 
 - **In-process workers, zero persistent agent profiles:** workers run as restricted `createAgentSession` instances registered in omp's global `AgentRegistry`—making live workers inspectable via Agent Hub (`/hub` in terminals, `Ctrl+S` in Tern), native transcript focus, and (in tray-capable hosts like Tern) Tray cards and Fleet Tape (`/hub`) without touching `~/.omp/agent/agents/` (worker transcripts stay under `<swarm_dir>/sessions/`).
 - **Full per-worker model and exact reasoning effort control:** inherit the coordinator's model and effort by default, or pin any runnable `provider/id` and exact effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — never `auto`) with live boundary model switching, immediate effort-only switching, and no silent fallback downgrades.
@@ -13,7 +13,7 @@ An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.
 
 ## Installation & Loading
 
-Requires **omp `19.4.1`** (`@oh-my-pi/pi-coding-agent: 19.4.1`), **Bun**, and **git** (for `share`/`branch` workspaces).
+Requires **omp `19.4.2`** (`@oh-my-pi/pi-coding-agent: 19.4.2`), **Bun**, and **git** (for `share`/`branch` workspaces).
 
 ```sh
 # 1. Link a local checkout for persistent use in omp
@@ -89,7 +89,7 @@ Omit unused `effort`, `workspace`, `role`, and `op` fields. If a caller must sen
 
 - **`post_message{text, channel?}`** (`write`): posts 1..8,000 characters to `channel` (default: caller's first channel, else `main`). Begin with `@name`, `@group-prefix`, `@#channel`, or `@all` (`@#main` is refused). Returns `seq`, `channel`, `mentions`, `all`, `channel_mentions`, `woke`, plus `unknown_mentions` and `stopped` (with a `revive` hint) when relevant. Disabled for `narrator`.
 - **`read_board{since?, limit?, channel?, status?}`** (`read`): reads up to `limit` posts (1..200, default 50, capped at 48 KB per page) after `since` (default: caller's read cursor; own-view cursor reads never skip unread posts, omit already-receipted mid-turn posts, and while a mid-turn aside is queued return the other unread posts excluding only queued/receipted ones, whereas explicit history—`since < cursor` or an explicit `channel`—still includes them). Pass `channel: "<name>"` for one channel or `"*"` for all. Pass `status: true` to return member states, `detail`, `wake_mode`, `wait_since`, `wait_until`, `last_read_seq` (contiguous floor; sparse mid-turn receipts may exist above it), `channels`, `last_post_seq`/`last_post_time`, and `error` instead of posts.
-- **`swarm_wait{since?, mentions_only?, timeout_seconds?}`** (`read`; host `interruptible`/`exclusive` flags on Main only — workers enforce the sole-call rule plus the job-ready check): parks without consuming model turns until a matching post (`mentions_only: true` default; `false` for any visible post), a notice, ready worker background work (`woke: "job"`, which omits `remaining_seconds`), a stall/incomplete signal, or `timeout_seconds` (1..86,400) arrives. Omit `timeout_seconds` for ordinary standby; any armed task-worker timer counts as live work and blocks normal `finish`.
+- **`swarm_wait{since?, mentions_only?, timeout_seconds?}`** (`read`; Main sets `interruptible` and `effect: "write"` so `swarm_wait` serializes behind earlier calls in the same batch — including on effect-scheduled bridges like Cursor MCP — without raising its `read` approval tier; workers enforce the sole-call rule plus the job-ready check): parks without consuming model turns until a matching post (`mentions_only: true` default; `false` for any visible post), a notice, ready worker background work (`woke: "job"`, which omits `remaining_seconds`), a stall/incomplete signal, or `timeout_seconds` (1..86,400) arrives. Omit `timeout_seconds` for ordinary standby; any armed task-worker timer counts as live work and blocks normal `finish`.
   - **Call position:** must be the **last** tool call of a response in the coordinator (main session), and the **only** tool call of a response in workers (otherwise returns `woke: "not_parked"`).
   - **Server-side cursor:** `since` is advisory; the runtime advances a member's read cursor only after the host confirms receipt of the delivered message or tool result (sparse mid-turn receipts are tracked separately in `addressed_read_seqs` so unread unaddressed chatter survives restarts).
   - **Wake reasons (`woke`):** `post`, `job`, `notice`, `timeout`, `stall`, `incomplete`, `nudge`, `switch`, `end_turn`, `not_parked`, `interrupted` (including when a wake is already queued, instead of parking), `aborted`, `killed`, `closing`, `no_swarm`.
@@ -318,7 +318,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs the deterministic suites (ty
 
 ## Known Limits & Platform Notes
 
-- **omp `19.4.1` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.4.1`; loading under another host version logs a warning on stderr.
+- **omp `19.4.2` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.4.2`; loading under another host version logs a warning on stderr.
 - **Linux `/proc/self/fd` file containment:** `safeRead` (`src/ui/view-files.ts`) verifies opened regular-file descriptors via `/proc/self/fd/<fd>` after `O_NOFOLLOW` open so symlink swaps cannot escape `<swarm_dir>` or `OMP_SWARM_UI_ROOTS`. On non-Linux platforms this check fails closed (`unverifiable`), so `plan.json`, `view.json`, `view.html`, `/api/frame`, and `/api/file` reads are refused.
 - **Explicit revival after restart:** after a process restart, non-killed members attach in `stopped` state and previous background jobs are not resumed. Board posts never auto-revive unattended agents; the coordinator must invoke `swarm{action:"revive"}` (exec-tier) to restart them and replay owed posts.
 - **Private package & vendored frontend:** `web/vendor/` holds verbatim copies of Antigravity's swarm board frontend (`NOTICE.md`). `test/unit/static.test.ts` enforces both SHA-256 integrity and `"private": true` in `package.json`.

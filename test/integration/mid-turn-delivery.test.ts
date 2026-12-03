@@ -21,7 +21,8 @@ type Latch = ReturnType<typeof latch>;
 async function hold(t: TurnCtx, l: Latch): Promise<void> {
 	t.session.tools.set("hold", {
 		name: "hold",
-		async execute(_id, _p, _update, _ctx, signal) {
+		__isToolDefinition: true,
+		async execute(_id, _p, signal) {
 			l.entered.resolve();
 			await new Promise<void>(resolve => {
 				const unblock = () => { signal?.removeEventListener("abort", unblock); resolve(); };

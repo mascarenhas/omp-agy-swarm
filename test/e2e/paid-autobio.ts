@@ -1110,7 +1110,7 @@ async function main(): Promise<number> {
 			"composer:\n  predictions: false",
 			"autolearn:\n  enabled: false\n  autoContinue: false",
 			"compaction:\n  autoContinue: false",
-			"secrets:\n  enabled: false",
+			"secrets:\n  enabled: off",
 			"retry:\n  maxRetries: 1\n  waitForUsageReset: false\n  usageAwareFallback: false",
 			`enabledProviders: ${JSON.stringify(approved)}`,
 			`disabledProviders: ${JSON.stringify(disabled)}`,

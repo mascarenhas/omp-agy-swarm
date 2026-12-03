@@ -43,11 +43,11 @@ export type SendMode = "normal" | "drop" | "reject" | "fold" | "hang";
 
 class RunFailed extends Error {}
 
-interface CustomToolLike {
+interface MemberToolLike {
 	name: string;
-	execute(toolCallId: string, params: unknown, onUpdate: unknown, ctx: unknown, signal?: AbortSignal): Promise<ToolOut>;
+	readonly __isToolDefinition: true;
+	execute(toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: unknown, ctx: unknown): Promise<ToolOut>;
 }
-
 let callSeq = 0;
 let entrySeq = 0;
 
@@ -58,7 +58,7 @@ export class ScriptedSession implements WorkerSession {
 	readonly name: string;
 	model: ModelInfo | undefined;
 	thinkingLevel: string | undefined;
-	readonly tools: Map<string, CustomToolLike>;
+	readonly tools: Map<string, MemberToolLike>;
 	readonly #listeners = new Set<(e: WorkerEvent) => void>();
 	readonly #runListeners = new Set<(state: "running" | "idle") => void>();
 	readonly waitTransitions: { id: string; waiting: boolean }[] = [];
@@ -97,7 +97,7 @@ export class ScriptedSession implements WorkerSession {
 		this.sessionFile = `${opts.sessionsDir}/${id}.jsonl`;
 		this.model = opts.model;
 		this.thinkingLevel = opts.effort;
-		this.tools = new Map((opts.customTools as CustomToolLike[]).map(t => [t.name, t]));
+		this.tools = new Map((opts.customTools as MemberToolLike[]).map(t => [t.name, t]));
 	}
 
 	get isStreaming(): boolean {
@@ -207,7 +207,7 @@ export class ScriptedSession implements WorkerSession {
 						this.emit({ type: "tool_execution_start", toolCallId: id, toolName: name, args });
 						const tool = this.tools.get(name);
 						const out: ToolOut = tool
-							? await tool.execute(id, args, undefined, this.#toolCtx(), ac.signal)
+							? await tool.execute(id, args, ac.signal, undefined, this.#toolCtx())
 							: { details: { error: `unknown tool ${name}` }, isError: true, content: [{ type: "text", text: "" }] };
 						this.emit({ type: "tool_execution_end", toolCallId: id, toolName: name, isError: !!out.isError, result: out });
 						this.#entry({ role: "toolResult", toolCallId: id, toolName: name, isError: !!out.isError, content: out.content as HostMessage["content"] });

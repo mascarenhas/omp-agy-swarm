@@ -11,7 +11,7 @@ import { Reconciler } from "@oh-my-pi/pi-tui/native/reconcile";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { bold, inverse, italic, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
+import { bold, inverse, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
 import { TSP_KINDS, type TspPropNode } from "@oh-my-pi/pi-wire";
 import { callLine, lineComponent, resultLine } from "../../src/tools/render.ts";
 import { TIMING } from "../../src/env.ts";
@@ -26,7 +26,8 @@ import { ScriptedSession } from "../helpers/scripted-session.ts";
 
 const BAD = "\x1b[2J\x1b]8;;https://evil.invalid\x1b\\linked\x1b]8;;\x1b\\\x1b]52;c;bad\x07\x1b_tsp;e;bad\x1b\\\u009b31m\u202e\u2066 [literal](https://bad.invalid)";
 const LONE_SURROGATES = "high\ud800 low\udc00 emoji 🐙";
-const theme = Object.assign(loadThemeSync("dark"), { bold, inverse, italic, strikethrough, underline });
+const baseTheme = loadThemeSync("dark");
+const theme = Object.assign(baseTheme, { bold, inverse, italic: (text: string) => baseTheme.style("em", text), strikethrough, underline });
 const paintEnvironment = staticEnvironment(theme);
 const ui = { size: () => ({ rows: 24, columns: 100 }), requestRender() {}, suspend: <R,>(run: () => Promise<R>) => run() };
 const full = new Set<string>(TSP_KINDS);
