@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import * as zod from "@oh-my-pi/omptype/zod";
 import { adaptSchemaForStrict, normalizeSchemaForMCP, toolWireSchema, validateJsonSchemaValue, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { type AgentTool, resolveToolEffect } from "@oh-my-pi/pi-agent-core";
+import { CursorExecOrder } from "@oh-my-pi/pi-ai/providers/cursor/exec-order";
+import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
 import { buildMcpToolDefinitions } from "@oh-my-pi/pi-ai/providers/cursor";
 import { convertTools as convertGoogleTools } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { convertOpenAICodexResponsesTools } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -198,4 +202,191 @@ test("renderers omit raw null or blank placeholders but show an explicit zero cu
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: true })).toBe("swarm add probe (autobio)");
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: false })).toBe("swarm add probe");
 	expect(callLine("swarm_wait", { timeout_seconds: 0 })).toBe("swarm_wait");
+});
+
+test("main and member tools honor omp 19.4.2 earlierSettled batch ordering and abort cancellation", async () => {
+	const h = new Harness();
+	try {
+		expect((await h.swarm({ action: "add", name: "worker1", brief: "work" })).isError).toBeUndefined();
+		const member = h.member("worker1");
+		const mainTools = mainToolDefinitions({
+			schemas, caps: h.deps.caps, env: h.deps.env,
+			bind: () => h.binding as never,
+			boundCwd: () => h.binding.cwd, runtime: () => h.rt, ensure: () => h.rt, refusal: () => undefined,
+		});
+		const memberTools = makeMemberTools(h.rt, member, member.gen, { schemas, caps: h.deps.caps, binding: () => h.binding });
+		const mainSwarm = mainTools.find(t => t.name === "swarm")!;
+		const mainWait = mainTools.find(t => t.name === "swarm_wait")!;
+		const mainRead = mainTools.find(t => t.name === "read_board")!;
+		const mainPost = mainTools.find(t => t.name === "post_message")!;
+		const memberPost = memberTools.find(t => t.name === "post_message")!;
+		const memberRead = memberTools.find(t => t.name === "read_board")!;
+		const memberWait = memberTools.find(t => t.name === "swarm_wait")!;
+		expect(mainWait.interruptible).toBe(true);
+		// Simulate the exact `sdk.ts:4196-4204` registration pipeline (`isCustomTool` -> `customToolToDefinition` -> `RegisteredToolAdapter`)
+		// and verify BOTH Main and worker `swarm_wait` preserve `effect: "write"` (while keeping `approval: "read"`) on Cursor MCP.
+		const registerLikeSdk = (tool: unknown): AgentTool => {
+			const def = tool && typeof tool === "object" && "__isToolDefinition" in tool ? tool : customToolToDefinition(tool as never);
+			return new RegisteredToolAdapter({ definition: def as never, extensionPath: "<sdk>" } as never, { getNativeDelegationGuidance: () => undefined } as never);
+		};
+		const wrapMain = (tool: unknown): AgentTool =>
+			new RegisteredToolAdapter({ definition: tool as never, extensionPath: "<ext>" } as never, { getNativeDelegationGuidance: () => undefined } as never);
+		const regMainRead = wrapMain(mainRead);
+		const regMainWait = wrapMain(mainWait);
+		const regMainSwarm = wrapMain(mainSwarm);
+		const regMemberRead = registerLikeSdk(memberRead);
+		const regMemberWait = registerLikeSdk(memberWait);
+		expect(regMainWait.approval).toBe("read");
+		expect(resolveToolEffect(regMainWait, {})).toBe("write");
+		expect(typeof regMainSwarm.approval === "function" ? regMainSwarm.approval({ action: "status" }, undefined as never, { prompts: false }) : regMainSwarm.approval).toBe("read");
+		expect(resolveToolEffect(regMainSwarm, { action: "status" })).toBe("write");
+		expect(resolveToolEffect(regMainRead, {})).toBe("read");
+		expect(regMemberWait.approval).toBe("read");
+		expect(resolveToolEffect(regMemberWait, {})).toBe("write");
+		expect(resolveToolEffect(regMemberRead, {})).toBe("read");
+		for (const [readTool, waitTool] of [[regMainRead, regMainWait], [regMemberRead, regMemberWait]] as const) {
+			const cursorOrder = new CursorExecOrder();
+			expect(await cursorOrder.enter("c-read", resolveToolEffect(readTool, {}))).toBe(true);
+			let waitAdmitted = false;
+			const waitEnter = cursorOrder.enter("c-wait", resolveToolEffect(waitTool, {})).then(ok => {
+				waitAdmitted = ok;
+				return ok;
+			});
+			await Promise.resolve();
+			expect(waitAdmitted).toBe(false);
+			cursorOrder.leave("c-read");
+			expect(await waitEnter).toBe(true);
+			expect(waitAdmitted).toBe(true);
+			cursorOrder.leave("c-wait");
+		}
+		const gate = Promise.withResolvers<void>();
+		const events: string[] = [];
+		let waitMatchesCalled = false;
+		const waitPromise = mainWait.execute(
+			"tc-wait",
+			{},
+			undefined,
+			undefined,
+			{
+				agent: { kind: "main" },
+				toolContext: {
+					toolCall: {
+						toolCalls: [{ id: "tc-post" }, { id: "tc-wait" }],
+						earlierSettled: (matches: (call: { name: string; effect?: string }) => boolean) => {
+							waitMatchesCalled = matches({ name: "post_message", effect: "write" });
+							return gate.promise;
+						},
+					},
+				},
+			} as never,
+		).then(res => {
+			events.push("wait-done");
+			return res;
+		});
+		await Promise.resolve();
+		expect(waitMatchesCalled).toBe(true);
+		expect(events).toEqual([]);
+		// Release the earlier call after posting on the board; swarm_wait wakes immediately on the post.
+		expect((await memberPost.execute("tc-wpost", { text: "@coordinator ready" }, undefined, undefined, { sessionManager: { getSessionId: () => member.conversationId, getBranch: () => [] } } as never)).isError).toBeUndefined();
+		events.push("post-done");
+		gate.resolve();
+		const waitRes = await waitPromise;
+		expect(events).toEqual(["post-done", "wait-done"]);
+		expect((waitRes.details as { woke?: string }).woke).toBe("post");
+
+		// read_board skips earlier read-only non-board calls (e.g. file `read`), but waits for `post_message`/`write`.
+		let matchedFileRead: boolean | undefined;
+		let matchedPost: boolean | undefined;
+		await mainRead.execute(
+			"tc-read",
+			{},
+			undefined,
+			undefined,
+			{
+				agent: { kind: "main" },
+				toolContext: {
+					toolCall: {
+						toolCalls: [{ id: "tc-r1" }, { id: "tc-read" }],
+						earlierSettled: (matches: (call: { name: string; effect?: string }) => boolean) => {
+							matchedFileRead = matches({ name: "read", effect: "read" });
+							matchedPost = matches({ name: "post_message", effect: "write" });
+							return undefined;
+						},
+					},
+				},
+			} as never,
+		);
+		expect(matchedFileRead).toBe(false);
+		expect(matchedPost).toBe(true);
+
+		// Worker [edit, post_message] aborted while waiting on edit refuses to post.
+		const ac = new AbortController();
+		const { promise: neverSettles } = Promise.withResolvers<void>();
+		const postPromise = memberPost.execute(
+			"tc-mpost",
+			{ text: "@coordinator [done] stale" },
+			ac.signal,
+			undefined,
+			{
+				sessionManager: { getSessionId: () => member.conversationId, getBranch: () => [] },
+				toolContext: {
+					toolCall: {
+						toolCalls: [{ id: "tc-edit" }, { id: "tc-mpost" }],
+						earlierSettled: () => neverSettles,
+					},
+				},
+			} as never,
+		);
+		ac.abort();
+		const abortedPost = await postPromise;
+		expect(abortedPost.isError).toBe(true);
+		expect((abortedPost.details as { error?: string }).error).toBe("aborted");
+		expect(h.rt.board.page("coordinator", "coordinator", 0, { channel: "*", limit: 50, maxBytes: 64_000 }).messages.some(p => p.text.includes("stale"))).toBe(false);
+
+		// Cancellation landing in the handoff between barrier resolution and dispatch MUST NOT post.
+		const handoffGate = Promise.withResolvers<void>();
+		const handoffAc = new AbortController();
+		const handoffPostPromise = mainPost.execute(
+			"tc-handoff",
+			{ text: "@worker1 handoff-stale" },
+			handoffAc.signal,
+			undefined,
+			{
+				agent: { kind: "main" },
+				toolContext: {
+					toolCall: {
+						toolCalls: [{ id: "tc-prev" }, { id: "tc-handoff" }],
+						earlierSettled: () => handoffGate.promise,
+					},
+				},
+			} as never,
+		);
+		// Abort in a microtask AFTER `handoffGate.resolve()` so the barrier's own reaction runs first,
+		// exercising the actual gap between barrier resolution and wrapper dispatch.
+		handoffGate.resolve();
+		queueMicrotask(() => handoffAc.abort());
+		const handoffRes = await handoffPostPromise;
+		expect(handoffRes.isError).toBe(true);
+		expect((handoffRes.details as { error?: string }).error).toBe("aborted");
+		expect(h.rt.board.page("coordinator", "coordinator", 0, { channel: "*", limit: 50, maxBytes: 64_000 }).messages.some(p => p.text.includes("handoff-stale"))).toBe(false);
+
+		// Pre-aborted signal with no matching earlier call (`earlierSettled` returns undefined) MUST NOT post.
+		const preAborted = new AbortController();
+		preAborted.abort();
+		const preRes = await mainPost.execute(
+			"tc-preabort",
+			{ text: "@worker1 preabort-stale" },
+			preAborted.signal,
+			undefined,
+			{
+				agent: { kind: "main" },
+				toolContext: { toolCall: { toolCalls: [{ id: "tc-preabort" }], earlierSettled: () => undefined } },
+			} as never,
+		);
+		expect(preRes.isError).toBe(true);
+		expect((preRes.details as { error?: string }).error).toBe("aborted");
+		expect(h.rt.board.page("coordinator", "coordinator", 0, { channel: "*", limit: 50, maxBytes: 64_000 }).messages.some(p => p.text.includes("preabort-stale"))).toBe(false);
+	} finally {
+		await h.close();
+	}
 });

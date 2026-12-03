@@ -191,7 +191,7 @@ for (const scenario of NATIVE_PAID) {
 			const amended = [...trace.slice(0, releaseJob), falseStall, ...trace.slice(releaseJob)];
 			const checks = new Checks();
 			checkStallWakes(checks, amended, new Map([[id!, entries(result.c, "asyncworker")]]), 2);
-			expect(checks.failures).toEqual([expect.stringMatching(/woke:stall .*pending worker work .*pending job bg_1/)]);
+			expect(checks.failures).toEqual([expect.stringMatching(/woke:stall .*pending worker work .*pending job python3-barrier/)]);
 		}
 		if (scenario.id === "R11") {
 			expect(result.k.failures).toHaveLength(2);

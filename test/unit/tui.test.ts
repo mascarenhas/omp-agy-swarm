@@ -7,7 +7,7 @@ import { bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { bold, inverse, italic, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
+import { bold, inverse, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { CoordinatorBinding } from "../../src/runtime/coordinator.ts";
 import { RuntimeReadModel } from "../../src/runtime/read-model.ts";
@@ -26,7 +26,8 @@ afterEach(async () => {
 	await h?.close();
 });
 
-const theme = Object.assign(loadThemeSync("dark"), { bold, inverse, italic, strikethrough, underline });
+const baseTheme = loadThemeSync("dark");
+const theme = Object.assign(baseTheme, { bold, inverse, italic: (text: string) => baseTheme.style("em", text), strikethrough, underline });
 const decode = (raw: string) => decodeKey(raw, { kitty: false, backspaceIsCtrl: false });
 
 function overlay(model: RuntimeReadModel, rows: number, view: "overview" | "board" | "members" | "transcript" = "overview") {

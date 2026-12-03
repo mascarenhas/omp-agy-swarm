@@ -9,7 +9,12 @@ export default function mockProvider(pi: ExtensionAPI): void {
 		id,
 		name: `Mock ${id}`,
 		reasoning: !!efforts,
-		...(efforts ? { thinking: { mode: "effort", efforts } } : {}),
+		...(efforts
+			? {
+					thinking: { mode: "effort", efforts },
+					compat: { thinkingFormat: "openai", reasoningDisableMode: "none-effort" },
+				}
+			: {}),
 		input: ["text"],
 		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 200_000,

@@ -81,7 +81,7 @@ describe("completion (I8)", () => {
 		expect(h.member("busy").phase).toBe("stopped");
 		const head = h.rt.board.head;
 		const lateTool = h.session("busy").tools.get("post_message");
-		const late = (await lateTool?.execute("late_call", { text: "late result" }, undefined, { sessionManager: { getSessionId: () => h.member("busy").conversationId, getBranch: () => [] } })) as { isError?: boolean } | undefined;
+		const late = (await lateTool?.execute("late_call", { text: "late result" }, undefined, undefined, { sessionManager: { getSessionId: () => h.member("busy").conversationId, getBranch: () => [] } })) as { isError?: boolean } | undefined;
 		expect(late?.isError).toBe(true);
 		expect(h.rt.board.head).toBe(head);
 		release.resolve();
