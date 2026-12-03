@@ -82,6 +82,37 @@ what it owns, what it must not touch, what it needs to know that it cannot
 easily find, and what "done" looks like (≤ 6,000 characters). A brief that
 assumes context the worker has not got produces a worker that invents it.
 
+**Long-horizon workers (`autobio: true`).** When `omp-autobio` is loaded
+(`swarm{action:"status"}` reports `autobio_available: true`), you can opt a
+worker into autobiographical context folding by passing `autobio: true` on
+`add` (ordinary `worker` role only, not `narrator`/`monitor`; requires a
+supported transport — not server-side sessions like `antigravity-cli`).
+- When `autobio: true` is set, the `brief` you pass is written as that worker's
+  **Core Identity Profile** (under `<swarm_dir>/profiles/<name>.md`) and pinned
+  in its Foundation Head across every fold. For `tasks` groups, each slice gets
+  its own profile file with `Your slice: …` appended.
+- **Structure `autobio: true` briefs with explicit headings** so the worker can
+  tell permanent guidance apart from its opening assignment across later folds:
+  ```markdown
+  ## Role
+  Who you are and what you own (and must not touch).
+
+  ## Standing instructions
+  Durable rules, interfaces, verification standards, and reporting conventions
+  that apply for the whole swarm.
+
+  ## Initial task
+  The concrete first assignment and what `[done]` looks like.
+  ```
+- The worker's first conversation message simply refers to that Core Identity
+  Profile (and its board `#seq`) instead of repeating the brief, so no part of
+  turn 1 is locked in the Head during later folds.
+- Autobio workers stand by by ending their turn (an untimed `swarm_wait{}`
+  returns `woke: "end_turn"`) so each completed cycle closes as a turn that can
+  be folded into first-person memories (`autobio_fold` / auto-folding) while
+  raw history stays searchable via `autobio_search`, `autobio_read`, and
+  `autobio_scout`.
+
 4. **Overview, progress updates, and monitor.**
    - **Overview (default):** read `skill://swarm_pane` and write
      `<swarm_dir>/plan.json` once workers are added (`swarm_dir` is in every
@@ -132,10 +163,12 @@ read_board{}                   # read unread posts (or pass since / channel)
 ```
 
 `swarm{action:"status"}` reports `mode`, `head`, `swarm_dir`, `open_board`,
-`completion`, `outcome`, `scout`, `scout_default_effort`, `scout_effort_policy`, `attention`, and each member's `agent_id`
-(also returned by `add`), `state`, `detail`, `model`, `effort`, `channels`,
-`workspace`, `last_read_seq`, `unread`, `owed` (posts addressed to it that it
-has not read), `error`, and spend. Each worker is in one of four states:
+`completion`, `outcome`, `autobio_available`, `scout`, `scout_default_effort`,
+`scout_effort_policy`, `attention`, and each member's `agent_id` (also returned
+by `add`), `state`, `detail`, `model`, `effort`, `autobio` (when enabled),
+`channels`, `workspace`, `last_read_seq`, `unread`, `owed` (posts addressed to
+it that it has not read), `error`, and spend. Each worker is in one of four
+states:
 
 - `waiting`: asleep on the board (`in swarm_wait` or `idle`), consuming no model
   turns until woken. Besides directed mentions (or any visible post when parked

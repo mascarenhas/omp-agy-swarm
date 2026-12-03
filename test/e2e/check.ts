@@ -66,6 +66,7 @@ export interface RosterMember {
 	conversation_id: string;
 	agent_id?: string;
 	gen?: number;
+	autobio?: boolean;
 	session_file: string | null;
 	killed: boolean;
 	killed_at?: string | null;

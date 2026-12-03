@@ -141,6 +141,7 @@ export interface SwarmParams {
 	workspace?: string;
 	channels?: string[];
 	role?: string;
+	autobio?: boolean;
 	discard_ignored?: boolean;
 	keep_workspace?: boolean;
 	summary?: string;
@@ -234,7 +235,7 @@ const SCOUT_EFFORT_POLICY = `Worker scout effort: explicit swarm effort, then co
 
 function statusOp(ctx: OpsContext): ToolResult {
 	const rt = ctx.rt;
-	if (!rt || !ctx.caller) return ok({ swarm: null, scout_default_effort: DEFAULT_SCOUT_EFFORT, scout_effort_policy: SCOUT_EFFORT_POLICY, hint: 'add a worker with swarm{action:"add", …}' });
+	if (!rt || !ctx.caller) return ok({ swarm: null, autobio_available: ctx.binding.autobioAvailable(), scout_default_effort: DEFAULT_SCOUT_EFFORT, scout_effort_policy: SCOUT_EFFORT_POLICY, hint: 'add a worker with swarm{action:"add", …}' });
 	const c = rt.coordinator;
 	const reminders = ctx.caller === c ? Object.values(c.reminders) : [];
 	return ok({
@@ -248,6 +249,7 @@ function statusOp(ctx: OpsContext): ToolResult {
 		outcome: rt.outcome ? rt.outcome.value : null,
 		spend: rt.spendView(),
 		scout: rt.scoutOverride ?? null,
+		autobio_available: ctx.binding.autobioAvailable(),
 		scout_default_effort: DEFAULT_SCOUT_EFFORT,
 		scout_effort_policy: SCOUT_EFFORT_POLICY,
 		members: [...rt.members.values()].filter(m => m.role !== "coordinator").map(m => rt.memberStatus(m)),
@@ -374,8 +376,8 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 	let brief = (p.brief ?? "").trim();
 	const specs: ReserveSpec[] = [];
 	if (isRoleAdd) {
-		if (p.n !== undefined || p.tasks !== undefined || p.fork !== undefined || p.channels !== undefined || ws !== "inherit")
-			return fail(`n, tasks, fork, channels and workspace are not available for role ${role}`);
+		if (p.n !== undefined || p.tasks !== undefined || p.fork !== undefined || p.channels !== undefined || ws !== "inherit" || p.autobio === true)
+			return fail(`n, tasks, fork, channels, workspace and autobio are not available for role ${role}`);
 		const live = rt0?.workersOf(role) ?? [];
 		if (live.length) return fail(`a ${role} is already live (${live.map(m => m.name).join(", ")})`);
 		let next = role as string;
@@ -447,27 +449,35 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 	const me = resolveModelAndEffort(ctx, p.model, p.effort, fallbackModel, fallbackEffort);
 	if ("error" in me) return fail(me.error);
 	if (me.model && !ctx.binding.hasAuth(me.model)) return fail(`no credentials are configured for ${modelKey(me.model)}`);
+	if (p.autobio === true) {
+		if (!ctx.binding.autobioAvailable()) return fail("autobio is requested, but omp-autobio is not loaded in this omp session");
+		const transportErr = ctx.binding.autobioTransportError(me.model);
+		if (transportErr) return fail(transportErr);
+	}
 	const rtOrErr = rt0 ?? ctx.ensure();
 	if ("error" in rtOrErr) return fail(rtOrErr.error);
 	const rt = rtOrErr;
 	const caller = ctx.caller ?? rt.coordinator;
 	// A swarm opened just now (an interrupted earlier open of this session) may already hold names.
 	if (!rt0) for (const s of specs) if (rt.members.has(s.name)) return fail(`${s.name} is already used (names are never reused, killed members included)`);
-	const group: AddGroup = { role, brief, model: me.model, effort: me.effort, workspace: ws, channels, fork };
+	const group: AddGroup = { role, brief, model: me.model, effort: me.effort, workspace: ws, channels, fork, autobio: p.autobio === true };
 	if (caller.role === "coordinator") rt.gate.refusals = 0;
 	const reserved = rt.reserve(caller, specs, group);
 	const out = await rt.startReserved(caller, reserved, group);
 	return ok({
-		added: out.added.map(m => ({
-			name: m.name,
-			agent_id: m.agentId,
-			role: m.role,
-			model: m.model,
-			effort: m.effort,
-			workspace: prune({ mode: m.workspace.mode, path: m.workspace.path, branch: m.workspace.branch, base: m.workspace.base?.slice(0, 9) }),
-			channels: rt.channelsView(m),
-			brief_seq: m.briefSeq,
-		})),
+		added: out.added.map(m =>
+			prune({
+				name: m.name,
+				agent_id: m.agentId,
+				role: m.role,
+				model: m.model,
+				effort: m.effort,
+				autobio: m.autobio ? true : undefined,
+				workspace: prune({ mode: m.workspace.mode, path: m.workspace.path, branch: m.workspace.branch, base: m.workspace.base?.slice(0, 9) }),
+				channels: rt.channelsView(m),
+				brief_seq: m.briefSeq,
+			}),
+		),
 		notes: [...me.notes, ...out.notes].length ? [...me.notes, ...out.notes] : undefined,
 		errors: out.errors.length ? out.errors : undefined,
 		head: rt.board.head,
@@ -533,6 +543,13 @@ async function modelOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 		if (!me.model) {
 			errors.push({ name: t.name, error: `${t.name}'s model ${t.model || "?"} is not available; give model` });
 			continue;
+		}
+		if (t.autobio) {
+			const transportErr = ctx.binding.autobioTransportError(me.model);
+			if (transportErr) {
+				errors.push({ name: t.name, error: transportErr });
+				continue;
+			}
 		}
 		for (const n of me.notes) if (!notes.includes(n)) notes.push(n);
 		const out = await switchMember(rt, caller, t, me.model, me.effort);

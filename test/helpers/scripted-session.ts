@@ -410,7 +410,7 @@ export class ScriptedFactory implements SessionFactory {
 	readonly disposeGates = new Map<string, Promise<void>>();
 	/** Gates construction per name (resolve to let it finish). */
 	readonly gates = new Map<string, Promise<void>>();
-	readonly failCreate = new Map<string, string>();
+	readonly failCreate = new Map<string, string | Error>();
 	/** Usage every assistant message of a member reports (default: priced). */
 	readonly usage = new Map<string, HostMessage["usage"]>();
 	defaultBrain: Brain = async () => {};
@@ -435,7 +435,7 @@ export class ScriptedFactory implements SessionFactory {
 		const gate = this.gates.get(o.name);
 		if (gate) await gate;
 		const fail = this.failCreate.get(o.name);
-		if (fail) throw new Error(fail);
+		if (fail) throw typeof fail === "string" ? new Error(fail) : fail;
 		const id = o.mode.kind === "revive" ? o.mode.conversationId : `conv-${o.name}-${++this.#ids}`;
 		const s = new ScriptedSession(this, o, id);
 		this.sessions.set(o.name, s);

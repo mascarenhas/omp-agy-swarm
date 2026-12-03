@@ -1,13 +1,14 @@
-// D0–D13 (§12.3): deterministic scenarios against the real omp binary and the scripted mock.
+// D0–D14 (§12.3): deterministic scenarios against the real omp binary and the scripted mock.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveOmpBin, stripNodeModulesBins } from "../../../scripts/omp-bin.ts";
 import { paddedAdd, paddedWait } from "../../fixtures/zero-filled.ts";
 import { board, type Ctx, metrics, requests, roster } from "../check.ts";
 import type { Rule, Script } from "../mock-llm/server.ts";
 import { REPO, type Scenario, tool } from "../scenario.ts";
+const FAKE_AUTOBIO = join(REPO, "test", "fixtures", "fake-autobio");
 
 const SWARM_TOOLS = ["swarm", "post_message", "read_board", "swarm_wait"];
 const NEVER = ["wait", "manage_skill", "new_context"];
@@ -629,4 +630,242 @@ const D13: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13];
+const D14: Scenario = {
+	id: "D14",
+	title: "autobio: true binds real ToolDefinition context, pins brief in Head, proves idle turn-end standby, and resets forked Head state",
+	script: () => ({
+		coord: {
+			rules: [
+				accepted,
+				{ when: '"error":"Cannot finish:', reply: { tools: [tool("swarm_wait", {})] } },
+				{ when: "^tool:", whenAny: all("\\[done\\] DONE-AUTOBIO", "\\[done\\] DONE-FORK"), reply: finish("autobio worker and fork verified") },
+				{
+					when: '^tool:.*"name":"longrun"[^}]*"state":"waiting"',
+					whenAny: "DONE-AUTOBIO",
+					whenNot: "FORK-BRIEF-MARKER-99",
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "forked",
+								fork: "longrun",
+								model: "mock/worker-b",
+								autobio: true,
+								brief: "## Role\nForked child with FORK-BRIEF-MARKER-99.\n\n## Standing instructions\nVerify fresh state.\n\n## Initial task\nReport DONE-FORK.",
+							}),
+						],
+					},
+				},
+				{
+					when: '^tool:.*(?:DONE-AUTOBIO|"name":"longrun"[^}]*"state":"working")',
+					whenAny: "FOLLOWUP-TURN-2",
+					whenNot: "FORK-BRIEF-MARKER-99",
+					reply: { tools: [tool("swarm", { action: "status" })] },
+				},
+				{
+					when: '^tool:.*"name":"longrun"[^}]*"state":"waiting"',
+					whenNot: "FOLLOWUP-TURN-2",
+					times: 1,
+					reply: {
+						tools: [tool("post_message", { text: "@longrun FOLLOWUP-TURN-2" })],
+					},
+				},
+				{
+					when: '^tool:.*(?:READY-AUTOBIO|"name":"longrun"[^}]*"state":"working")',
+					whenNot: "FOLLOWUP-TURN-2",
+					reply: { tools: [tool("swarm", { action: "status" })] },
+				},
+				{
+					when: '^tool:.*"autobio_available":true',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "longrun",
+								model: "mock/worker-a",
+								autobio: true,
+								brief: "## Role\nOwn CORE-BRIEF-MARKER-42.\n\n## Standing instructions\nVerify autobio tools.\n\n## Initial task\nRead skill://autobio, fold, and report.",
+							}),
+						],
+					},
+				},
+				waitAgain,
+			],
+			default: { tools: [tool("swarm", { action: "status" })] },
+		},
+		"worker-a": {
+			rules: [
+				{
+					when: "Begin work on your brief.*Core Identity Profile",
+					whenAny: "CORE-BRIEF-MARKER-42",
+					whenNot: "CORE-BRIEF-MARKER-42",
+					times: 1,
+					reply: { tools: [tool("read", { path: "skill://autobio" }), tool("autobio_fold", { force: true })] },
+				},
+				{
+					when: "^tool:",
+					whenAny: all("FAKE-AUTOBIO-SKILL-OK", "FAKE-FOLD-OK", "hasBrief=true"),
+					whenNot: "FOLLOWUP-TURN-2",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator READY-AUTOBIO" })] },
+				},
+				{
+					when: '^tool: \\{"seq":',
+					whenNot: "FOLLOWUP-TURN-2",
+					times: 1,
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: '^tool:.*"woke":"end_turn"',
+					times: 1,
+					reply: { text: "Standing by for turn 2." },
+				},
+				{
+					when: "FOLLOWUP-TURN-2.*then end your turn\\.",
+					whenAny: "CORE-BRIEF-MARKER-42",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] DONE-AUTOBIO" })] },
+				},
+				{
+					when: '^tool: \\{"seq":',
+					whenAny: "FOLLOWUP-TURN-2",
+					reply: { text: "Done." },
+				},
+			],
+		},
+		"worker-b": {
+			rules: [
+				{
+					when: "Begin work on your brief.*Core Identity Profile",
+					whenAny: "FORK-BRIEF-MARKER-99",
+					whenNot: "FORK-BRIEF-MARKER-99",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] DONE-FORK" })] },
+				},
+				{
+					when: '^tool: \\{"seq":',
+					reply: { text: "Fork done." },
+				},
+			],
+		},
+	}),
+	runs: [{ prompt: "verify autobio worker", pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO] }],
+	check: (c, k) => {
+		k.eq(metrics(c)?.outcome?.value, "complete", "outcome");
+		const r = roster(c);
+		k.eq(r.longrun?.autobio, true, "roster records longrun.autobio === true");
+		k.eq(r.forked?.autobio, true, "roster records forked.autobio === true");
+		const profilePath = join(c.swarm, "profiles", "longrun.md");
+		k.ok(existsSync(profilePath), "worker profile written under <swarm_dir>/profiles/");
+		if (existsSync(profilePath)) {
+			k.eq(statSync(profilePath).mode & 0o777, 0o600, "worker profile is 0600");
+			const profile = readFileSync(profilePath, "utf8");
+			k.ok(profile.includes('name: "longrun"'), "profile frontmatter names worker");
+			k.ok(profile.includes("CORE-BRIEF-MARKER-42"), "profile body holds coordinator brief");
+		}
+		const sessionFile = r.longrun?.session_file ? join(c.swarm, "sessions", r.longrun.session_file) : "";
+		k.ok(sessionFile && existsSync(sessionFile), "worker session JSONL exists");
+		if (sessionFile && existsSync(sessionFile)) {
+			const entries = readFileSync(sessionFile, "utf8")
+				.trim()
+				.split("\n")
+				.map(
+					line =>
+						JSON.parse(line) as {
+							type?: string;
+							customType?: string;
+							content?: unknown;
+							data?: Record<string, unknown>;
+							message?: { role?: string; toolName?: string; isError?: boolean; content?: unknown; details?: Record<string, unknown> };
+						},
+				);
+			const cfg = entries.find(e => e.type === "custom" && e.customType === "omp-autobio:config")?.data as
+				| { enabled?: boolean; agentProfile?: { name?: string; path?: string }; overrides?: Record<string, unknown> }
+				| undefined;
+			k.ok(!!cfg, "omp-autobio:config custom entry seeded in worker transcript");
+			k.eq(cfg?.enabled, true, "autobio config enabled");
+			k.eq(cfg?.agentProfile?.name, "longrun", "autobio agentProfile name");
+			k.eq(cfg?.agentProfile?.path, profilePath, "autobio agentProfile path");
+			k.eq(cfg?.overrides?.enableInSubagents, true, "autobio enableInSubagents override");
+			k.eq(cfg?.overrides?.headConversationTokens, 0, "autobio headConversationTokens locked to 0");
+			k.ok(entries.some(e => e.type === "model_change"), "new autobio worker preserved native model_change journaling");
+			k.ok(entries.some(e => e.type === "thinking_level_change"), "new autobio worker preserved native thinking_level_change journaling");
+			// Prove autobio_fold ran with real ExtensionContext (exact worker session id + system prompt + models).
+			const foldResult = entries.find(
+				e => e.type === "message" && e.message?.role === "toolResult" && e.message?.toolName === "autobio_fold" && !e.message?.isError,
+			);
+			const foldText = JSON.stringify(foldResult?.message?.content ?? "");
+			k.ok(foldText.includes(`sid=${r.longrun?.conversation_id}`), "autobio_fold received worker's real ExtensionContext sessionManager");
+			k.ok(foldText.includes("hasBrief=true"), "autobio_fold ctx.getSystemPrompt() included Core Identity Profile");
+			k.ok(foldText.includes("model=mock/worker-a"), "autobio_fold ctx.model matched worker model");
+
+			// Prove turn 1 actually ended after woke:"end_turn" BEFORE FOLLOWUP-TURN-2 arrived as a separate idle wake.
+			const entryText = (e: (typeof entries)[number]): string => {
+				const raw = e.message?.content ?? e.content;
+				if (typeof raw === "string") return raw;
+				if (Array.isArray(raw)) return raw.map(b => (b && typeof b === "object" && "text" in b ? String((b as { text?: unknown }).text ?? "") : "")).join("\n");
+				return "";
+			};
+			const endTurnIdx = entries.findIndex(
+				e =>
+					e.type === "message" &&
+					e.message?.role === "toolResult" &&
+					e.message?.toolName === "swarm_wait" &&
+					(e.message?.details?.woke === "end_turn" || entryText(e).includes('"woke":"end_turn"')),
+			);
+			const standbyTextIdx = entries.findIndex(
+				(e, idx) => idx > endTurnIdx && e.type === "message" && e.message?.role === "assistant" && entryText(e).includes("Standing by for turn 2."),
+			);
+			const turn2WakeIdx = entries.findIndex(
+				(e, idx) => idx > standbyTextIdx && (e.type === "custom_message" || e.message?.role === "custom") && entryText(e).includes("FOLLOWUP-TURN-2") && entryText(e).includes("then end your turn."),
+			);
+			k.ok(endTurnIdx >= 0 && standbyTextIdx > endTurnIdx && turn2WakeIdx > standbyTextIdx, "turn 1 ended after end_turn standby before turn 2 wake arrived");
+		}
+
+		// Forked autobio worker inherits parent's upstream-valid non-null Head/segment state in history,
+		// then overrides it with a fresh zero-Head state.
+		const forkFile = r.forked?.session_file ? join(c.swarm, "sessions", r.forked.session_file) : "";
+		k.ok(forkFile && existsSync(forkFile), "forked worker session JSONL exists");
+		if (forkFile && existsSync(forkFile)) {
+			const fEntries = readFileSync(forkFile, "utf8")
+				.trim()
+				.split("\n")
+				.map(line => JSON.parse(line) as { type?: string; id?: string; customType?: string; data?: Record<string, unknown> });
+			const fIds = new Set(fEntries.map(e => e.id).filter((x): x is string => typeof x === "string"));
+			const fStates = fEntries.filter(e => e.type === "custom" && e.customType === "omp-autobio:state");
+			const parentState = fStates[0]?.data as
+				| {
+						headEndEntryId?: unknown;
+						segments?: Array<{ id?: unknown; startEntryId?: unknown; endEntryId?: unknown; authoredByModel?: unknown; toolsUsed?: unknown }>;
+				  }
+				| undefined;
+			const lastState = fStates.at(-1)?.data as { headEndEntryId?: unknown; segments?: unknown[] } | undefined;
+			k.ok(fStates.length >= 2, `forked transcript holds inherited parent state + child reset state (got ${fStates.length})`);
+			k.ok(typeof parentState?.headEndEntryId === "string" && fIds.has(parentState.headEndEntryId), "parent state had a valid on-branch headEndEntryId before fork");
+			const seg0 = parentState?.segments?.[0];
+			k.ok(
+				!!seg0 &&
+					typeof seg0.startEntryId === "string" &&
+					fIds.has(seg0.startEntryId) &&
+					typeof seg0.endEntryId === "string" &&
+					fIds.has(seg0.endEntryId) &&
+					typeof seg0.authoredByModel === "string" &&
+					Array.isArray(seg0.toolsUsed),
+				"parent state had an upstream-valid segment with real branch entry IDs before fork",
+			);
+			k.eq(lastState?.headEndEntryId, null, "forked autobio worker resets headEndEntryId to null");
+			k.eq(lastState?.segments, [], "forked autobio worker resets segments to []");
+		}
+
+		const workerReqs = requests(c, "worker-a");
+		k.ok(workerReqs.length >= 2, `worker made ${workerReqs.length} requests across two turns`);
+		k.ok(workerReqs[0]?.tools.includes("autobio_fold"), "restricted worker exposes autobio_fold");
+		k.ok(!workerReqs[0]?.last.includes("CORE-BRIEF-MARKER-42"), "turn 1 user prompt does not duplicate brief");
+		k.ok(board(c).some(m => m.agent === "longrun" && m.text.includes("DONE-AUTOBIO")), "worker completed turn 2 after end_turn standby");
+		k.ok(board(c).some(m => m.agent === "forked" && m.text.includes("DONE-FORK")), "forked autobio worker completed with its own brief");
+	},
+};
+
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14];

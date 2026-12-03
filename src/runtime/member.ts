@@ -137,6 +137,7 @@ export class Member {
 	brief = "";
 	briefSeq = 0;
 	briefPresented = false;
+	autobio = false;
 	channels: StoredSet = null;
 	sessionFile: string | null = null;
 	workspace: WorkspaceRecord;
@@ -327,6 +328,7 @@ export class Member {
 			r.brief_seq = this.briefSeq;
 			r.brief_presented = this.briefPresented;
 			if (this.task) r.task = this.task;
+			if (this.autobio) r.autobio = true;
 			r.wait_until = this.waitUntil;
 			r.last_park = this.lastPark;
 			r.killed_at = this.killedAt;
@@ -363,6 +365,7 @@ export function memberFromRecord(name: string, rec: MemberRecord): Member {
 	m.task = rec.task ?? "";
 	m.briefSeq = Number(rec.brief_seq) || 0;
 	m.briefPresented = rec.brief_presented === true;
+	m.autobio = rec.autobio === true;
 	m.channels = Array.isArray(rec.channels) ? rec.channels : null;
 	m.sessionFile = typeof rec.session_file === "string" ? rec.session_file : null;
 	m.restoreReadState(rec);

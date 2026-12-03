@@ -17,10 +17,10 @@ export function turnEndModel(model: ModelInfo | undefined): boolean {
 	return model !== undefined && TURN_END_PROVIDERS[model.provider] === true;
 }
 
-/** Interactive coordinators and members on a turn-end provider stand by by ending their turn. */
+/** Interactive coordinators on turn-end providers, turn-end members, and autobio workers stand by by ending their turn. */
 export function standsByAtTurnEnd(rt: SwarmRuntime, m: Member): boolean {
 	if (m.role === "coordinator") return !rt.binding.headless && turnEndModel(rt.binding.model());
-	return turnEndModel(m.session?.model);
+	return m.autobio || turnEndModel(m.session?.model);
 }
 
 const TOOL_INTERRUPT = "pi-agent-core.tool-interrupt";

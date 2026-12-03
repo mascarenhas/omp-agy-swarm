@@ -13,11 +13,24 @@ export class CoordinatorBinding implements CoordinatorPort {
 	settings: Settings | undefined;
 	/** The coordinator's self switch requested before a swarm exists (see CoordinatorPort). */
 	pendingSelfSwitch: PendingSwitch | undefined;
+	readonly #autobio: {
+		available: (sid: string) => boolean;
+		transportError: (model: ModelInfo | undefined) => string | undefined;
+	};
 
-	constructor(pi: ExtensionAPI, ctx: ExtensionContext, settings: Settings | undefined) {
+	constructor(
+		pi: ExtensionAPI,
+		ctx: ExtensionContext,
+		settings: Settings | undefined,
+		autobio: { available: (sid: string) => boolean; transportError: (model: ModelInfo | undefined) => string | undefined } = {
+			available: () => false,
+			transportError: () => undefined,
+		},
+	) {
 		this.pi = pi;
 		this.#ctx = ctx;
 		this.settings = settings;
+		this.#autobio = autobio;
 	}
 
 	update(ctx: ExtensionContext, settings: Settings | undefined): void {
@@ -98,6 +111,14 @@ export class CoordinatorBinding implements CoordinatorPort {
 		this.pi.setThinkingLevel(effort as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 	}
 
+
+	autobioAvailable(): boolean {
+		return this.#autobio.available(this.sessionId);
+	}
+
+	autobioTransportError(model: ModelInfo | undefined): string | undefined {
+		return this.#autobio.transportError(model ? this.hostModel(model) ?? model : undefined);
+	}
 	isStreaming(): boolean {
 		return !this.#ctx.isIdle();
 	}

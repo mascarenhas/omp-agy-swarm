@@ -31,6 +31,7 @@ const swarmEmpty = {
 	model: "",
 	workspace: "omit",
 	role: "omit",
+	autobio: null,
 	discard_ignored: null,
 	keep_workspace: null,
 	abandon: null,
@@ -122,7 +123,7 @@ const enums = {
 const fields: Record<Tool, Record<string, string>> = {
 	swarm: {
 		action: "string", name: "string", brief: "string", model: "string", effort: "string",
-		tasks: "array", n: "integer", fork: "string", workspace: "string", channels: "array", role: "string",
+		tasks: "array", n: "integer", fork: "string", workspace: "string", channels: "array", role: "string", autobio: "boolean",
 		discard_ignored: "boolean", keep_workspace: "boolean", summary: "string", abandon: "boolean", title: "string",
 		op: "string", channel: "string", topic: "string", query: "string", provider: "string", limit: "integer",
 	},
@@ -172,7 +173,7 @@ test("main and member schemas survive Google, Cursor and Antigravity CLI convers
 				["swarm", paddedAdd],
 				["swarm", legacyAdd],
 				["swarm", { ...paddedAdd, action: "scout", model: "mock/worker-b:low" }],
-				["swarm", { action: "add", name: null, brief: null, model: null, n: null, fork: null, discard_ignored: null, keep_workspace: null, summary: null, abandon: null, title: null, channel: null, topic: null, query: null, provider: null, limit: null }],
+				["swarm", { action: "add", name: null, brief: null, model: null, n: null, fork: null, autobio: null, discard_ignored: null, keep_workspace: null, summary: null, abandon: null, title: null, channel: null, topic: null, query: null, provider: null, limit: null }],
 				["post_message", { text: "padding probe", channel: "" }],
 				["post_message", { text: "padding probe", channel: null }],
 				["read_board", paddedRead],
@@ -194,5 +195,7 @@ test("renderers omit raw null or blank placeholders but show an explicit zero cu
 	expect(callLine("post_message", { text: "hello", channel: " " })).toBe("post");
 	expect(callLine("swarm", { action: "model", name: "" })).toBe(callLine("swarm", { action: "model" }));
 	expect(callLine("swarm", { action: "add", name: "probe", effort: "omit", role: "omit", workspace: "omit" })).toBe("swarm add probe");
+	expect(callLine("swarm", { action: "add", name: "probe", autobio: true })).toBe("swarm add probe (autobio)");
+	expect(callLine("swarm", { action: "add", name: "probe", autobio: false })).toBe("swarm add probe");
 	expect(callLine("swarm_wait", { timeout_seconds: 0 })).toBe("swarm_wait");
 });

@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { Board } from "../../src/board/board.ts";
 import { SUPPORTED_HOST } from "../../src/env.ts";
-import { firstMessage, roleBlock, skillBody, wakeText, workerContract } from "../../src/runtime/prompts.ts";
+import { autobioProfileMarkdown, autobioProfileName, firstMessage, roleBlock, skillBody, wakeText, workerContract } from "../../src/runtime/prompts.ts";
 import { REPO } from "../helpers/harness.ts";
 
 const SRC = join(REPO, "src");
@@ -178,5 +178,43 @@ describe("prompts", () => {
 		expect(w).toBe(
 			"[swarm] New on the board for you (p) — head #44\n(Your context was compacted.)\n! lexer failed\n#1 coordinator → @you · 21:04:10\n  @p take the tests\nMore posts follow: read_board until \"more\" is false. The post that woke you is #57.\nAct on the posts marked \"→ @you\", post the outcome, then call swarm_wait.",
 		);
+	});
+
+	test("autobio profile naming, markdown, contract and first message", () => {
+		expect(autobioProfileName("parser")).toBe("parser");
+		expect(autobioProfileName("sub")).toBe("swarm-sub");
+		expect(autobioProfileName("main")).toBe("swarm-main");
+		const md = autobioProfileMarkdown({
+			name: "sub",
+			addedBy: "coordinator",
+			brief: "## Role\nOwn parser.\n\n---\n\n## Initial task\nParse tokens.",
+			task: "slice 1",
+		});
+		expect(md).toStartWith('---\nname: "swarm-sub"\ndescription: "Swarm worker sub brief (added by coordinator)"\n---\n\n');
+		expect(md).toContain("## Role\nOwn parser.\n\n---\n\n## Initial task\nParse tokens.\n\nYour slice: slice 1\n");
+
+		const contract = workerContract({
+			name: "parser",
+			addedBy: "coordinator",
+			workspace: ws,
+			cwd: ws.path,
+			baseDesc: "commit abc",
+			swarmDir: "/s",
+			turnEndStandby: true,
+			autobio: true,
+		});
+		expect(contract).toContain("Core Identity Profile (Foundation Head above)");
+		expect(contract).toContain("with autobio enabled, default-mode standby ends the turn so completed turns can fold");
+		expect(contract).toContain("Autobiographical context (omp-autobio) is active");
+		expect(contract).toContain("skill://autobio");
+
+		const board = new Board({ boardMembers: () => [{ name: "p", role: "worker", addedSeq: 0, killedSeq: undefined }] });
+		const m = board.append({ seq: 1, agent: "coordinator", text: "@p heads up", time: "2026-11-20 21:04:10" });
+		const fm = firstMessage({ name: "p", addedBy: "coordinator", briefSeq: 3, brief: "SECRET_BRIEF_BODY", task: "SECRET_SLICE", early: [m], autobio: true });
+		expect(fm).toBe(
+			"[swarm] You are `p`. Begin work on your brief from coordinator (board #3), which is loaded in your Core Identity Profile above.\n\nAlso posted on the board while you were starting:\n#1 coordinator → @you · 21:04:10\n  @p heads up",
+		);
+		expect(fm).not.toContain("SECRET_BRIEF_BODY");
+		expect(fm).not.toContain("SECRET_SLICE");
 	});
 });

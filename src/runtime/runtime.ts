@@ -38,13 +38,14 @@ import {
 	type ThinkingCaps,
 	type UsageKind,
 	type WorkerSession,
+	WorkerAutobioError,
 	WorkerStartupUnstopped,
 } from "./ports.ts";
 import { compactedReminder, deliveryIdOf, onWorkerEvent } from "./settle.ts";
 import { claim, standsByAtTurnEnd, turnEndModel } from "./waits.ts";
 import { addWorktree, cwdInside, type DisposeResult, discardFreshWorktree, disposeWorkspace, type GitRunner, type PreparedGroup, prepareGroup, verifyWorktree } from "./workspace.ts";
-import { directMessageText, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { autobioProfileMarkdown, autobioProfileName, directMessageText, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { describeBase } from "./workspace.ts";
 import { DEFAULT_WORKER_TOOLS, HARD_EXCLUDED_TOOLS, hasKey, NARRATOR_TOOLS } from "../env.ts";
 
@@ -92,6 +93,7 @@ export interface AddGroup {
 	workspace: WorkspaceMode;
 	channels: string[] | undefined;
 	fork?: { source: string; file: string };
+	autobio?: boolean;
 }
 
 export interface AddOutcome {
@@ -937,6 +939,7 @@ export class SwarmRuntime {
 			m.lastReadSeq = head;
 			m.brief = group.brief;
 			m.task = spec.task ?? "";
+			m.autobio = group.autobio === true;
 			m.fork = group.fork?.source ?? "";
 			m.channels = group.channels ?? null;
 			m.model = modelKey(group.model);
@@ -1002,6 +1005,7 @@ export class SwarmRuntime {
 		if (!op) return null;
 		let ws: WorkspaceRecord | undefined;
 		let session: WorkerSession | undefined;
+		let createdProfilePath: string | undefined;
 		const check = (): void => {
 			if (!this.opValid(m, op)) throw new OpCancelled();
 		};
@@ -1022,6 +1026,22 @@ export class SwarmRuntime {
 			const model = group.model;
 			const toolNames = this.toolNamesFor(m.role);
 			const contract = this.#appendPrompt(m, ws, model);
+			let autobio: CreateWorkerOptions["autobio"];
+			if (m.autobio) {
+				const profilesDir = join(this.dir, "profiles");
+				mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
+				if (!lstatSync(profilesDir).isDirectory()) {
+					throw new WorkerAutobioError(`autobio profiles directory is not a regular directory: ${profilesDir}`);
+				}
+				const profilePath = this.#autobioProfilePath(m.name);
+				writeFileSync(
+					profilePath,
+					autobioProfileMarkdown({ name: m.name, addedBy: m.addedBy, brief: m.brief, task: m.task || undefined }),
+					{ flag: "wx", mode: 0o600 },
+				);
+				createdProfilePath = profilePath;
+				autobio = { profileName: autobioProfileName(m.name), profilePath };
+			}
 			session = await this.factory.create({
 				name: m.name,
 				role: m.role === "narrator" || m.role === "monitor" ? m.role : "worker",
@@ -1042,6 +1062,7 @@ export class SwarmRuntime {
 				appendSystemPrompt: contract,
 				mode: group.fork ? { kind: "fork", sourceFile: group.fork.file } : { kind: "new" },
 				enableLsp: m.role === "worker",
+				autobio,
 			});
 			check();
 			this.#attachSession(m, session, op.gen);
@@ -1055,19 +1076,48 @@ export class SwarmRuntime {
 			return true;
 		} catch (err) {
 			const cancelled = err instanceof OpCancelled || !this.opValid(m, op);
+			const afterDisposal = (p: Promise<unknown>, fn: () => void): void => {
+				void p.then(fn, fn);
+			};
+			const discardCreatedProfile = (force = false): void => {
+				// Remove an exclusively created profile unless the roster still retains a revivable member for it.
+				const revivable =
+					!force &&
+					this.members.get(m.name) === m &&
+					!m.killed &&
+					m.failure?.kind !== "start" &&
+					!!m.conversationId &&
+					!!m.sessionFile;
+				if (createdProfilePath && !revivable) {
+					try {
+						rmSync(createdProfilePath, { force: true });
+					} catch {}
+					createdProfilePath = undefined;
+				}
+			};
 			if (err instanceof WorkerStartupUnstopped) op.disposal = err.disposal;
 			if (session && !m.session) {
 				op.disposal = session.dispose();
 				await settleWithin(op.disposal, TIMING.killStopMs);
 			}
 			if (cancelled) {
-				if (m.killed || this.closing || m.gen !== op.gen) return null;
+				if (m.killed || this.closing || m.gen !== op.gen) {
+					if (op.disposal) afterDisposal(op.disposal, () => discardCreatedProfile());
+					else discardCreatedProfile();
+					return null;
+				}
 				if (op.cancelled && m.phase !== "killed") {
 					if (op.disposal) this.#trackDrain(m, op.disposal);
 					m.phase = "stopped";
 					m.failure = { kind: "start", text: "abandoned before its session started", at: new Date().toISOString(), at_seq: this.board.head, count: 1 };
+					if (op.disposal) afterDisposal(op.disposal, () => discardCreatedProfile(true));
+					else discardCreatedProfile(true);
 					this.flushStructural();
 					this.changed();
+				} else if (op.disposal) {
+					afterDisposal(op.disposal, () => discardCreatedProfile());
+				} else {
+					discardCreatedProfile();
 				}
 				return null;
 			}
@@ -1077,12 +1127,17 @@ export class SwarmRuntime {
 				this.#detachMember(m, "closing");
 				op.disposal = live.dispose();
 				if (await settleWithin(op.disposal, TIMING.killStopMs)) op.disposal = undefined;
-				if (m.killed || this.closing) return null;
+				if (m.killed || this.closing) {
+					if (op.disposal) afterDisposal(op.disposal, () => discardCreatedProfile(true));
+					else discardCreatedProfile(true);
+					return null;
+				}
 			}
 			if (op.disposal) {
 				m.op = undefined;
 				m.phase = "stopped";
 				m.failure = { kind: "start", text: "session construction failed and did not stop in time", at: new Date().toISOString(), at_seq: this.board.head, count: 1 };
+				afterDisposal(op.disposal, () => discardCreatedProfile(true));
 				this.#trackDrain(m, op.disposal);
 				this.flushStructural();
 				this.changed();
@@ -1090,6 +1145,7 @@ export class SwarmRuntime {
 			}
 			if (ws && ws.mode !== "inherit") await discardFreshWorktree(this.deps.git, ws).catch(() => {});
 			this.members.delete(m.name);
+			discardCreatedProfile(true);
 			this.flushStructural();
 			this.changed();
 			return err instanceof Error ? err.message : String(err);
@@ -1106,6 +1162,10 @@ export class SwarmRuntime {
 		return [...new Set([...allowed, ...MEMBER_TOOLS_BY_ROLE[role]])];
 	}
 
+	#autobioProfilePath(name: string): string {
+		return join(this.dir, "profiles", `${name}.md`);
+	}
+
 	#appendPrompt(m: Member, ws: WorkspaceRecord, model: ModelInfo | undefined): string {
 		const contract = workerContract({
 			name: m.name,
@@ -1115,7 +1175,8 @@ export class SwarmRuntime {
 			baseDesc: describeBase(ws),
 			swarmDir: this.dir,
 			backgroundJobs: m.role === "worker",
-			turnEndStandby: turnEndModel(model),
+			turnEndStandby: m.autobio || turnEndModel(model),
+			autobio: m.autobio,
 		});
 		if (m.role !== "narrator" && m.role !== "monitor") return contract;
 		let body = "";
@@ -1334,6 +1395,13 @@ export class SwarmRuntime {
 		if (!this.opValid(m, op)) return;
 		const model = this.binding.models().find(x => modelKey(x) === m.model);
 		if (m.model && !model) return fail("model_unavailable", `${m.model} is not available; set another with swarm{action:"model", name:"${m.name}", model:"…"}`);
+		if (m.autobio) {
+			if (!this.binding.autobioAvailable()) {
+				return fail("error", "omp-autobio is not loaded in this omp session; load omp-autobio to revive this worker");
+			}
+			const transportErr = this.binding.autobioTransportError(model);
+			if (transportErr) return fail("error", transportErr);
+		}
 		let session: WorkerSession;
 		try {
 			const toolNames = this.toolNamesFor(m.role);
@@ -1356,6 +1424,7 @@ export class SwarmRuntime {
 				appendSystemPrompt: this.#appendPrompt(m, m.workspace, model),
 				mode: { kind: "revive", file, conversationId: m.conversationId },
 				enableLsp: m.role === "worker",
+				autobio: m.autobio ? { profileName: autobioProfileName(m.name), profilePath: this.#autobioProfilePath(m.name) } : undefined,
 			});
 		} catch (err) {
 			if (err instanceof WorkerStartupUnstopped) {
@@ -1363,6 +1432,7 @@ export class SwarmRuntime {
 				if (this.opValid(m, op)) this.#trackDrain(m, op.disposal);
 				return fail("error", err.message);
 			}
+			if (err instanceof WorkerAutobioError) return fail("error", err.message);
 			const text = err instanceof Error ? err.message : String(err);
 			const lost = /ENOENT|no such file|missing|does not match|conversation/i.test(text);
 			return fail(lost ? "lost" : "error", lost ? `transcript missing or mismatched: ${text}` : text);
@@ -1728,6 +1798,7 @@ export class SwarmRuntime {
 		if (m.stats.tokens) row.tokens = m.stats.tokens;
 		if (m.stats.cost) row.cost = Number(m.stats.cost.toFixed(6));
 		if (m.workspace.state === "retained") row.workspace_retained = m.workspace.retained_reason;
+		if (m.autobio) row.autobio = true;
 		return row;
 	}
 

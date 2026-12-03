@@ -12,7 +12,7 @@ const OMIT_UNUSED = " Omit unused optional arguments; use null if your tool-call
 
 export const DESCRIPTIONS = {
 	swarm:
-		"Manage the swarm: parallel worker agents sharing one message board. Actions: status | models | add | model | scout | kill | revive | finish | title | channel. add{name, brief, model?, effort?, tasks?|n?, fork?, workspace?, channels?, role?} starts a worker and posts its brief as `@name brief`; without model/effort it runs on yours. model{name?, model?, effort?} changes a waiting member's (or your own) model or effort; it keeps its conversation. scout{model?, effort?} configures scouts for newly added or revived workers; omitting both resets the override. " +
+		"Manage the swarm: parallel worker agents sharing one message board. Actions: status | models | add | model | scout | kill | revive | finish | title | channel. add{name, brief, model?, effort?, tasks?|n?, fork?, workspace?, channels?, role?, autobio?} starts a worker and posts its brief as `@name brief`; without model/effort it runs on yours; autobio:true enables omp-autobio context folding (when omp-autobio is loaded) using brief as the worker's Core Identity Profile. model{name?, model?, effort?} changes a waiting member's (or your own) model or effort; it keeps its conversation. scout{model?, effort?} configures scouts for newly added or revived workers; omitting both resets the override. " +
 		`Scout effort defaults to ${DEFAULT_SCOUT_EFFORT}, including model-only overrides, unless a configured selector suffix or custom scout profile specifies effort. An explicit swarm effort wins. Worker model pins, where allowed, are capped by the lower of task.maxEffort and the swarm effort (default ${DEFAULT_SCOUT_EFFORT}); swarm effort off disables worker model pins. ` +
 		"kill{name} is permanent. workspace: inherit = your working copy; share = its own git worktree starting from your working copy as it stands (uncommitted changes included, ignored files not); branch = its own worktree from your last commit. models{query?, provider?} lists runnable models with their effort levels. Coordinators: read skill://swarm before the first add." +
 		' Omit unused parameters; use "omit" for unused enum fields, [] for arrays, or null for other optional fields.',
@@ -28,7 +28,7 @@ export const DESCRIPTIONS = {
 		OMIT_UNUSED,
 	swarm_wait_worker:
 		"Sleep until a board post names you (mentions_only:false: any visible post), omp has background work ready, or timeout_seconds pass. woke:job means omp will deliver background work after the tool returns. For standby, omit the timeout. Call it as the only tool call of its response. " +
-		'On antigravity-cli, untimed standby returns woke:"end_turn" instead: end your turn; posts wake you.' +
+		'On antigravity-cli or autobio workers, untimed standby returns woke:"end_turn" instead: end your turn; posts wake you.' +
 		OMIT_UNUSED,
 } as const;
 
@@ -66,6 +66,7 @@ export function buildSchemas(z: Zod): Schemas {
 			workspace: choice(["inherit", "share", "branch"]).describe("add: where the worker works (defaults to inherit)"),
 			channels: array.describe('add: initial subscriptions; first is the brief channel; [] omits; ["main"] selects only main'),
 			role: choice(["worker", "narrator", "monitor"]).describe("add: defaults to worker"),
+			autobio: bool.describe("add: enable omp-autobio context folding for this worker (uses brief as Core Identity Profile; requires omp-autobio)"),
 			discard_ignored: bool.describe("kill: also remove ignored files in the worktree"),
 			keep_workspace: bool.describe("kill: keep the worktree"),
 			summary: text.describe("finish: the [done] summary (no @mentions)"),
