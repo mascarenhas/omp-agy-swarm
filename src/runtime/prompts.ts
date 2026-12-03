@@ -13,6 +13,8 @@ export interface ContractInput {
 	backgroundJobs?: boolean;
 	/** The member's provider bills a turn only when it ends, so standby ends the turn (see waits.ts). */
 	turnEndStandby?: boolean;
+	/** Whether omp-autobio context folding is active (brief lives in Foundation Head; standby ends turns). */
+	autobio?: boolean;
 }
 
 export function workspaceParagraph(ws: WorkspaceRecord, cwd: string, baseDesc: string): string {
@@ -25,14 +27,31 @@ export function workspaceParagraph(ws: WorkspaceRecord, cwd: string, baseDesc: s
 	);
 }
 
+/** Valid omp-autobio agent profile name for a swarm member (omp-autobio reserves "main" and "sub"). */
+export function autobioProfileName(memberName: string): string {
+	const lower = memberName.trim().toLowerCase();
+	return lower === "main" || lower === "sub" ? `swarm-${memberName.trim()}` : memberName.trim();
+}
+
+/** Renders a worker's coordinator brief as a valid omp-autobio core identity profile document. */
+export function autobioProfileMarkdown(input: { name: string; addedBy: string; brief: string; task?: string }): string {
+	const profileName = autobioProfileName(input.name);
+	const description = `Swarm worker ${input.name} brief (added by ${input.addedBy || "coordinator"})`;
+	const body = input.task ? `${input.brief.trim()}\n\nYour slice: ${input.task.trim()}` : input.brief.trim();
+	return `---\nname: ${JSON.stringify(profileName)}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`;
+}
+
 export function workerContract(c: ContractInput): string {
 	const by = c.addedBy || "coordinator";
 	const jobWoke = c.backgroundJobs ? `, or woke:"job" if omp has background work ready to deliver next` : "";
+	const standbyReason = c.autobio
+		? "with autobio enabled, default-mode standby ends the turn so completed turns can fold"
+		: "on your model, standby ends the turn";
 	const waitTool = c.turnEndStandby
 		? `- swarm_wait{mentions_only?, timeout_seconds}: wake yourself on a deadline: sleep until a post names you
   (mentions_only:false: any post you can see) or timeout_seconds pass. It returns the new posts${jobWoke}.
-  Without timeout_seconds it returns woke:"end_turn" at once: on your model, standby ends the turn. Call it on its
-  own: it must be the only tool call of its response.`
+  Without timeout_seconds in your default wake mode (when nothing is pending), it returns woke:"end_turn" once per run:
+  ${standbyReason}. Call it on its own: it must be the only tool call of its response.`
 		: `- swarm_wait{mentions_only?, timeout_seconds?}: sleep until a post names you (mentions_only:false: any post you can
   see; timeout_seconds: at the latest then). It returns the new posts${jobWoke}. Call it on its own:
   it must be the only tool call of its response.`;
@@ -60,8 +79,9 @@ ${waitTool}
   "revive" or "model" a helper you added; "model" with no name to change your own model or effort.
 
 How you work
-1. Your brief is your first message and is also on the board. It is everything you own. Do that piece; never edit
-   files another member owns.
+1. ${c.autobio
+		? "Your brief is in your Core Identity Profile (Foundation Head above) and is also on the board. It stays pinned in context across folds. Do that piece; never edit files another member owns."
+		: "Your brief is your first message and is also on the board. It is everything you own. Do that piece; never edit\n   files another member owns."}
 2. Report on the board, not in your reply: nobody reads your reply text. When the piece is finished, post once:
    the @name your brief tells you to report to (default @${by}), then \`[done]\`, then what changed, where, and
    the evidence (test output, diff summary). If you are blocked or need a decision, post \`@${by} [blocked] …\`
@@ -77,6 +97,7 @@ ${standby}
 
 You are not a task subagent: there is no \`yield\` and no parent reading your reply. Run the builds and tests your
 brief asks for yourself. Your output is your files and your board posts.
+${c.autobio ? "Autobiographical context (omp-autobio) is active: your brief is pinned in your Core Identity Profile in the Foundation Head across folds while completed turns condense into first-person memory segments (no part of turn 1 is locked). End your turn for standby so completed turns can fold; use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n" : ""}\
 ${c.backgroundJobs ? `For long or noisy commands, use managed background bash (async:true) rather than blocking. Your jobs share your working copy while you edit. Use read proc:// to list your jobs, read proc://<id> to inspect one, or write proc://<id>/kill with empty content to cancel it. ${whileJobsRun} while work runs; omp delivers results, so do not poll.\n` : ""}\
 ${workspaceParagraph(c.workspace, c.cwd, c.baseDesc)}
 Swarm directory (shared files; save screenshots under its shots/ folder): ${c.swarmDir}
@@ -106,14 +127,22 @@ export interface FirstMessageInput {
 	forkSource?: string;
 	/** Posts addressed to the member while it was starting (presented with the brief). */
 	early: BoardMessage[];
+	/** When true, the brief is already loaded in the worker's Core Identity Profile (Foundation Head). */
+	autobio?: boolean;
 }
 
 export function firstMessage(f: FirstMessageInput): string {
 	const parts: string[] = [];
 	if (f.forkSource)
 		parts.push(`You were forked from \`${f.forkSource}\`'s conversation; everything above is its history, not yours.`);
-	parts.push(`[swarm] You are \`${f.name}\`. Brief from ${f.addedBy || "coordinator"} (board #${f.briefSeq}):\n\n${f.brief}`);
-	if (f.task) parts[parts.length - 1] += `\n\nYour slice: ${f.task}`;
+	if (f.autobio) {
+		parts.push(
+			`[swarm] You are \`${f.name}\`. Begin work on your brief from ${f.addedBy || "coordinator"} (board #${f.briefSeq}), which is loaded in your Core Identity Profile above.`,
+		);
+	} else {
+		parts.push(`[swarm] You are \`${f.name}\`. Brief from ${f.addedBy || "coordinator"} (board #${f.briefSeq}):\n\n${f.brief}`);
+		if (f.task) parts[parts.length - 1] += `\n\nYour slice: ${f.task}`;
+	}
 	if (f.early.length) {
 		parts.push(
 			["Also posted on the board while you were starting:", ...f.early.map(p => formatPost(p, f.name))].join("\n"),

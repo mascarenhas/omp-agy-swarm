@@ -8,7 +8,7 @@ import { MEMBER_TOOL_NAMES, readEnv, SUPPORTED_HOST, TIMING } from "./env.ts";
 import { CoordinatorBinding } from "./runtime/coordinator.ts";
 import { stopGate } from "./runtime/gate.ts";
 import { applyPreSwarmSwitch } from "./runtime/models.ts";
-import { createSessionFactory, HOST_VERSION, mainCanResume, scopedSettings, thinkingCaps } from "./runtime/omp-adapter.ts";
+import { autobioAvailable, autobioTransportError, createSessionFactory, HOST_VERSION, mainCanResume, scopedSettings, thinkingCaps } from "./runtime/omp-adapter.ts";
 import type { HostMessage } from "./runtime/ports.ts";
 import { parseDirectMessage } from "./runtime/prompts.ts";
 import { registry } from "./runtime/registry.ts";
@@ -37,7 +37,7 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 
 	const bind = (ctx: ExtensionContext): CoordinatorBinding => {
 		const settings = scopedSettings();
-		if (!binding) binding = new CoordinatorBinding(pi, ctx, settings);
+		if (!binding) binding = new CoordinatorBinding(pi, ctx, settings, { available: autobioAvailable, transportError: autobioTransportError });
 		else binding.update(ctx, settings);
 		return binding;
 	};

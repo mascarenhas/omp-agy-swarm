@@ -118,6 +118,7 @@ export interface MemberRecord {
 	brief_seq?: number;
 	brief_presented?: boolean;
 	task?: string;
+	autobio?: boolean;
 	channels: StoredSet;
 	session_file: string | null;
 	workspace: WorkspaceRecord;

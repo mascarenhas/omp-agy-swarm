@@ -26,7 +26,7 @@ function callText(tool: string, args: Record<string, unknown>): string {
 			const a = String(args.action ?? "");
 			const effort = args.effort === "omit" ? undefined : args.effort;
 			if (a === "add") {
-				const bits = [shortModel(args.model), effort, args.workspace !== "inherit" && args.workspace !== "omit" && args.workspace]
+				const bits = [shortModel(args.model), effort, args.workspace !== "inherit" && args.workspace !== "omit" && args.workspace, args.autobio === true && "autobio"]
 					.filter(Boolean)
 					.join(" · ");
 				const who = args.role && args.role !== "worker" && args.role !== "omit" ? String(args.role) : name;

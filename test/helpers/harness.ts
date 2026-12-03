@@ -83,6 +83,7 @@ export class FakeBinding implements CoordinatorPort {
 	file: string | undefined;
 	/** Called for each wake sent to the interactive coordinator. */
 	onWake: ((m: CustomWakeMessage) => void) | undefined;
+	autobio = false;
 
 	constructor(sid: string, mode: "tui" | "rpc" | "print" | "json", cwd: string) {
 		this.sessionId = sid;
@@ -113,6 +114,16 @@ export class FakeBinding implements CoordinatorPort {
 	}
 	hasAuth(model: ModelInfo): boolean {
 		return model.id !== "noauth";
+	}
+	autobioAvailable(): boolean {
+		return this.autobio;
+	}
+	autobioTransportError(model: ModelInfo | undefined): string | undefined {
+		if (!model) return undefined;
+		if (model.provider === "antigravity-cli" || model.provider === "cursor" || model.api === "antigravity-acp") {
+			return `autobio is not supported for ${model.provider}/${model.id}: server-side transport`;
+		}
+		return undefined;
 	}
 	async setModel(model: ModelInfo): Promise<boolean> {
 		if (this.setModelResult === "throw") throw new Error("setModel failed");

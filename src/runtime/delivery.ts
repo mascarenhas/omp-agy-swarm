@@ -348,6 +348,7 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 			task: m.brief ? m.task || undefined : undefined,
 			forkSource: m.fork || undefined,
 			early,
+			autobio: m.autobio,
 		});
 		d.carriesBrief = true;
 		d.carriesPosts = early.length > 0;

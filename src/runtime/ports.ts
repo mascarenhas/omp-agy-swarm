@@ -8,6 +8,7 @@ import type { ScoutOverride } from "../board/types.ts";
 export interface ModelInfo {
 	provider: string;
 	id: string;
+	api?: string;
 	name?: string;
 	reasoning?: boolean;
 	contextWindow?: number | null;
@@ -190,6 +191,21 @@ export class WorkerStartupUnstopped extends Error {
 	}
 }
 
+/** Worker startup or revival failed on an autobio prerequisite/profile (retryable, not a lost transcript). */
+export class WorkerAutobioError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "WorkerAutobioError";
+	}
+}
+
+export interface AutobioWorkerOptions {
+	/** Valid omp-autobio profile name (never "main" or "sub"). */
+	profileName: string;
+	/** Absolute path to the worker's core identity profile file (<swarm_dir>/profiles/<name>.md). */
+	profilePath: string;
+}
+
 export interface CreateWorkerOptions {
 	name: string;
 	role: "worker" | "narrator" | "monitor";
@@ -216,6 +232,7 @@ export interface CreateWorkerOptions {
 	appendSystemPrompt: string;
 	mode: SessionMode;
 	enableLsp: boolean;
+	autobio?: AutobioWorkerOptions;
 }
 
 export interface SessionFactory {
@@ -261,6 +278,8 @@ export interface CoordinatorPort {
 	models(): ModelInfo[];
 	resolveModel(spec: string): ModelInfo | undefined;
 	hasAuth(model: ModelInfo): boolean;
+	autobioAvailable(): boolean;
+	autobioTransportError(model: ModelInfo | undefined): string | undefined;
 	setModel(model: ModelInfo): Promise<boolean>;
 	setThinkingLevel(effort: string): void;
 	isStreaming(): boolean;

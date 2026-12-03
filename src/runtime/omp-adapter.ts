@@ -2,7 +2,7 @@
 // Every import is static: the compiled omp binary resolves @oh-my-pi/* only through static
 // imports (H1). Restricted workers register in the host's process-global registry with CAS.
 
-import { mkdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
@@ -35,12 +35,13 @@ import { cfgTaskAgentModelOverrides, cfgTaskMaxEffort } from "@oh-my-pi/pi-codin
 import { TASK_SUBAGENT_EVENT_CHANNEL, type SubagentEventPayload } from "@oh-my-pi/pi-coding-agent/task/types";
 import { cfgAsyncMaxJobs, cfgAsyncPrintWake } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import type { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
+import { parseFrontmatter } from "@oh-my-pi/pi-utils";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { DEFAULT_SCOUT_EFFORT, EFFORTS, isEffort, raceTimeout, TIMING } from "../env.ts";
 import { HubBridge } from "./hub-bridge.ts";
 import { preferredAgentId } from "./member.ts";
 import type { CoordinatorBinding } from "./coordinator.ts";
-import { WorkerStartupUnstopped } from "./ports.ts";
+import { WorkerAutobioError, WorkerStartupUnstopped } from "./ports.ts";
 import { leasePrintWake } from "./print-wake.ts";
 import type {
 	CreateWorkerOptions,
@@ -58,6 +59,276 @@ import type {
 	WorkerIdentity,
 	WorkerSession,
 } from "./ports.ts";
+
+type PreparedExtension = NonNullable<CreateAgentSessionOptions["preloadedPreparedExtensions"]>[number];
+type RegisteredToolDef = Parameters<ExtensionAPI["registerTool"]>[0];
+
+const AUTOBIO_EXTENSION_NAME = "omp-autobio";
+const AUTOBIO_CONFIG_ENTRY_TYPE = "omp-autobio:config";
+const AUTOBIO_STATE_ENTRY_TYPE = "omp-autobio:state";
+const AUTOBIO_FOLD_TOOL = "autobio_fold";
+const AUTOBIO_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const AUTOBIO_RESERVED_PROFILE_NAMES: Readonly<Record<string, true>> = { main: true, sub: true };
+const AUTOBIO_UNSUPPORTED_APIS: Readonly<Record<string, true>> = {
+	"antigravity-acp": true,
+	"cursor-agent": true,
+	"gitlab-duo-agent": true,
+	"devin-agent": true,
+};
+const AUTOBIO_UNSUPPORTED_PROVIDERS: Readonly<Record<string, true>> = {
+	"antigravity-cli": true,
+	cursor: true,
+	"gitlab-duo-agent": true,
+	devin: true,
+};
+
+/** Returns a user-facing refusal reason when `model` uses a server-side transport omp-autobio cannot fold. */
+export function autobioTransportError(model: ModelInfo | undefined): string | undefined {
+	if (!model) return undefined;
+	const badApi = model.api !== undefined && Object.hasOwn(AUTOBIO_UNSUPPORTED_APIS, model.api);
+	const badProvider = Object.hasOwn(AUTOBIO_UNSUPPORTED_PROVIDERS, model.provider);
+	if (!badApi && !badProvider) return undefined;
+	const apiSuffix = model.api ? ` (${model.api})` : "";
+	return `autobio is not supported for ${model.provider}/${model.id}${apiSuffix}: that transport keeps server-side conversation state that omp-autobio cannot fold`;
+}
+
+function findPackageRoot(entryPath: string, expectedName: string): string | undefined {
+	if (!entryPath || entryPath.startsWith("<")) return undefined;
+	const candidates = [entryPath];
+	try {
+		const real = realpathSync(entryPath);
+		if (real !== entryPath) candidates.push(real);
+	} catch {}
+	for (const candidate of candidates) {
+		let dir = dirname(candidate);
+		for (let depth = 0; depth < 4; depth++) {
+			const pkgPath = join(dir, "package.json");
+			if (existsSync(pkgPath)) {
+				try {
+					const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
+					if (pkg.name === expectedName) return dir;
+				} catch {}
+				break;
+			}
+			const parent = dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+		}
+	}
+	return undefined;
+}
+
+export interface AutobioHostExtension {
+	prepared: PreparedExtension;
+	packageRoot: string;
+}
+
+export interface RegisteredToolRef {
+	readonly extensionPath: string;
+	readonly definition: { readonly name: string };
+}
+
+/**
+ * Matches an active `omp-autobio` extension: requires BOTH a prepared module belonging to the
+ * `omp-autobio` package AND an active `autobio_fold` tool owned by that same entrypoint in the
+ * host runner. Rejects failed binds and unrelated extensions registering `autobio_fold`.
+ */
+export function matchAutobioExtension(
+	preparedExtensions: readonly PreparedExtension[],
+	registeredTools: readonly RegisteredToolRef[],
+): AutobioHostExtension | undefined {
+	const foldTools = registeredTools.filter(t => t.definition.name === AUTOBIO_FOLD_TOOL);
+	if (!foldTools.length) return undefined;
+	for (const prepared of preparedExtensions) {
+		if (prepared.factory === null || prepared.error !== null) continue;
+		const packageRoot = findPackageRoot(prepared.resolvedPath, AUTOBIO_EXTENSION_NAME);
+		if (!packageRoot) continue;
+		const ownsTool = foldTools.some(
+			tool => sameRealPath(prepared.resolvedPath, tool.extensionPath) || sameRealPath(prepared.path, tool.extensionPath),
+		);
+		if (ownsTool) return { prepared, packageRoot };
+	}
+	return undefined;
+}
+
+function findAutobioExtension(sid: string): AutobioHostExtension | undefined {
+	const main = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
+	if (!(main instanceof AgentSession) || main.sessionManager.getSessionId() !== sid) return undefined;
+	return matchAutobioExtension(
+		main.preparedExtensions ?? [],
+		main.extensionRunner?.getAllRegisteredTools() ?? [],
+	);
+}
+
+/** Whether `omp-autobio` is loaded and bound in the main session identified by `sid`. */
+export function autobioAvailable(sid: string): boolean {
+	return findAutobioExtension(sid) !== undefined;
+}
+
+/**
+ * Validates an on-disk `omp-autobio` agent profile using the host's frontmatter parser.
+ * Throws `WorkerAutobioError` (retryable, never `lost`) when missing, unreadable, or malformed.
+ */
+export function validateAutobioProfileFile(profilePath: string): { name: string; description: string } {
+	let raw: string;
+	try {
+		const st = lstatSync(profilePath);
+		if (!st.isFile()) throw new WorkerAutobioError(`autobio profile is not a regular file: ${profilePath}`);
+		raw = readFileSync(profilePath, "utf8");
+	} catch (err) {
+		if (err instanceof WorkerAutobioError) throw err;
+		throw new WorkerAutobioError(`autobio profile unavailable (${profilePath}): ${err instanceof Error ? err.message : String(err)}`);
+	}
+	const normalized = raw.replace(/\r\n?/g, "\n");
+	const comments = /^(?:\s*<!--[\s\S]*?-->)+\s*/.exec(normalized)?.[0] ?? "";
+	const start = normalized.startsWith("---\n", comments.length) ? comments.length : -1;
+	if (start < 0 || normalized.indexOf("\n---", start + 3) < 0) {
+		throw new WorkerAutobioError(`autobio profile invalid (${profilePath}): missing YAML frontmatter`);
+	}
+	let frontmatter: Record<string, unknown>;
+	let body: string;
+	try {
+		({ frontmatter, body } = parseFrontmatter(raw, { location: profilePath, level: "fatal" }));
+	} catch (err) {
+		throw new WorkerAutobioError(`autobio profile invalid (${profilePath}): ${err instanceof Error ? err.message : String(err)}`);
+	}
+	const name = typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
+	const description = typeof frontmatter.description === "string" ? frontmatter.description.trim() : "";
+	if (!name || !description) {
+		throw new WorkerAutobioError(`autobio profile invalid (${profilePath}): frontmatter requires non-empty string "name" and "description"`);
+	}
+	if (!AUTOBIO_PROFILE_NAME_RE.test(name) || Object.hasOwn(AUTOBIO_RESERVED_PROFILE_NAMES, name.toLowerCase())) {
+		throw new WorkerAutobioError(`autobio profile invalid (${profilePath}): unsupported profile name "${name}"`);
+	}
+	if (!body.trim()) {
+		throw new WorkerAutobioError(`autobio profile invalid (${profilePath}): body is empty`);
+	}
+	return { name, description };
+}
+
+/**
+ * Marks an extension `ToolDefinition` so omp's `sdk.ts` keeps it on the `ToolDefinition` path
+ * (`isCustomTool` checks `!("__isToolDefinition" in tool)`), preserving `defaultInactive`,
+ * `approval`, and the full `(toolCallId, params, signal, onUpdate, ExtensionContext)` signature.
+ */
+function markToolDefinition(tool: RegisteredToolDef): CustomTool {
+	return Object.create(Object.getPrototypeOf(tool) as object | null, {
+		...Object.getOwnPropertyDescriptors(tool),
+		__isToolDefinition: { value: true, enumerable: false, configurable: true },
+	}) as unknown as CustomTool;
+}
+
+/**
+ * Wraps `omp-autobio`'s factory so tools registered on the intended initial worker bind are also
+ * surfaced through `options.customTools` (marked as `ToolDefinition`s) under `restrictToolNames`.
+ * The capture sink is released after that first bind so forwarding `preparedExtensions` to nested
+ * in-process scouts never mutates the parent worker's tool list.
+ */
+export function wrapAutobioExtension(prepared: PreparedExtension, sink: CustomTool[]): PreparedExtension {
+	const original = prepared.factory!;
+	let activeSink: CustomTool[] | undefined = sink;
+	return {
+		path: prepared.path,
+		resolvedPath: prepared.resolvedPath,
+		error: null,
+		factory: api => {
+			const capture = activeSink;
+			activeSink = undefined;
+			if (!capture) return original(api);
+			const proxied = new Proxy(api, {
+				get(target, prop) {
+					if (prop === "registerTool") {
+						return (tool: RegisteredToolDef) => {
+							capture.push(markToolDefinition(tool));
+							return target.registerTool(tool);
+						};
+					}
+					const value: unknown = Reflect.get(target, prop, target);
+					return typeof value === "function" && !Object.hasOwn(target, prop) ? value.bind(target) : value;
+				},
+			});
+			return original(proxied);
+		},
+	};
+}
+
+interface AutobioSessionConfigData {
+	version: 1;
+	enabled?: boolean;
+	agentProfile?: { name: string; path: string } | null;
+	overrides?: Record<string, unknown>;
+}
+
+function isValidAutobioConfigEntry(data: unknown): data is AutobioSessionConfigData {
+	if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+	const rec = data as Record<string, unknown>;
+	if (rec.version !== 1) return false;
+	if (rec.enabled !== undefined && typeof rec.enabled !== "boolean") return false;
+	if (rec.overrides !== undefined && (!rec.overrides || typeof rec.overrides !== "object" || Array.isArray(rec.overrides))) {
+		return false;
+	}
+	if (rec.agentProfile !== undefined && rec.agentProfile !== null) {
+		if (typeof rec.agentProfile !== "object" || Array.isArray(rec.agentProfile)) return false;
+		const p = rec.agentProfile as Record<string, unknown>;
+		if (typeof p.name !== "string" || typeof p.path !== "string") return false;
+	}
+	return true;
+}
+
+/**
+ * Reads the effective v1 `omp-autobio:config` entry from a session branch after the last
+ * `reset_boundary`, skipping malformed entries (matching `omp-autobio/src/branch.ts`).
+ */
+export function effectiveAutobioConfig(entries: readonly { type?: string; customType?: string; data?: unknown }[]): AutobioSessionConfigData | undefined {
+	let resetIndex = -1;
+	for (let i = 0; i < entries.length; i++) {
+		if (entries[i]?.type === "reset_boundary") resetIndex = i;
+	}
+	for (let i = entries.length - 1; i > resetIndex; i--) {
+		const entry = entries[i];
+		if (entry?.type === "custom" && entry.customType === AUTOBIO_CONFIG_ENTRY_TYPE && isValidAutobioConfigEntry(entry.data)) {
+			return entry.data;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Validates a revived worker's effective `omp-autobio:config` binding and on-disk profile against
+ * the expected worker identity. Throws retryable `WorkerAutobioError` on any mismatch or damage.
+ */
+export function validateRevivedAutobioBinding(
+	entries: readonly { type?: string; customType?: string; data?: unknown }[],
+	expected: { workerName: string; profileName: string; profilePath: string },
+): void {
+	const cfg = effectiveAutobioConfig(entries);
+	if (!cfg || cfg.enabled !== true) {
+		throw new WorkerAutobioError(`worker "${expected.workerName}" transcript has no active v1 omp-autobio:config binding`);
+	}
+	if (cfg.overrides?.enableInSubagents !== true) {
+		throw new WorkerAutobioError(`worker "${expected.workerName}" transcript omp-autobio:config lacks overrides.enableInSubagents === true`);
+	}
+	if (cfg.overrides?.headConversationTokens !== 0) {
+		throw new WorkerAutobioError(`worker "${expected.workerName}" transcript omp-autobio:config does not preserve overrides.headConversationTokens === 0`);
+	}
+	const profile = cfg.agentProfile;
+	if (!profile || !profile.path.trim() || profile.name !== expected.profileName) {
+		throw new WorkerAutobioError(
+			`worker "${expected.workerName}" transcript omp-autobio:config profile binding (${JSON.stringify(profile)}) does not match expected profile "${expected.profileName}"`,
+		);
+	}
+	const parsed = validateAutobioProfileFile(profile.path);
+	if (parsed.name !== expected.profileName) {
+		throw new WorkerAutobioError(
+			`autobio profile "${profile.path}" declares name "${parsed.name}", expected "${expected.profileName}"`,
+		);
+	}
+	if (!sameRealPath(profile.path, expected.profilePath)) {
+		throw new WorkerAutobioError(
+			`worker "${expected.workerName}" transcript omp-autobio:config points to "${profile.path}", expected "${expected.profilePath}"`,
+		);
+	}
+}
 
 export const HOST_VERSION: string = VERSION;
 
@@ -810,6 +1081,9 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			const rootFile = binding.sessionFile();
 			const base = binding.settings;
 			if (!base) throw new Error("the coordinator's settings are not captured yet");
+			const autobioHost = o.autobio ? findAutobioExtension(coordinatorId) : undefined;
+			if (o.autobio && !autobioHost) throw new WorkerAutobioError("omp-autobio is not loaded in this omp session");
+			if (o.autobio && o.mode.kind !== "revive") validateAutobioProfileFile(o.autobio.profilePath);
 			const jobs = o.role === "worker"
 				? (manager ??= new AsyncJobManager({ maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(base)) }))
 				: undefined;
@@ -867,6 +1141,25 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				sessionManager = await SessionManager.inMemory(o.cwd).persistCopy({ sessionDir: sessionsDir, suppressBreadcrumb: true });
 			}
 			const model: Model | undefined = o.model ? binding.hostModel(o.model) : undefined;
+			if (o.autobio) {
+				const transportErr = autobioTransportError(model ?? o.model);
+				if (transportErr) {
+					await sessionManager.close().catch(() => {});
+					throw new WorkerAutobioError(transportErr);
+				}
+				if (o.mode.kind === "revive") {
+					try {
+						validateRevivedAutobioBinding(sessionManager.getBranch(), {
+							workerName: o.name,
+							profileName: o.autobio.profileName,
+							profilePath: o.autobio.profilePath,
+						});
+					} catch (err) {
+						await sessionManager.close().catch(() => {});
+						throw err;
+					}
+				}
+			}
 			const registry = AgentRegistry.global();
 			const lifecycle = AgentLifecycleManager.global();
 			const file = sessionManager.getSessionFile();
@@ -906,33 +1199,10 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						const scout = override.effort ? `${override.model}:${override.effort}` : override.model;
 						cfgTaskAgentModelOverrides.override(settings, { ...native, scout });
 					}
-					const { session } = await createAgentSession({
-						cwd: o.cwd,
-						authStorage: binding.ctx.modelRegistry.authStorage,
-						modelRegistry: binding.ctx.modelRegistry,
-						settings,
-						asyncJobManager: jobs,
-						sessionManager,
-						costGate,
-						model,
-						thinkingLevel: o.effort as CreateAgentSessionOptions["thinkingLevel"],
-						restrictToolNames: true,
-						allowRestrictedCustomTools: true,
-						toolNames: o.toolNames,
-						customTools: o.customTools as CustomTool[],
-						disableExtensionDiscovery: true,
-						enableMCP: false,
-						enableIrc: false,
-						enableLsp: o.enableLsp,
-						lspReadOnly: false,
-						skipPythonPreflight: true,
-						hasUI: false,
-						// The eval agent/workpool bridges consult this policy even
-						// when the native task tool is absent.
-						get spawns(): string {
-							return scoutToolActive && !o.checkSwarmSpend?.() ? "scout" : "";
-						},
-						preloadedPreparedExtensions: requestedScout && !(override?.model && override.effort) ? [{
+					const customTools: CustomTool[] = [...(o.customTools as CustomTool[])];
+					const preparedExtensions: PreparedExtension[] = [];
+					if (requestedScout && !(override?.model && override.effort)) {
+						preparedExtensions.push({
 							path: WORKER_SCOUT_HOOK, resolvedPath: WORKER_SCOUT_HOOK, error: null,
 							factory: pi => pi.on("before_subagent_spawn", async (event, ctx) => {
 								if (ctx.agent.id !== id || event.agent !== "scout" || !event.patterns.length) return;
@@ -954,7 +1224,37 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 									return `${base}:${effort}`;
 								}) };
 							}),
-						}] : undefined,
+						});
+					}
+					if (autobioHost) preparedExtensions.push(wrapAutobioExtension(autobioHost.prepared, customTools));
+					const { session } = await createAgentSession({
+						cwd: o.cwd,
+						authStorage: binding.ctx.modelRegistry.authStorage,
+						modelRegistry: binding.ctx.modelRegistry,
+						settings,
+						asyncJobManager: jobs,
+						sessionManager,
+						costGate,
+						model,
+						thinkingLevel: o.effort as CreateAgentSessionOptions["thinkingLevel"],
+						restrictToolNames: true,
+						allowRestrictedCustomTools: true,
+						toolNames: o.toolNames,
+						customTools,
+						disableExtensionDiscovery: true,
+						additionalExtensionPaths: autobioHost?.packageRoot ? [autobioHost.packageRoot] : undefined,
+						enableMCP: false,
+						enableIrc: false,
+						enableLsp: o.enableLsp,
+						lspReadOnly: false,
+						skipPythonPreflight: true,
+						hasUI: false,
+						// The eval agent/workpool bridges consult this policy even
+						// when the native task tool is absent.
+						get spawns(): string {
+							return scoutToolActive && !o.checkSwarmSpend?.() ? "scout" : "";
+						},
+						preloadedPreparedExtensions: preparedExtensions.length ? preparedExtensions : undefined,
 						parentTaskPrefix: id,
 						agentId: id,
 						agentDisplayName: o.name,
@@ -980,6 +1280,37 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					scoutToolActive &&= session.getActiveToolNames().includes("task");
 					if (o.onOwnedUsage && !usage) usage = new ScoutUsage(events, log);
 					registration.attach(session, events, usage);
+					if (o.autobio && o.mode.kind !== "revive") {
+						// Seed AFTER createAgentSession so new sessions keep native model_change and
+						// thinking_level_change journaling, and BEFORE initializeExtensions emits
+						// session_start so omp-autobio reads the binding on startup.
+						sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
+							version: 1,
+							enabled: true,
+							agentProfile: { name: o.autobio.profileName, path: o.autobio.profilePath },
+							overrides: {
+								enableInSubagents: true,
+								headConversationTokens: 0,
+								personaName: o.name,
+							},
+						});
+						if (o.mode.kind === "fork") {
+							// Forked branches retain raw parent history, but must NOT inherit a parent's
+							// locked headEndEntryId or prior persona's folded segments. Seed a clean v1
+							// state fenced at the fork point so this worker folds under its own brief.
+							sessionManager.appendCustomEntry(AUTOBIO_STATE_ENTRY_TYPE, {
+								version: 1,
+								headEndEntryId: null,
+								segments: [],
+								nextSeq: 1,
+								commitLeafEntryId: null,
+								prefixCommitLeafEntryId: sessionManager.getLeafId(),
+								lastSystemPromptDigest: null,
+								prefixGeneration: 1,
+								stats: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
+							});
+						}
+					}
 					await initializeExtensions(session, {
 						mode: "print",
 						reportSendError: (_action, err) => log(`omp-agy-swarm: ${o.name}: send failed: ${err.message}`),
@@ -987,6 +1318,9 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					});
 					registration.check();
 					const active = new Set(session.getActiveToolNames());
+					if (o.autobio && !active.has(AUTOBIO_FOLD_TOOL)) {
+						throw new WorkerAutobioError(`omp-autobio did not activate for worker "${o.name}" (check model transport and omp-autobio configuration)`);
+					}
 					for (const name of o.toolNames) {
 						if (!active.has(name) && !loggedMissing.has(name)) {
 							loggedMissing.add(name);
