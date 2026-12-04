@@ -632,7 +632,7 @@ const D13: Scenario = {
 
 const D14: Scenario = {
 	id: "D14",
-	title: "autobio: true binds real ToolDefinition context, pins brief in Head, proves idle turn-end standby, and resets forked Head state",
+	title: "autobio: true binds real ToolDefinition context, pins brief in Head, proves idle turn-end standby, and inherits parent memories on cross-model autobio fork",
 	script: () => ({
 		coord: {
 			rules: [
@@ -738,8 +738,8 @@ const D14: Scenario = {
 		"worker-b": {
 			rules: [
 				{
-					when: "Begin work on your brief.*Core Identity Profile",
-					whenAny: "FORK-BRIEF-MARKER-99",
+					when: "Begin work on your brief.*pinned in your fork identity marker",
+					whenAny: all("FORK-BRIEF-MARKER-99", "\\[swarm:fork-identity\\]"),
 					whenNot: "FORK-BRIEF-MARKER-99",
 					times: 1,
 					reply: { tools: [tool("post_message", { text: "@coordinator [done] DONE-FORK" })] },
@@ -824,15 +824,19 @@ const D14: Scenario = {
 			k.ok(endTurnIdx >= 0 && standbyTextIdx > endTurnIdx && turn2WakeIdx > standbyTextIdx, "turn 1 ended after end_turn standby before turn 2 wake arrived");
 		}
 
-		// Forked autobio worker inherits parent's upstream-valid non-null Head/segment state in history,
-		// then overrides it with a fresh zero-Head state.
+		// Forked autobio worker from an autobio parent (cross-model worker-a -> worker-b) inherits
+		// parent's profile read-only and compiled segment while advancing prefixGeneration/fence and
+		// pinning its fork identity + brief in an `autobio-pin` marker.
+		k.eq(r.forked?.inherited_prefix, true, "roster records forked.inherited_prefix === true");
+		k.ok(typeof r.forked?.fork_pin_entry_id === "string" && r.forked.fork_pin_entry_id.length > 0, "roster records forked.fork_pin_entry_id");
+		k.ok(!existsSync(join(c.swarm, "profiles", "forked.md")), "inherited-prefix fork does not create a separate profiles/forked.md");
 		const forkFile = r.forked?.session_file ? join(c.swarm, "sessions", r.forked.session_file) : "";
 		k.ok(forkFile && existsSync(forkFile), "forked worker session JSONL exists");
 		if (forkFile && existsSync(forkFile)) {
 			const fEntries = readFileSync(forkFile, "utf8")
 				.trim()
 				.split("\n")
-				.map(line => JSON.parse(line) as { type?: string; id?: string; customType?: string; data?: Record<string, unknown> });
+				.map(line => JSON.parse(line) as { type?: string; id?: string; customType?: string; content?: unknown; data?: Record<string, unknown> });
 			const fIds = new Set(fEntries.map(e => e.id).filter((x): x is string => typeof x === "string"));
 			const fStates = fEntries.filter(e => e.type === "custom" && e.customType === "omp-autobio:state");
 			const parentState = fStates[0]?.data as
@@ -841,8 +845,8 @@ const D14: Scenario = {
 						segments?: Array<{ id?: unknown; startEntryId?: unknown; endEntryId?: unknown; authoredByModel?: unknown; toolsUsed?: unknown }>;
 				  }
 				| undefined;
-			const lastState = fStates.at(-1)?.data as { headEndEntryId?: unknown; segments?: unknown[] } | undefined;
-			k.ok(fStates.length >= 2, `forked transcript holds inherited parent state + child reset state (got ${fStates.length})`);
+			const lastState = fStates.at(-1)?.data as { headEndEntryId?: unknown; segments?: Array<{ id?: unknown }>; prefixGeneration?: number } | undefined;
+			k.ok(fStates.length >= 2, `cross-model fork holds inherited parent state + prefix-fenced state (got ${fStates.length})`);
 			k.ok(typeof parentState?.headEndEntryId === "string" && fIds.has(parentState.headEndEntryId), "parent state had a valid on-branch headEndEntryId before fork");
 			const seg0 = parentState?.segments?.[0];
 			k.ok(
@@ -855,8 +859,16 @@ const D14: Scenario = {
 					Array.isArray(seg0.toolsUsed),
 				"parent state had an upstream-valid segment with real branch entry IDs before fork",
 			);
-			k.eq(lastState?.headEndEntryId, null, "forked autobio worker resets headEndEntryId to null");
-			k.eq(lastState?.segments, [], "forked autobio worker resets segments to []");
+			k.eq(lastState?.headEndEntryId, parentState?.headEndEntryId, "inherited autobio fork preserves parent headEndEntryId");
+			k.eq(lastState?.segments?.map(s => s.id), ["L1-001"], "inherited autobio fork preserves parent compiled segments");
+			k.ok((lastState?.prefixGeneration ?? 0) >= 2, "cross-model fork bumps prefixGeneration to scrub prior-model signed reasoning");
+			const fCfgs = fEntries.filter(e => e.type === "custom" && e.customType === "omp-autobio:config");
+			const lastCfg = fCfgs.at(-1)?.data as { agentProfile?: { name?: string; path?: string }; overrides?: Record<string, unknown> } | undefined;
+			k.eq(lastCfg?.overrides?.profileReadOnly, true, "inherited autobio fork binds parent profile read-only");
+			k.eq(lastCfg?.agentProfile?.name, "longrun", "inherited autobio fork keeps parent profile name");
+			const pinEntry = fEntries.find(e => e.type === "custom_message" && e.customType === "autobio-pin");
+			k.ok(!!pinEntry && pinEntry.id === r.forked?.fork_pin_entry_id, "fork transcript contains matching autobio-pin entry");
+			k.ok(String(pinEntry?.content ?? "").includes("FORK-BRIEF-MARKER-99"), "autobio-pin carries fork brief");
 		}
 
 		const workerReqs = requests(c, "worker-a");
@@ -868,4 +880,229 @@ const D14: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14];
+const D15: Scenario = {
+	id: "D15",
+	title: "Option A cache-preserving autobio fork (byte-identical wire tools & systemPrompt), refusal stub, merge, and fresh swarm rotation",
+	setup: c => {
+		const mainProfile = join(c.T, "main-persona.md");
+		writeFileSync(
+			mainProfile,
+			'---\nname: "main-persona"\ndescription: "Main test persona"\n---\n\nI am MAIN-PERSONA-IDENTITY-88.\n',
+			{ mode: 0o600 },
+		);
+	},
+	script: () => ({
+		coord: {
+			rules: [
+				// ── Forked worker `branch` rules (same model `mock/coord`, matched by fork identity marker in conversation) ──
+				{
+					when: "Begin work on your brief.*pinned in your fork identity marker",
+					whenAny: all("BRANCH-WORK-99", "\\[swarm:fork-identity\\]"),
+					times: 1,
+					reply: {
+						tools: [
+							// Probe refusal stub for a disallowed coordinator tool present in Main's wire schema.
+							tool("wait", {}),
+						],
+					},
+				},
+				{
+					when: "^tool:.*not available in forked swarm worker",
+					whenAny: "BRANCH-WORK-99",
+					times: 1,
+					reply: {
+						tools: [tool("post_message", { text: "@coordinator [done] BRANCH-RESULT-77" })],
+					},
+				},
+				{
+					when: '^tool: \\{"seq":',
+					whenAny: all("BRANCH-WORK-99", "BRANCH-RESULT-77"),
+					times: 1,
+					reply: { text: "Branch work complete; standing by." },
+				},
+				// ── Generation-2 worker `branch` rules (fresh non-forked worker reusing name `branch` in swarm #2) ──
+				{
+					when: "Begin work on your brief.*Core Identity Profile",
+					whenAny: "GEN2-BRIEF-55",
+					times: 1,
+					reply: {
+						tools: [tool("post_message", { text: "@coordinator [done] GEN2-DONE-55" })],
+					},
+				},
+				{
+					when: '^tool: \\{"seq":',
+					whenAny: all("GEN2-BRIEF-55", "GEN2-DONE-55"),
+					times: 1,
+					reply: { text: "Gen 2 done." },
+				},
+				// ── Coordinator rules ──
+				{
+					when: '"completion":"accepted"',
+					whenAny: "GEN2-DONE-55",
+					reply: { text: "FINAL: both swarms completed." },
+				},
+				{
+					when: '"completion":"accepted"',
+					whenNot: "GEN2-DONE-55",
+					times: 1,
+					reply: { tools: [tool("swarm", { action: "new", title: "Swarm Two" })] },
+				},
+				{
+					when: '"generation":2',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "branch",
+								workspace: "branch",
+								autobio: true,
+								brief: "## Role\nGen 2 worker GEN2-BRIEF-55.\n\n## Initial task\nPost GEN2-DONE-55.",
+							}),
+						],
+					},
+				},
+				{
+					when: "^tool:",
+					whenAny: "GEN2-DONE-55",
+					reply: finish("swarm 2 verified"),
+				},
+				{
+					when: '"error":"Cannot finish:',
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: '"merged":"branch"',
+					times: 1,
+					reply: finish("swarm 1 merged and verified"),
+				},
+				{
+					when: '^tool:.*"name":"branch"[^}]*"state":"waiting"',
+					whenAny: "BRANCH-RESULT-77",
+					whenNot: '"merged":"branch"',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "merge",
+								name: "branch",
+								budget_tokens: 600,
+								focus: "key findings",
+							}),
+						],
+					},
+				},
+				{
+					when: '^tool:.*(?:BRANCH-RESULT-77|"name":"branch"[^}]*"state":"working")',
+					whenNot: '"merged":"branch"',
+					reply: { tools: [tool("swarm", { action: "status" })] },
+				},
+				{
+					when: '^tool:.*"autobio_active":true',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "branch",
+								fork: "coordinator",
+								autobio: true,
+								brief: "## Role\nInvestigate BRANCH-WORK-99.\n\n## Initial task\nProbe wait stub and post BRANCH-RESULT-77.",
+							}),
+						],
+					},
+				},
+				waitAgain,
+			],
+			default: { tools: [tool("swarm", { action: "status" })] },
+		},
+	}),
+	runs: [
+		{
+			prompt: "verify option A fork, merge, and fresh swarm",
+			pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO],
+			env: c => ({ FAKE_AUTOBIO_MAIN_PROFILE: join(c.T, "main-persona.md") }),
+		},
+	],
+	check: (c, k) => {
+		// Swarm #1 archived in place at c.swarm, Swarm #2 active at c.swarm/swarms/2.
+		const ptrPath = join(c.swarm, "current.json");
+		k.ok(existsSync(ptrPath), "current.json pointer written after swarm new");
+		const ptr = existsSync(ptrPath) ? (JSON.parse(readFileSync(ptrPath, "utf8")) as { generation?: number; active?: string; archived?: unknown[] }) : undefined;
+		k.eq(ptr?.generation, 2, "current.json records generation 2");
+		k.eq(ptr?.active, "swarms/2", "current.json points to swarms/2");
+		k.eq(ptr?.archived?.length, 1, "current.json records archived swarm 1");
+
+		const gen1Metrics = metrics(c);
+		k.eq(gen1Metrics?.outcome?.value, "complete", "swarm 1 outcome complete");
+		const r1 = roster(c);
+		k.eq(r1.branch?.autobio, true, "swarm 1 branch.autobio === true");
+		k.eq(r1.branch?.inherited_prefix, true, "swarm 1 branch.inherited_prefix === true");
+		k.ok(typeof r1.branch?.fork_pin_entry_id === "string" && r1.branch.fork_pin_entry_id.length > 0, "swarm 1 branch.fork_pin_entry_id recorded");
+		k.eq(r1.branch?.killed, false, "non-destructive merge left branch alive");
+		k.ok(!existsSync(join(c.swarm, "profiles", "branch.md")), "Option A fork created no profiles/branch.md");
+		k.ok(existsSync(join(c.swarm, "forks", "branch.json")), "Option A fork persisted forks/branch.json snapshot");
+		k.ok((gen1Metrics?.members?.branch?.tokens ?? 0) >= 400, "merge usage metered into swarm 1 branch spend");
+
+		// Verify byte-for-byte wire tools & systemPrompt match between coordinator and Option A forked worker!
+		const coordReqs = requests(c, "coord");
+		const addReq = coordReqs.find(r => r.last.includes('"autobio_active":true'));
+		const forkTurn1Req = coordReqs.find(r => r.last.includes("pinned in your fork identity marker"));
+		k.ok(!!addReq && !!forkTurn1Req, "captured both coordinator add request and Option A fork turn-1 request");
+		if (addReq && forkTurn1Req) {
+			k.eq(forkTurn1Req.systemDigest, addReq.systemDigest, "Option A fork wire systemPrompt matches coordinator byte-for-byte");
+			k.eq(forkTurn1Req.toolsDigest, addReq.toolsDigest, "Option A fork wire tools match coordinator byte-for-byte");
+			k.eq(forkTurn1Req.tools, addReq.tools, "Option A fork wire tool ordering matches coordinator exactly");
+		}
+
+		// Verify the SPECIFIC decoded swarm{action:"merge"} toolResult (not an arbitrary transcript substring).
+		const coordEntries = readFileSync(join(c.sessions, readdirSync(c.sessions).find(f => f.endsWith(".jsonl"))!), "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map(l => JSON.parse(l) as { type?: string; message?: { role?: string; toolCallId?: string; toolName?: string; content?: unknown } });
+		let mergeCallId: string | undefined;
+		for (const e of coordEntries) {
+			if (e.type === "message" && e.message?.role === "assistant" && Array.isArray(e.message.content)) {
+				for (const b of e.message.content as { type?: string; id?: string; name?: string; arguments?: Record<string, unknown> }[]) {
+					if (b.type === "toolCall" && b.name === "swarm" && b.arguments?.action === "merge" && b.arguments?.name === "branch") {
+						mergeCallId = b.id;
+					}
+				}
+			}
+		}
+		k.ok(!!mergeCallId, "coordinator issued swarm{action:'merge', name:'branch'} tool call");
+		const mergeResultEntry = coordEntries.find(
+			e => e.type === "message" && e.message?.role === "toolResult" && e.message?.toolCallId === mergeCallId,
+		);
+		const mergeResultText = Array.isArray(mergeResultEntry?.message?.content)
+			? (mergeResultEntry!.message!.content as { type?: string; text?: string }[])
+					.filter(b => b.type === "text" && typeof b.text === "string")
+					.map(b => b.text)
+					.join("\n")
+			: "";
+		let mergePayload: Record<string, unknown> | undefined;
+		try {
+			mergePayload = JSON.parse(mergeResultText) as Record<string, unknown>;
+		} catch {}
+		k.eq(mergePayload?.merged, "branch", "decoded merge toolResult merged === 'branch'");
+		k.eq(mergePayload?.status, "ok", "decoded merge toolResult status === 'ok'");
+		k.eq(mergePayload?.from_entry_id, r1.branch?.fork_pin_entry_id, "decoded merge toolResult started from fork_pin_entry_id");
+		k.eq(mergePayload?.killed, undefined, "decoded merge toolResult did not kill worker");
+		const mergeSummary = String(mergePayload?.summary ?? "");
+		k.ok(mergeSummary.includes("FAKE-MERGE-SUMMARY"), "decoded merge summary contains FAKE-MERGE-SUMMARY");
+		k.ok(mergeSummary.includes(`from=${r1.branch?.fork_pin_entry_id}`), "decoded merge summary anchored at fork_pin_entry_id");
+		k.ok(mergeSummary.includes("BRANCH-RESULT-77"), "decoded merge summary covered post-fork BRANCH-RESULT-77");
+
+		// Verify Swarm #2 reused name `branch` cleanly with -g2 git worktree branch and completed.
+		const gen2Dir = join(c.swarm, "swarms", "2");
+		const gen2Metrics = metrics({ swarm: gen2Dir });
+		k.eq(gen2Metrics?.outcome?.value, "complete", "swarm 2 outcome complete");
+		const r2 = roster({ swarm: gen2Dir });
+		k.eq(r2.branch?.autobio, true, "swarm 2 reused name branch cleanly");
+		k.ok(r2.branch?.workspace.branch?.includes("-g2/branch"), `swarm 2 worktree branch scoped to -g2/branch (got ${r2.branch?.workspace.branch})`);
+		k.ok(board({ swarm: gen2Dir }).some(m => m.agent === "branch" && m.text.includes("GEN2-DONE-55")), "swarm 2 board recorded GEN2-DONE-55");
+	},
+};
+
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15];

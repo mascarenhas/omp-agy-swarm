@@ -56,7 +56,8 @@ async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; m
 		for (const run of s.runs) {
 			if (run.script) c.mock.setScript(run.script(c));
 			run.before?.(c);
-			const r = await runOmp(c, { ...run, env: { ...isolatedDaemonEnv(daemonDir), ...run.env } }, !!s.noSwarmDirEnv);
+			const runEnv = typeof run.env === "function" ? run.env(c) : run.env;
+			const r = await runOmp(c, { ...run, env: { ...isolatedDaemonEnv(daemonDir), ...runEnv } }, !!s.noSwarmDirEnv);
 			c.runs.push(r);
 			k.ok(r.code !== null, `run ${c.runs.length}: the process did not exit`);
 			k.eq(r.listeners, 0, `run ${c.runs.length}: listening sockets in omp`);

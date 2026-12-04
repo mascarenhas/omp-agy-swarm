@@ -1,16 +1,20 @@
-// Minimal omp-autobio contract fixture for deterministic compiled-omp E2E tests (D14).
+// Minimal omp-autobio contract fixture for deterministic compiled-omp E2E tests (D14, D15).
 // Mirrors omp-autobio's session-config entry reading, subagent activation gate, defaultInactive
-// tool registration/activation, Foundation Head profile injection, AND asserts the real
+// tool registration/activation, idempotent Foundation Head profile injection, pinned markers,
+// read-only range summarization (`omp-autobio:summarize-range`), AND asserts the real
 // ExtensionContext calling convention `(toolCallId, params, signal, onUpdate, ctx)`.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+
+const HEAD_MARKER = "# Autobiographical Context (omp-autobio)";
+const SUMMARIZE_RANGE_EVENT = "omp-autobio:summarize-range";
 
 interface ConfigEntry {
 	version?: number;
 	enabled?: boolean;
 	agentProfile?: { name?: string; path?: string } | null;
-	overrides?: { enableInSubagents?: boolean; headConversationTokens?: number };
+	overrides?: { enableInSubagents?: boolean; headConversationTokens?: number; profileReadOnly?: boolean };
 }
 
 function readConfig(ctx: ExtensionContext): ConfigEntry | undefined {
@@ -23,9 +27,31 @@ function readConfig(ctx: ExtensionContext): ConfigEntry | undefined {
 	return latest;
 }
 
+function entryText(entry: Record<string, unknown>): string {
+	const msg = entry.message as { content?: unknown } | undefined;
+	const raw = msg?.content ?? entry.content;
+	if (typeof raw === "string") return raw;
+	if (Array.isArray(raw)) {
+		return raw
+			.map(b => {
+				if (!b || typeof b !== "object") return "";
+				const rec = b as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown };
+				if (typeof rec.text === "string") return rec.text;
+				if (rec.type === "toolCall") return `[call ${String(rec.name ?? "")} ${JSON.stringify(rec.arguments ?? {})}]`;
+				return "";
+			})
+			.filter(Boolean)
+			.join("\n");
+	}
+	return "";
+}
+
 export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 	let active = false;
+	let profileName: string | undefined;
 	let profilePath: string | undefined;
+	let profileReadOnly = false;
+	let lastCtx: ExtensionContext | undefined;
 
 	pi.registerTool({
 		name: "autobio_fold",
@@ -50,45 +76,115 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text",
-						text: `FAKE-FOLD-OK sid=${sid} hasBrief=${hasBrief} models=${modelCount} model=${modelId}`,
+						text: `FAKE-FOLD-OK sid=${sid} hasBrief=${hasBrief} readOnly=${profileReadOnly} models=${modelCount} model=${modelId}`,
 					},
 				],
-				details: { status: "folded", sid, hasBrief, modelCount, modelId },
+				details: { status: "folded", sid, hasBrief, profileReadOnly, modelCount, modelId },
 			};
 		},
 	});
 
 	pi.on("session_start", async (_e, ctx) => {
+		lastCtx = ctx;
 		const cfg = readConfig(ctx);
-		active = cfg?.enabled === true && (ctx.agent.kind === "main" || cfg.overrides?.enableInSubagents === true);
-		profilePath = cfg?.agentProfile?.path;
+		const mainEnvProfile = ctx.agent.kind === "main" ? process.env.FAKE_AUTOBIO_MAIN_PROFILE?.trim() : undefined;
+		if (cfg) {
+			active = cfg.enabled === true && (ctx.agent.kind === "main" || cfg.overrides?.enableInSubagents === true);
+			profileName = cfg.agentProfile?.name;
+			profilePath = cfg.agentProfile?.path;
+			profileReadOnly = cfg.overrides?.profileReadOnly === true;
+		} else if (mainEnvProfile && existsSync(mainEnvProfile)) {
+			active = true;
+			profileName = "main-persona";
+			profilePath = mainEnvProfile;
+			profileReadOnly = false;
+		} else {
+			active = false;
+			profileName = undefined;
+			profilePath = undefined;
+			profileReadOnly = false;
+		}
 		if (active) {
 			const tools = pi.getActiveTools();
 			if (!tools.includes("autobio_fold")) await pi.setActiveTools([...tools, "autobio_fold"]);
 		}
 	});
 
-	pi.on("before_agent_start", event => {
+	pi.events.on(SUMMARIZE_RANGE_EVENT, data => {
+		const payload = data as {
+			version?: number;
+			sessionId?: string;
+			options?: {
+				fromEntryId?: string;
+				toEntryId?: string;
+				budgetTokens?: number;
+				focus?: string;
+				onUsage?: (usage: Record<string, unknown>, model: unknown) => void;
+			};
+			respond?: (p: Promise<Record<string, unknown>>) => void;
+		};
+		if (!payload || payload.version !== 1 || typeof payload.respond !== "function" || !lastCtx) return;
+		if (payload.sessionId && payload.sessionId !== lastCtx.sessionManager.getSessionId()) return;
+		const ctx = lastCtx;
+		const opts = payload.options ?? {};
+		payload.respond(
+			Promise.resolve().then(() => {
+				const branch = ctx.sessionManager.getBranch() as unknown as Record<string, unknown>[];
+				const fromIdx = opts.fromEntryId ? branch.findIndex(e => e.id === opts.fromEntryId) : 0;
+				const slice = fromIdx >= 0 ? branch.slice(fromIdx + (opts.fromEntryId ? 1 : 0)) : branch;
+				const texts = slice
+					.filter(e => e.type === "message" || e.type === "custom_message")
+					.map(entryText)
+					.filter(Boolean);
+				const joined = texts.join("\n");
+				const usage = { input: 320, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 400, cost: { total: 0.0012 } };
+				if (ctx.model) opts.onUsage?.(usage, ctx.model);
+				const summary = `FAKE-MERGE-SUMMARY from=${opts.fromEntryId ?? "start"} budget=${opts.budgetTokens ?? 0} focus=${opts.focus ?? ""} excerpts=${joined.slice(0, 2000)}`;
+				return {
+					status: "ok",
+					summary,
+					summaryTokens: 64,
+					fromEntryId: opts.fromEntryId ?? (branch[0]?.id as string | undefined),
+					toEntryId: branch.at(-1)?.id as string | undefined,
+					lastIncludedEntryId: slice.at(-1)?.id as string | undefined,
+					startTurn: 1,
+					endTurn: Math.max(1, texts.length),
+					segmentIdsIncluded: [],
+					verbatimTurnsIncluded: texts.length,
+					passes: 1,
+					modelKey: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "mock/coord",
+					usage: { input: 320, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 400, costTotal: 0.0012 },
+				};
+			}),
+		);
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		lastCtx = ctx;
 		if (!active || !profilePath) return;
 		const body = readFileSync(profilePath, "utf8");
-		return {
-			systemPrompt: [
-				...event.systemPrompt,
-				`# Autobiographical Context (omp-autobio)\n\n## Core Identity Profile\n\n${body}`,
-			],
-		};
+		const headBlock = `${HEAD_MARKER}\n\n## Core Identity Profile: ${profileName ?? "persona"}\n\nYour own enduring identity document, bound to this session from \`${profilePath}\`. You curate it yourself with \`autobio_profile\`.\n\n${body}`;
+		const existingIdx = event.systemPrompt.findIndex(b => b.includes(HEAD_MARKER));
+		if (existingIdx >= 0) {
+			if (event.systemPrompt[existingIdx] === headBlock) return undefined;
+			const next = [...event.systemPrompt];
+			next[existingIdx] = headBlock;
+			return { systemPrompt: next };
+		}
+		return { systemPrompt: [...event.systemPrompt, headBlock] };
 	});
 
 	pi.on("agent_end", (_e, ctx) => {
+		lastCtx = ctx;
 		if (!active) return;
 		// Once two distinct turns have completed on the parent branch, commit a 100% upstream-valid
 		// v1 state with a non-null headEndEntryId (Turn 1 end) and a segment covering Turn 2 so
-		// fork tests prove child state reset against a state real omp-autobio would otherwise keep.
+		// fork tests prove compiled segment & Head preservation on autobio->autobio forks.
 		const branch = ctx.sessionManager.getBranch();
 		const hasState = branch.some(e => e.type === "custom" && e.customType === "omp-autobio:state");
 		if (hasState) return;
 		const msgEntries = branch.filter(e => e.type === "message" || e.type === "custom_message");
-		const wakeIdx = msgEntries.findIndex(e => e.type === "custom_message");
+		const wakeIdx = msgEntries.findIndex(e => e.type === "custom_message" && e.customType !== "autobio-pin");
 		if (wakeIdx < 2 || wakeIdx >= msgEntries.length - 1) return;
 		const turn1End = msgEntries[wakeIdx - 1]!;
 		const turn2Start = msgEntries[wakeIdx]!;

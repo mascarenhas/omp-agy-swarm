@@ -252,6 +252,11 @@ export async function prepareGroup(
 	return { info, mode, base: snap.base, notes: snap.notes };
 }
 
+/** Git ref/branch namespace scope for a swarm generation (generation 1 preserves `sid` verbatim; g2+ uses `${sid}-g${N}` to avoid colliding with a gen-1 worker named `g2`). */
+export function workspaceScope(sid: string, generation = 1): string {
+	return generation > 1 ? `${sid}-g${generation}` : sid;
+}
+
 export function branchName(sid: string, name: string): string {
 	return `swarm/${sid}/${name}`;
 }

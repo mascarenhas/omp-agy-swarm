@@ -12,7 +12,7 @@ const OMIT_UNUSED = " Omit unused optional arguments; use null if your tool-call
 
 export const DESCRIPTIONS = {
 	swarm:
-		"Manage the swarm: parallel worker agents sharing one message board. Actions: status | models | add | model | scout | kill | revive | finish | title | channel. add{name, brief, model?, effort?, tasks?|n?, fork?, workspace?, channels?, role?, autobio?} starts a worker and posts its brief as `@name brief`; without model/effort it runs on yours; autobio:true enables omp-autobio context folding (when omp-autobio is loaded) using brief as the worker's Core Identity Profile. model{name?, model?, effort?} changes a waiting member's (or your own) model or effort; it keeps its conversation. scout{model?, effort?} configures scouts for newly added or revived workers; omitting both resets the override. " +
+		"Manage the swarm: parallel worker agents sharing one message board. Actions: status | models | add | model | scout | kill | revive | merge | new | finish | title | channel. add{name, brief, model?, effort?, tasks?|n?, fork?, workspace?, channels?, role?, autobio?} starts a worker and posts its brief as `@name brief`; without model/effort it runs on yours; autobio:true enables omp-autobio context folding (when omp-autobio is loaded) using brief as the worker's Core Identity Profile (or, when combined with fork from an autobio parent on the same model, preserving the parent's Foundation Head, profile read-only, compiled memories, and wire prefix with the worker contract and brief in a pinned fork marker). merge{name, budget_tokens?, focus?, kill?} returns a first-person autobiographical summary of an idle autobio worker's post-fork (or full) trajectory compressed to budget_tokens without killing it unless kill:true. new{title?, abandon?} archives the current swarm in place (leaving logs, transcripts, and worktrees untouched) and starts a fresh empty board and roster. model{name?, model?, effort?} changes a waiting member's (or your own) model or effort; it keeps its conversation. scout{model?, effort?} configures scouts for newly added or revived workers; omitting both resets the override. " +
 		`Scout effort defaults to ${DEFAULT_SCOUT_EFFORT}, including model-only overrides, unless a configured selector suffix or custom scout profile specifies effort. An explicit swarm effort wins. Worker model pins, where allowed, are capped by the lower of task.maxEffort and the swarm effort (default ${DEFAULT_SCOUT_EFFORT}); swarm effort off disables worker model pins. ` +
 		"kill{name} is permanent. workspace: inherit = your working copy; share = its own git worktree starting from your working copy as it stands (uncommitted changes included, ignored files not); branch = its own worktree from your last commit. models{query?, provider?} lists runnable models with their effort levels. Coordinators: read skill://swarm before the first add." +
 		' Omit unused parameters; use "omit" for unused enum fields, [] for arrays, or null for other optional fields.',
@@ -54,9 +54,9 @@ export function buildSchemas(z: Zod): Schemas {
 	return {
 		swarm: z.object({
 			action: z
-				.enum(["status", "models", "add", "model", "scout", "kill", "revive", "finish", "title", "channel"])
+				.enum(["status", "models", "add", "model", "scout", "kill", "revive", "merge", "new", "finish", "title", "channel"])
 				.describe("What to do"),
-			name: text.describe("add: worker name or group prefix; model/kill/revive: member or group prefix; channel (un)subscribe: member"),
+			name: text.describe("add: worker name or group prefix; model/kill/revive: member or group prefix; merge: autobio worker name; channel (un)subscribe: member"),
 			brief: text.describe("add: what the worker owns (≤ 6000 characters); optional for role narrator|monitor"),
 			model: text.describe('add, model, scout: "provider/id" | bare id | "@role", optional ":effort" suffix'),
 			effort: choice(EFFORTS).describe(`When omitted, use the model suffix or, for add/model, inherited/current effort; scouts default to ${DEFAULT_SCOUT_EFFORT}. "off" explicitly disables reasoning`),
@@ -66,12 +66,15 @@ export function buildSchemas(z: Zod): Schemas {
 			workspace: choice(["inherit", "share", "branch"]).describe("add: where the worker works (defaults to inherit)"),
 			channels: array.describe('add: initial subscriptions; first is the brief channel; [] omits; ["main"] selects only main'),
 			role: choice(["worker", "narrator", "monitor"]).describe("add: defaults to worker"),
-			autobio: bool.describe("add: enable omp-autobio context folding for this worker (uses brief as Core Identity Profile; requires omp-autobio)"),
-			discard_ignored: bool.describe("kill: also remove ignored files in the worktree"),
-			keep_workspace: bool.describe("kill: keep the worktree"),
+			autobio: bool.describe("add: enable omp-autobio context folding for this worker (uses brief as Core Identity Profile, or inherits parent prefix/profile read-only on fork from an autobio parent)"),
+			budget_tokens: count(integer).describe("merge: target token budget for the compressed autobiographical summary (100..32000; default 2000; 0 or null omits)"),
+			focus: text.describe("merge: optional focus or aspect to emphasize in the summary (≤ 500 characters)"),
+			kill: bool.describe("merge: permanently kill the merged worker after summarizing (default false)"),
+			discard_ignored: bool.describe("kill, merge(kill:true): also remove ignored files in the worktree"),
+			keep_workspace: bool.describe("kill, merge(kill:true): keep the worktree"),
 			summary: text.describe("finish: the [done] summary (no @mentions)"),
-			abandon: bool.describe("finish: cancel what is still running and record it"),
-			title: text.describe("title: ≤ 80 characters"),
+			abandon: bool.describe("finish, new: cancel what is still running and record it before finishing or archiving"),
+			title: text.describe("title, new: swarm title (≤ 80 characters)"),
 			op: choice(["create", "list", "subscribe", "unsubscribe", "archive"]).describe("channel: operation; omit for other actions"),
 			channel: text.describe("channel: channel name"),
 			topic: text.describe("channel create: topic"),

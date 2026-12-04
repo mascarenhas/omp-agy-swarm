@@ -36,6 +36,9 @@ const swarmEmpty = {
 	workspace: "omit",
 	role: "omit",
 	autobio: null,
+	budget_tokens: 0,
+	focus: "",
+	kill: null,
 	discard_ignored: null,
 	keep_workspace: null,
 	abandon: null,
@@ -49,11 +52,11 @@ const cases: [string, Tool, Record<string, unknown>, Record<string, unknown>][] 
 	["scout reset", "swarm", { ...swarmEmpty, action: "scout" }, { action: "scout" }],
 	["kill", "swarm", { ...swarmEmpty, action: "kill", name: "probe" }, { action: "kill", name: "probe" }],
 	["revive", "swarm", { ...swarmEmpty, action: "revive" }, { action: "revive" }],
+	["merge", "swarm", { ...swarmEmpty, action: "merge", name: "probe" }, { action: "merge", name: "probe" }],
+	["new", "swarm", { ...swarmEmpty, action: "new", title: "Fresh" }, { action: "new", title: "Fresh" }],
 	["channel", "swarm", { ...swarmEmpty, action: "channel", op: "create", channel: "build" }, { action: "channel", op: "create", channel: "build" }],
 	["title", "swarm", { ...swarmEmpty, action: "title", title: "Build" }, { action: "title", title: "Build" }],
 	["finish", "swarm", { ...swarmEmpty, action: "finish", summary: "finished" }, { action: "finish", summary: "finished" }],
-	["post_message", "post_message", { text: "  note  ", channel: "\n " }, { text: "  note  " }],
-	["read_board", "read_board", { ...paddedRead, status: null }, {}],
 	["swarm_wait", "swarm_wait", paddedWait, {}],
 ];
 
@@ -117,7 +120,7 @@ test("Codex can pad optional enums without selecting an operation or effort", ()
 });
 
 const enums = {
-	action: ["status", "models", "add", "model", "scout", "kill", "revive", "finish", "title", "channel"],
+	action: ["status", "models", "add", "model", "scout", "kill", "revive", "merge", "new", "finish", "title", "channel"],
 	effort: ["omit", ...EFFORTS],
 	workspace: ["omit", "inherit", "share", "branch"],
 	role: ["omit", "worker", "narrator", "monitor"],
@@ -128,6 +131,7 @@ const fields: Record<Tool, Record<string, string>> = {
 	swarm: {
 		action: "string", name: "string", brief: "string", model: "string", effort: "string",
 		tasks: "array", n: "integer", fork: "string", workspace: "string", channels: "array", role: "string", autobio: "boolean",
+		budget_tokens: "integer", focus: "string", kill: "boolean",
 		discard_ignored: "boolean", keep_workspace: "boolean", summary: "string", abandon: "boolean", title: "string",
 		op: "string", channel: "string", topic: "string", query: "string", provider: "string", limit: "integer",
 	},

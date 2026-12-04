@@ -15,7 +15,7 @@ import { ActivityTracker } from "./activity.ts";
 import type { PendingSwitch, WorkerSession } from "./ports.ts";
 
 export type Phase = "stopped" | "starting" | "working" | "parked" | "resuming" | "switching" | "idle" | "killed";
-export type OpKind = "start" | "revive" | "switch" | "kill";
+export type OpKind = "start" | "revive" | "switch" | "kill" | "merge";
 
 /** One asynchronous lifecycle step; at most one per member (§3.4). */
 export interface Op {
@@ -138,6 +138,8 @@ export class Member {
 	briefSeq = 0;
 	briefPresented = false;
 	autobio = false;
+	inheritedPrefix = false;
+	forkPinEntryId = "";
 	channels: StoredSet = null;
 	sessionFile: string | null = null;
 	workspace: WorkspaceRecord;
@@ -253,14 +255,16 @@ export class Member {
 	get detail(): string {
 		switch (this.phase) {
 			case "parked":
+				if (this.op?.kind === "merge") return "merging";
 				return this.session?.wakeSources ? "in swarm_wait, with background work" : "in swarm_wait";
 			case "starting":
-				return this.op?.kind === "revive" ? "reviving" : this.op ? "starting" : "wake arriving";
+				return this.op?.kind === "revive" ? "reviving" : this.op?.kind === "merge" ? "merging" : this.op ? "starting" : "wake arriving";
 			case "switching":
 				return "switching model";
 			case "resuming":
 				return "waking";
 			case "idle":
+				if (this.op?.kind === "merge") return "merging";
 				if (this.pendingSteers > 0) return "steering";
 				return this.awaiting ? "waiting on background work" : this.failure ? `failed (${this.failure.kind})` : "idle";
 			case "stopped":
@@ -329,6 +333,8 @@ export class Member {
 			r.brief_presented = this.briefPresented;
 			if (this.task) r.task = this.task;
 			if (this.autobio) r.autobio = true;
+			if (this.inheritedPrefix) r.inherited_prefix = true;
+			if (this.forkPinEntryId) r.fork_pin_entry_id = this.forkPinEntryId;
 			r.wait_until = this.waitUntil;
 			r.last_park = this.lastPark;
 			r.killed_at = this.killedAt;
@@ -366,6 +372,8 @@ export function memberFromRecord(name: string, rec: MemberRecord): Member {
 	m.briefSeq = Number(rec.brief_seq) || 0;
 	m.briefPresented = rec.brief_presented === true;
 	m.autobio = rec.autobio === true;
+	m.inheritedPrefix = rec.inherited_prefix === true;
+	m.forkPinEntryId = typeof rec.fork_pin_entry_id === "string" ? rec.fork_pin_entry_id : "";
 	m.channels = Array.isArray(rec.channels) ? rec.channels : null;
 	m.sessionFile = typeof rec.session_file === "string" ? rec.session_file : null;
 	m.restoreReadState(rec);

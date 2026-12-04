@@ -9,13 +9,14 @@ import type {
 	HostMessage,
 	ImageAttachment,
 	ModelInfo,
+	RangeSummaryRequest,
+	RangeSummaryResult,
 	SessionFactory,
 	TranscriptEntry,
 	WakeSources,
 	WorkerEvent,
 	WorkerSession,
 } from "../../src/runtime/ports.ts";
-
 export interface ToolOut {
 	details: Record<string, unknown>;
 	isError?: boolean;
@@ -87,6 +88,9 @@ export class ScriptedSession implements WorkerSession {
 	readonly inputs: string[] = [];
 	readonly steers: { text: string; images?: readonly ImageAttachment[] }[] = [];
 	readonly opts: CreateWorkerOptions;
+	readonly forkPinEntryId?: string;
+	readonly inheritedPrefix?: boolean;
+	readonly summaryRequests: RangeSummaryRequest[] = [];
 
 	constructor(factory: ScriptedFactory, opts: CreateWorkerOptions, id: string) {
 		this.#factory = factory;
@@ -98,8 +102,11 @@ export class ScriptedSession implements WorkerSession {
 		this.model = opts.model;
 		this.thinkingLevel = opts.effort;
 		this.tools = new Map((opts.customTools as MemberToolLike[]).map(t => [t.name, t]));
+		this.inheritedPrefix = opts.autobio?.inheritedPrefix;
+		if (opts.mode.kind === "fork" && opts.autobio?.forkPinText) {
+			this.forkPinEntryId = `pin-${opts.name}-${id}`;
+		}
 	}
-
 	get isStreaming(): boolean {
 		return !!this.#run;
 	}
@@ -360,6 +367,26 @@ export class ScriptedSession implements WorkerSession {
 		return this.entries;
 	}
 
+	async summarizeRange(request: RangeSummaryRequest): Promise<RangeSummaryResult> {
+		this.summaryRequests.push(request);
+		const handler = this.#factory.summaryHandlers.get(this.name);
+		if (handler) return handler(request, this);
+		return {
+			status: "ok",
+			summary: `Autobiographical summary for ${this.name} (budget ${request.budgetTokens})`,
+			summaryTokens: 42,
+			fromEntryId: request.fromEntryId ?? this.forkPinEntryId,
+			toEntryId: this.entries.at(-1)?.id ?? "leaf",
+			startTurn: 1,
+			endTurn: Math.max(1, this.inputs.length),
+			segmentIdsIncluded: [],
+			verbatimTurnsIncluded: Math.max(1, this.inputs.length),
+			passes: 1,
+			modelKey: this.model ? `${this.model.provider}/${this.model.id}` : "mock/worker-a",
+			usage: { input: 200, output: 42, cacheRead: 0, cacheWrite: 0, totalTokens: 242, costTotal: 0.0005 },
+		};
+	}
+
 	async stop(): Promise<void> {
 		this.#beginDispose();
 		await this.abort();
@@ -411,6 +438,7 @@ export class ScriptedFactory implements SessionFactory {
 	/** Gates construction per name (resolve to let it finish). */
 	readonly gates = new Map<string, Promise<void>>();
 	readonly failCreate = new Map<string, string | Error>();
+	readonly summaryHandlers = new Map<string, (req: RangeSummaryRequest, session: ScriptedSession) => Promise<RangeSummaryResult> | RangeSummaryResult>();
 	/** Usage every assistant message of a member reports (default: priced). */
 	readonly usage = new Map<string, HostMessage["usage"]>();
 	defaultBrain: Brain = async () => {};

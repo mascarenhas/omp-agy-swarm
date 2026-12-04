@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { Board } from "../../src/board/board.ts";
 import { SUPPORTED_HOST } from "../../src/env.ts";
-import { autobioProfileMarkdown, autobioProfileName, firstMessage, roleBlock, skillBody, wakeText, workerContract } from "../../src/runtime/prompts.ts";
+import { autobioProfileMarkdown, autobioProfileName, firstMessage, forkPinMarker, roleBlock, skillBody, wakeText, workerContract } from "../../src/runtime/prompts.ts";
 import { REPO } from "../helpers/harness.ts";
 
 const SRC = join(REPO, "src");
@@ -216,5 +216,49 @@ describe("prompts", () => {
 		);
 		expect(fm).not.toContain("SECRET_BRIEF_BODY");
 		expect(fm).not.toContain("SECRET_SLICE");
+
+		const inheritedContract = workerContract({
+			name: "branch-a",
+			addedBy: "coordinator",
+			workspace: ws,
+			cwd: ws.path,
+			baseDesc: "commit abc",
+			swarmDir: "/s",
+			turnEndStandby: true,
+			autobio: true,
+			inheritedPrefix: true,
+		});
+		expect(inheritedContract).toContain("pinned fork identity marker");
+		expect(inheritedContract).toContain("read-only profile");
+
+		const pin = forkPinMarker({
+			name: "branch-a",
+			addedBy: "coordinator",
+			forkSource: "coordinator",
+			contract: inheritedContract,
+			brief: "Investigate parser.",
+			task: "slice A",
+			inheritedPrefix: true,
+		});
+		expect(pin).toContain("[swarm:fork-identity]");
+		expect(pin).toContain("<swarm_worker>");
+		expect(pin).toContain("Investigate parser.");
+		expect(pin).toContain("Your slice: slice A");
+
+		const fmInherited = firstMessage({
+			name: "branch-a",
+			addedBy: "coordinator",
+			briefSeq: 4,
+			brief: "Investigate parser.",
+			forkSource: "coordinator",
+			early: [],
+			autobio: true,
+			inheritedPrefix: true,
+			forkPinned: true,
+		});
+		expect(fmInherited).toBe(
+			"[swarm] You are `branch-a`. Begin work on your brief from coordinator (board #4), which is pinned in your fork identity marker above.",
+		);
+		expect(fmInherited).not.toContain("Investigate parser.");
 	});
 });

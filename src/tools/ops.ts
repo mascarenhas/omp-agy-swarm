@@ -33,6 +33,7 @@ import { type ClaimReason, type Member, roleDefaultMode } from "../runtime/membe
 import { effortsOf, resolveEffort, resolveSpec, type SwitchEntry, switchMember } from "../runtime/models.ts";
 import { type CoordinatorPort, type ModelInfo, modelKey, type ThinkingCaps } from "../runtime/ports.ts";
 import { endTurnNote, HEADLESS_HINT, nudgeText, QUIESCENT_NOTE, STALL_NOTE } from "../runtime/prompts.ts";
+import type { RotateOutcome } from "../runtime/registry.ts";
 import type { AddGroup, ReserveSpec, SwarmRuntime } from "../runtime/runtime.ts";
 import { nudgeDue, closeCycle } from "../runtime/settle.ts";
 import { arm, remainingSeconds, standsByAtTurnEnd } from "../runtime/waits.ts";
@@ -114,6 +115,8 @@ export interface OpsContext {
 	caller: Member | null;
 	/** Main session: creates the swarm lazily (title, channel create, add). Workers: never called. */
 	ensure(): SwarmRuntime | { error: string };
+	/** Main session: archives the current swarm and starts a fresh empty board/roster. Workers: absent. */
+	rotate?(opts: { title?: string; abandon: boolean }): Promise<RotateOutcome | { error: string }>;
 	/** The plugin's environment (the object the runtime uses); readable before a swarm exists. */
 	env: SwarmEnv;
 	binding: CoordinatorPort;
@@ -189,6 +192,9 @@ export interface SwarmParams {
 	channels?: string[];
 	role?: string;
 	autobio?: boolean;
+	budget_tokens?: number;
+	focus?: string;
+	kill?: boolean;
 	discard_ignored?: boolean;
 	keep_workspace?: boolean;
 	summary?: string;
@@ -259,6 +265,10 @@ export async function swarmOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResu
 			return killOp(ctx, p);
 		case "revive":
 			return reviveOp(ctx, p);
+		case "merge":
+			return mergeOp(ctx, p);
+		case "new":
+			return newOp(ctx, p);
 		case "finish":
 			return finishOp(ctx, p);
 		case "title": {
@@ -274,7 +284,10 @@ export async function swarmOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResu
 		case "channel":
 			return channelOp(ctx, p);
 		default:
-			return fail(`unknown action ${JSON.stringify(p.action)}`, "status | models | add | model | scout | kill | revive | finish | title | channel");
+			return fail(
+				`unknown action ${JSON.stringify(p.action)}`,
+				"status | models | add | model | scout | kill | revive | merge | new | finish | title | channel",
+			);
 	}
 }
 
@@ -282,11 +295,20 @@ const SCOUT_EFFORT_POLICY = `Worker scout effort: explicit swarm effort, then co
 
 function statusOp(ctx: OpsContext): ToolResult {
 	const rt = ctx.rt;
-	if (!rt || !ctx.caller) return ok({ swarm: null, autobio_available: ctx.binding.autobioAvailable(), scout_default_effort: DEFAULT_SCOUT_EFFORT, scout_effort_policy: SCOUT_EFFORT_POLICY, hint: 'add a worker with swarm{action:"add", …}' });
+	if (!rt || !ctx.caller)
+		return ok({
+			swarm: null,
+			autobio_available: ctx.binding.autobioAvailable(),
+			autobio_active: ctx.binding.autobioActive?.() ?? false,
+			scout_default_effort: DEFAULT_SCOUT_EFFORT,
+			scout_effort_policy: SCOUT_EFFORT_POLICY,
+			hint: 'add a worker with swarm{action:"add", …}',
+		});
 	const c = rt.coordinator;
 	const reminders = ctx.caller === c ? Object.values(c.reminders) : [];
 	return ok({
 		title: rt.title,
+		generation: rt.generation,
 		you: ctx.caller.name,
 		mode: modeOf(rt.binding),
 		head: rt.board.head,
@@ -297,6 +319,7 @@ function statusOp(ctx: OpsContext): ToolResult {
 		spend: rt.spendView(),
 		scout: rt.scoutOverride ?? null,
 		autobio_available: ctx.binding.autobioAvailable(),
+		autobio_active: ctx.binding.autobioActive?.() ?? false,
 		scout_default_effort: DEFAULT_SCOUT_EFFORT,
 		scout_effort_policy: SCOUT_EFFORT_POLICY,
 		members: [...rt.members.values()].filter(m => m.role !== "coordinator").map(m => rt.memberStatus(m)),
@@ -664,6 +687,91 @@ function reviveOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 	}
 	if (caller.role === "coordinator") rt.gate.refusals = 0;
 	return ok({ reviving, skipped: skipped.length ? skipped : undefined });
+}
+
+async function mergeOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
+	const rt = ctx.rt;
+	const caller = ctx.caller;
+	if (!rt || !caller) return fail("no swarm yet");
+	const name = (p.name ?? "").trim();
+	if (!name) return fail("name is required");
+	const target = rt.members.get(name);
+	if (!target) {
+		const expanded = rt.expand(name);
+		if (expanded.length > 1) return fail(`merge targets one worker at a time; specify a single member instead of group prefix ${name}`);
+		return fail(`no member named ${name}`);
+	}
+	const denied = permitted("merge", caller, { name: target.name, role: target.role, addedBy: target.addedBy });
+	if (denied) return fail(denied);
+	const budgetTokens = p.budget_tokens ?? LIMITS.mergeDefaultBudgetTokens;
+	if (!Number.isInteger(budgetTokens) || budgetTokens < LIMITS.mergeMinBudgetTokens || budgetTokens > LIMITS.mergeMaxBudgetTokens) {
+		return fail(`budget_tokens must be an integer ${LIMITS.mergeMinBudgetTokens}..${LIMITS.mergeMaxBudgetTokens}`);
+	}
+	const focus = p.focus?.trim() || undefined;
+	if (focus && focus.length > LIMITS.mergeFocusChars) {
+		return fail(`focus is longer than ${LIMITS.mergeFocusChars} characters`);
+	}
+	const wantKill = p.kill === true;
+	const out = await rt.merge(target, {
+		budgetTokens,
+		focus,
+		kill: wantKill,
+		discardIgnored: p.discard_ignored === true,
+		keepWorkspace: p.keep_workspace === true,
+		signal: ctx.signal,
+	});
+	if ("error" in out) return fail(out.error);
+	const r = out.result;
+	if (r.status === "empty") {
+		return ok({
+			merged: out.member,
+			status: "empty",
+			summary: "",
+			budget_tokens: budgetTokens,
+			reason: r.reason ?? "no post-fork work to summarize",
+			note: wantKill ? "worker was not killed because there was nothing to merge; call kill separately if intended" : undefined,
+		});
+	}
+	return ok({
+		merged: out.member,
+		status: r.status,
+		summary: r.summary ?? "",
+		summary_tokens: r.summaryTokens,
+		budget_tokens: budgetTokens,
+		from_entry_id: r.fromEntryId,
+		to_entry_id: r.toEntryId,
+		last_included_entry_id: r.lastIncludedEntryId,
+		start_turn: r.startTurn,
+		end_turn: r.endTurn,
+		segments_included: r.segmentIdsIncluded,
+		verbatim_turns_included: r.verbatimTurnsIncluded,
+		passes: r.passes,
+		model: r.modelKey,
+		usage: r.usage,
+		killed: out.killed,
+		workspace: out.workspace,
+	});
+}
+
+async function newOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
+	if (ctx.isWorker || (ctx.caller && ctx.caller.role !== "coordinator")) {
+		return fail("only the coordinator can start a new swarm");
+	}
+	if (!ctx.rotate) return fail("starting a new swarm is not supported in this host context");
+	const title = p.title?.trim() || undefined;
+	if (title && title.length > LIMITS.titleChars) {
+		return fail(`title is longer than ${LIMITS.titleChars} characters`);
+	}
+	const out = await ctx.rotate({ title, abandon: p.abandon === true });
+	if ("error" in out) return fail(out.error);
+	return ok({
+		generation: out.generation,
+		swarm_dir: out.swarm_dir,
+		title: out.title,
+		open_board: openBoard(out.rt),
+		archived: out.archived,
+		abandoned: out.abandoned?.length ? out.abandoned : undefined,
+	});
 }
 
 async function finishOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {

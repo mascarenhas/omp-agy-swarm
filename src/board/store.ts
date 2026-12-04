@@ -12,6 +12,7 @@ import {
 	fstatSync,
 	fsyncSync,
 	ftruncateSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -23,7 +24,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { isEffort, LIMITS } from "../env.ts";
 import { acquireLease, type Lease, LeaseError } from "./lock.ts";
 import type { BoardRecord, RosterFile } from "./types.ts";
@@ -36,6 +37,10 @@ export type WriteFn = (fd: number, buf: Uint8Array, offset: number, length: numb
 export interface StoreOptions {
 	/** Test seam: replaces writeSync for the journal. */
 	write?: WriteFn;
+	/** Base swarm directory holding `current.json` (when `dir` is a nested generation `swarms/<N>`). */
+	baseDir?: string;
+	/** Skip acquiring `baseDir`'s lease during open (used when the caller already holds it for rotation handoff). */
+	skipBaseLease?: boolean;
 }
 
 export interface LoadResult {
@@ -78,31 +83,245 @@ export function readBounded(path: string, max: number): { buf: Buffer; tooLarge:
 	}
 }
 
+export interface ArchivedSwarmRecord {
+	generation: number;
+	/** Relative path under the session's base swarm directory ("." for generation 1, "swarms/2", ...). */
+	rel: string;
+	title: string;
+	head: number;
+	archived_at: string;
+}
+
+export interface SwarmCurrentPointer {
+	version: 1;
+	session_id: string;
+	generation: number;
+	/** Strictly relative child path under baseDir (`swarms/<N>`). */
+	active: string;
+	archived: ArchivedSwarmRecord[];
+}
+
 export interface SwarmDirChoice {
 	dir: string;
+	/** Root swarm directory holding `current.json` and `swarms/<N>` (undefined for ephemeral swarms). */
+	baseDir: string | undefined;
+	generation: number;
 	ephemeral: boolean;
 }
 
-/** §5.1: OMP_SWARM_DIR, else <artifacts>/swarm for persisted sessions, else a private mkdtemp dir. */
-export function resolveSwarmDir(envDir: string | undefined, artifactsDir: string | null | undefined): SwarmDirChoice {
-	if (envDir) {
-		mkdirSync(envDir, { recursive: true, mode: 0o700 });
-		return { dir: realpathSync(envDir), ephemeral: false };
-	}
-	if (artifactsDir) {
-		const dir = join(artifactsDir, "swarm");
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		return { dir: realpathSync(dir), ephemeral: false };
-	}
-	const dir = mkdtempSync(join(tmpdir(), "omp-agy-swarm-"));
-	return { dir: realpathSync(dir), ephemeral: true };
+const CURRENT_POINTER_FILE = "current.json";
+const ACTIVE_REL_RE = /^swarms\/[1-9]\d*$/;
+
+function isValidArchivedRecord(v: unknown): v is ArchivedSwarmRecord {
+	if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+	const r = v as Partial<ArchivedSwarmRecord>;
+	return (
+		typeof r.generation === "number" &&
+		Number.isSafeInteger(r.generation) &&
+		r.generation >= 1 &&
+		typeof r.rel === "string" &&
+		(r.rel === "." || ACTIVE_REL_RE.test(r.rel)) &&
+		typeof r.title === "string" &&
+		typeof r.head === "number" &&
+		Number.isSafeInteger(r.head) &&
+		r.head >= 0 &&
+		typeof r.archived_at === "string" &&
+		r.archived_at.length > 0
+	);
 }
 
+function assertNoSymlinkPathInsideBase(baseReal: string, rel: string, createMissing: boolean): string {
+	const parts = rel.split("/").filter(Boolean);
+	let cur = baseReal;
+	for (const part of parts) {
+		cur = join(cur, part);
+		if (existsSync(cur)) {
+			const st = lstatSync(cur);
+			if (st.isSymbolicLink() || !st.isDirectory()) {
+				throw new CorruptBoardError(`swarm active path "${rel}" must be a regular directory inside ${baseReal}`);
+			}
+		} else if (createMissing) {
+			mkdirSync(cur, { mode: 0o700 });
+		} else {
+			return cur;
+		}
+	}
+	const resolved = realpathSync(cur);
+	const checkRel = relative(baseReal, resolved);
+	if (!checkRel || checkRel.startsWith("..") || isAbsolute(checkRel)) {
+		throw new CorruptBoardError(`swarm active path "${rel}" escapes base directory ${baseReal}`);
+	}
+	return resolved;
+}
+
+/** Reads `<baseDir>/current.json` when present; returns null if absent. Throws CorruptBoardError/LeaseError if invalid. */
+export function readCurrentPointer(baseDir: string, sid?: string): SwarmCurrentPointer | null {
+	const pointerPath = join(baseDir, CURRENT_POINTER_FILE);
+	if (!existsSync(pointerPath)) return null;
+	let parsed: Partial<SwarmCurrentPointer>;
+	try {
+		const st = lstatSync(pointerPath);
+		if (st.isSymbolicLink() || !st.isFile()) throw new CorruptBoardError("current.json must be a regular file");
+		const { buf, tooLarge } = readBounded(pointerPath, 1024 * 1024);
+		if (tooLarge) throw new CorruptBoardError("current.json is too large");
+		parsed = JSON.parse(buf.toString("utf8")) as Partial<SwarmCurrentPointer>;
+	} catch (err) {
+		if (err instanceof CorruptBoardError) throw err;
+		throw new CorruptBoardError(`current.json does not parse: ${(err as Error).message}`);
+	}
+	if (
+		!parsed ||
+		typeof parsed !== "object" ||
+		Array.isArray(parsed) ||
+		parsed.version !== 1 ||
+		typeof parsed.session_id !== "string" ||
+		!parsed.session_id ||
+		typeof parsed.generation !== "number" ||
+		!Number.isSafeInteger(parsed.generation) ||
+		parsed.generation < 2 ||
+		typeof parsed.active !== "string" ||
+		!ACTIVE_REL_RE.test(parsed.active) ||
+		parsed.active !== `swarms/${parsed.generation}` ||
+		!Array.isArray(parsed.archived) ||
+		!parsed.archived.every(isValidArchivedRecord)
+	) {
+		throw new CorruptBoardError("current.json is not a valid version 1 swarm pointer");
+	}
+	if (sid && parsed.session_id !== sid) {
+		throw new LeaseError(`${baseDir} holds the swarm of session ${parsed.session_id}; use an empty directory`);
+	}
+	return parsed as SwarmCurrentPointer;
+}
+
+/** Peeks the active swarm dir under `baseDir` without creating any directory (used at session_start). */
+export function peekActiveSwarmDir(baseDir: string, sid?: string): { dir: string; generation: number } {
+	if (!existsSync(baseDir)) return { dir: baseDir, generation: 1 };
+	const baseReal = realpathSync(baseDir);
+	const ptr = readCurrentPointer(baseReal, sid);
+	if (!ptr) return { dir: baseReal, generation: 1 };
+	const dir = assertNoSymlinkPathInsideBase(baseReal, ptr.active, false);
+	return { dir, generation: ptr.generation };
+}
+
+/** §5.1: OMP_SWARM_DIR, else <artifacts>/swarm for persisted sessions, else a private mkdtemp dir. */
+export function resolveSwarmDir(
+	envDir: string | undefined,
+	artifactsDir: string | null | undefined,
+	sid?: string,
+): SwarmDirChoice {
+	const rawBase = envDir ?? (artifactsDir ? join(artifactsDir, "swarm") : undefined);
+	if (rawBase) {
+		mkdirSync(rawBase, { recursive: true, mode: 0o700 });
+		const baseDir = realpathSync(rawBase);
+		const ptr = readCurrentPointer(baseDir, sid);
+		if (ptr) {
+			const dir = assertNoSymlinkPathInsideBase(baseDir, ptr.active, true);
+			return { dir, baseDir, generation: ptr.generation, ephemeral: false };
+		}
+		return { dir: baseDir, baseDir, generation: 1, ephemeral: false };
+	}
+	const dir = mkdtempSync(join(tmpdir(), "omp-agy-swarm-"));
+	return { dir: realpathSync(dir), baseDir: undefined, generation: 1, ephemeral: true };
+}
+
+export interface PreparedRotation {
+	baseReal: string;
+	dir: string;
+	generation: number;
+	pointer: SwarmCurrentPointer;
+}
+
+/**
+ * Allocates an empty next-generation directory under `baseDir/swarms/<N>` without yet publishing
+ * `current.json`. Call `commitCurrentPointer` only after the new generation is leased and its
+ * initial roster is durable on disk.
+ */
+export function prepareRotationDir(
+	baseDir: string,
+	sid: string,
+	previous: { generation: number; title: string; head: number },
+): PreparedRotation {
+	mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+	const baseReal = realpathSync(baseDir);
+	const prev = readCurrentPointer(baseReal, sid);
+	const prevGen = prev?.generation ?? previous.generation;
+	const prevRel = prev?.active ?? ".";
+	const archived: ArchivedSwarmRecord[] = [
+		...(prev?.archived ?? []),
+		{
+			generation: prevGen,
+			rel: prevRel,
+			title: previous.title,
+			head: previous.head,
+			archived_at: new Date().toISOString(),
+		},
+	];
+	const swarmsRoot = join(baseReal, "swarms");
+	if (existsSync(swarmsRoot)) {
+		const st = lstatSync(swarmsRoot);
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			throw new CorruptBoardError(`swarms directory under ${baseReal} must be a regular directory`);
+		}
+	} else {
+		mkdirSync(swarmsRoot, { mode: 0o700 });
+	}
+	let nextGen = Math.max(prevGen + 1, 2);
+	let rel = `swarms/${nextGen}`;
+	let nextDir = resolve(baseReal, rel);
+	while (existsSync(nextDir)) {
+		nextGen++;
+		rel = `swarms/${nextGen}`;
+		nextDir = resolve(baseReal, rel);
+	}
+	const dir = assertNoSymlinkPathInsideBase(baseReal, rel, true);
+	const pointer: SwarmCurrentPointer = {
+		version: 1,
+		session_id: sid,
+		generation: nextGen,
+		active: rel,
+		archived,
+	};
+	return { baseReal, dir, generation: nextGen, pointer };
+}
+
+/** Atomically publishes `<baseReal>/current.json` via unique temp file, fsync, and rename. */
+export function commitCurrentPointer(prepared: PreparedRotation): void {
+	const tmp = join(prepared.baseReal, `${CURRENT_POINTER_FILE}.${process.pid}.${++tmpCounter}.tmp`);
+	const fd = openSync(tmp, "w", 0o600);
+	try {
+		const bytes = Buffer.from(`${JSON.stringify(prepared.pointer, null, 1)}\n`, "utf8");
+		let off = 0;
+		while (off < bytes.length) {
+			const n = writeSync(fd, bytes, off, bytes.length - off);
+			if (!(n > 0)) throw new StorageError("short write to current.json");
+			off += n;
+		}
+		fsyncSync(fd);
+	} catch (err) {
+		closeSync(fd);
+		try {
+			unlinkSync(tmp);
+		} catch {}
+		throw err;
+	}
+	closeSync(fd);
+	renameSync(tmp, join(prepared.baseReal, CURRENT_POINTER_FILE));
+}
+
+/** Convenience wrapper: allocates and publishes the next generation directory. */
+export function rotateSwarmDir(
+	baseDir: string,
+	sid: string,
+	previous: { generation: number; title: string; head: number },
+): { dir: string; generation: number; pointer: SwarmCurrentPointer } {
+	const prepared = prepareRotationDir(baseDir, sid, previous);
+	commitCurrentPointer(prepared);
+	return { dir: prepared.dir, generation: prepared.generation, pointer: prepared.pointer };
+}
 /** Whether a directory holds an existing roster (cheap check used at session_start). */
 export function hasRoster(dir: string): boolean {
 	return existsSync(join(dir, "members.json"));
 }
-
 function parseRoster(text: string): RosterFile {
 	const v = JSON.parse(text) as Partial<RosterFile>;
 	if (!v || typeof v !== "object" || v.version !== 1 || typeof v.id !== "string" || !v.members || typeof v.members !== "object")
@@ -133,29 +352,45 @@ let tmpCounter = 0;
 export class SwarmStore {
 	readonly dir: string;
 	readonly lease: Lease;
+	#baseLease: Lease | undefined;
+	#leaseDetached = false;
 	readonly #write: WriteFn;
 	#fd = -1;
 	#committed = 0;
 	#readOnly: string | null = null;
 	#closed = false;
 
-	private constructor(dir: string, lease: Lease, opts: StoreOptions) {
+	private constructor(dir: string, lease: Lease, baseLease: Lease | undefined, opts: StoreOptions) {
 		this.dir = dir;
 		this.lease = lease;
+		this.#baseLease = baseLease;
 		this.#write = opts.write ?? ((fd, buf, off, len, pos) => writeSync(fd, buf, off, len, pos));
 	}
 
 	/**
-	 * Takes the lease on `dir`, checks that the directory is ours, and loads what it holds.
-	 * Throws LeaseError (in use / unlockable / foreign) or CorruptBoardError (interior damage);
-	 * in both cases owner.json, board.jsonl and members.json are untouched and the lease is
-	 * released. owner.json is written only after every check passed.
+	 * Takes the exclusive lease on `dir` (and on `opts.baseDir` when `dir` is a nested generation
+	 * and `!opts.skipBaseLease`), checks that the directory is ours, and loads what it holds.
+	 * Throws LeaseError or CorruptBoardError; in both cases all newly acquired leases are released.
 	 */
 	static open(dir: string, sid: string, opts: StoreOptions = {}): { store: SwarmStore; loaded: LoadResult } {
 		const rosterPath = join(dir, "members.json");
 		// A directory with user files and no swarm is refused before even the lock file is created.
 		if (existsSync(dir) && !existsSync(rosterPath) && !existsSync(join(dir, "owner.lock")) && foreignEntries(dir).length > 0) throw notOurs(dir);
-		const lease = acquireLease(dir, sid);
+		let baseLease: Lease | undefined;
+		if (opts.baseDir && !opts.skipBaseLease) {
+			const baseReal = existsSync(opts.baseDir) ? realpathSync(opts.baseDir) : opts.baseDir;
+			const dirReal = existsSync(dir) ? realpathSync(dir) : dir;
+			if (baseReal !== dirReal) {
+				baseLease = acquireLease(baseReal, sid);
+			}
+		}
+		let lease: Lease;
+		try {
+			lease = acquireLease(dir, sid);
+		} catch (err) {
+			baseLease?.release();
+			throw err;
+		}
 		try {
 			let roster: RosterFile | null = null;
 			if (existsSync(rosterPath)) {
@@ -176,14 +411,37 @@ export class SwarmStore {
 				const ownLeftovers = lease.previous?.session_id === sid && foreign.every(n => OWN_PRE_ROSTER_FILES.test(n));
 				if (foreign.length > 0 && !ownLeftovers) throw notOurs(dir);
 			}
-			const store = new SwarmStore(dir, lease, opts);
+			const store = new SwarmStore(dir, lease, baseLease, opts);
 			const loaded = store.#loadJournal(roster);
 			lease.commitOwner();
+			baseLease?.commitOwner();
 			return { store, loaded };
 		} catch (err) {
 			lease.release();
+			baseLease?.release();
 			throw err;
 		}
+	}
+
+	/** Transfers base-directory lease ownership to a successor generation store without ever releasing the flock. */
+	detachBaseLease(): Lease {
+		if (this.#baseLease) {
+			const l = this.#baseLease;
+			this.#baseLease = undefined;
+			return l;
+		}
+		this.#leaseDetached = true;
+		return this.lease;
+	}
+
+	/** Adopts an already-held base-directory lease during zero-gap swarm rotation. */
+	adoptBaseLease(lease: Lease): void {
+		if (this.#closed) {
+			lease.release();
+			return;
+		}
+		if (this.#baseLease && this.#baseLease !== lease) this.#baseLease.release();
+		this.#baseLease = lease;
 	}
 
 	#loadJournal(roster: RosterFile | null): LoadResult {
@@ -328,6 +586,8 @@ export class SwarmStore {
 		try {
 			closeSync(this.#fd);
 		} catch {}
-		this.lease.release();
+		if (!this.#leaseDetached) this.lease.release();
+		this.#baseLease?.release();
+		this.#baseLease = undefined;
 	}
 }

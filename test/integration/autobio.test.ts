@@ -5,16 +5,31 @@ import { afterEach, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { acquireLease, LeaseError } from "../../src/board/lock.ts";
+import { CorruptBoardError, peekActiveSwarmDir, readCurrentPointer } from "../../src/board/store.ts";
 import {
+	appendColdPrefixFence,
 	effectiveAutobioConfig,
+	extractProfileFromSystemPrompt,
+	installExactWireGuard,
+	isProviderExecutedTool,
+	latestModelFromBranch,
+	makeRefusalStubTool,
 	matchAutobioExtension,
+	observeAuxiliaryUsage,
+	readForkSnapshot,
+	resolveModelForToolCheck,
+	revivalNeedsColdPrefixFence,
+	supportsAutobioForkFeatures,
 	validateAutobioProfileFile,
 	validateRevivedAutobioBinding,
 	wrapAutobioExtension,
+	wrapToolWithOwnerWireSchema,
 } from "../../src/runtime/omp-adapter.ts";
-import { type ModelInfo, WorkerAutobioError } from "../../src/runtime/ports.ts";
+import { type ModelInfo, WorkerAutobioError, WorkerStartupUnstopped } from "../../src/runtime/ports.ts";
+import { workspaceScope } from "../../src/runtime/workspace.ts";
+import { swarmApproval } from "../../src/tools/main-tools.ts";
 import { fastTimers, Harness, until } from "../helpers/harness.ts";
-
 const AGY: ModelInfo = { provider: "antigravity-cli", id: "gemini-4-neon", api: "antigravity-acp", reasoning: true };
 
 let h: Harness;
@@ -420,4 +435,811 @@ test("validateRevivedAutobioBinding matches reset_boundary, v1 schema, canonical
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("extractProfileFromSystemPrompt, makeRefusalStubTool, readForkSnapshot, and inherited-prefix revival validation", async () => {
+	const root = mkdtempSync(join(tmpdir(), "autobio-optA-"));
+	try {
+		const profilePath = join(root, "vega.md");
+		writeFileSync(profilePath, '---\nname: "vega"\ndescription: "Vega profile"\n---\n\nI am Vega.\n');
+		const sys = [
+			"Base prompt.",
+			`# Autobiographical Context (omp-autobio)\n\n## Core Identity Profile: vega\n\nYour own enduring identity document, bound to this session from \`${profilePath}\`. You curate it yourself with \`autobio_profile\`.\n\nI am Vega.`,
+		];
+		expect(extractProfileFromSystemPrompt(sys)).toEqual({ name: "vega", path: profilePath });
+		expect(extractProfileFromSystemPrompt(["Plain prompt without autobio"])).toBeNull();
+
+		// Refusal stub preserves wire schema fields, omits intent injection, and refuses execution cleanly.
+		const stub = makeRefusalStubTool(
+			{
+				name: "ask",
+				description: "Ask the user",
+				parameters: { type: "object", properties: { html: { type: "string" } }, required: ["html"] } as never,
+				strict: true,
+			},
+			"alpha",
+		) as unknown as {
+			name: string;
+			intent: string;
+			strict?: boolean;
+			__isToolDefinition: boolean;
+			execute: () => Promise<{ isError?: boolean; details: { error?: string } }>;
+		};
+		expect(stub.name).toBe("ask");
+		expect(stub.intent).toBe("omit");
+		expect(stub.strict).toBe(true);
+		expect(stub.__isToolDefinition).toBe(true);
+		const refused = await stub.execute();
+		expect(refused.isError).toBe(true);
+		expect(refused.details.error).toContain('tool "ask" is not available in forked swarm worker "alpha"');
+
+		// Fork snapshot validation.
+		const snapPath = join(root, "alpha.json");
+		writeFileSync(
+			snapPath,
+			JSON.stringify({
+				version: 1,
+				systemPrompt: sys,
+				ownerTools: [],
+				modelKey: "mock/coord",
+				inheritedProfile: { name: "vega", path: profilePath },
+				forkSource: "coordinator",
+				forkPinEntryId: "pin-1",
+			}),
+		);
+		expect(readForkSnapshot(snapPath).forkPinEntryId).toBe("pin-1");
+		expect(() => readForkSnapshot(join(root, "missing.json"))).toThrow(WorkerAutobioError);
+
+		// Inherited-prefix revival validation requires profileReadOnly: true, matching inheritedProfile, and valid pin entry.
+		const pinEntry = { id: "pin-1", type: "custom_message", customType: "autobio-pin", details: { worker: "alpha" } };
+		const cfgEntry = (overrides: Record<string, unknown>, agentProfile: { name: string; path: string } | null = { name: "vega", path: profilePath }) => ({
+			type: "custom",
+			customType: "omp-autobio:config",
+			data: { version: 1, enabled: true, agentProfile, overrides },
+		});
+		expect(() =>
+			validateRevivedAutobioBinding([pinEntry, cfgEntry({ enableInSubagents: true, profileReadOnly: true })], {
+				workerName: "alpha",
+				profileName: "alpha",
+				profilePath: join(root, "unused.md"),
+				inheritedPrefix: true,
+				inheritedProfile: { name: "vega", path: profilePath },
+				forkPinEntryId: "pin-1",
+				expectedPinEntryId: "pin-1",
+			}),
+		).not.toThrow();
+		expect(() =>
+			validateRevivedAutobioBinding([pinEntry, cfgEntry({ enableInSubagents: true, profileReadOnly: false })], {
+				workerName: "alpha",
+				profileName: "alpha",
+				profilePath: join(root, "unused.md"),
+				inheritedPrefix: true,
+				inheritedProfile: { name: "vega", path: profilePath },
+				forkPinEntryId: "pin-1",
+			}),
+		).toThrow(WorkerAutobioError);
+		expect(() =>
+			validateRevivedAutobioBinding([pinEntry, cfgEntry({ enableInSubagents: true, profileReadOnly: true }, null)], {
+				workerName: "alpha",
+				profileName: "alpha",
+				profilePath: join(root, "unused.md"),
+				inheritedPrefix: true,
+				inheritedProfile: null,
+				forkPinEntryId: "pin-1",
+			}),
+		).not.toThrow();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Option A fork from autobio-active coordinator skips profile creation, pins fork marker, and supports non-destructive & kill merge", async () => {
+	harness(true);
+	h.binding.autobioIsActive = true;
+	const coordTranscript = join(h.root, "coord.jsonl");
+	writeFileSync(coordTranscript, '{"type":"session","version":1,"id":"coord"}\n');
+	h.binding.file = coordTranscript;
+
+	const statusBefore = await h.swarm({ action: "status" });
+	expect(statusBefore.details.autobio_active).toBe(true);
+	expect(statusBefore.details.generation).toBe(1);
+
+	const inputs: string[] = [];
+	h.factory.brains.set("alpha", async t => {
+		inputs.push(t.input);
+		await t.call("post_message", { text: "@coordinator [done] alpha findings" });
+	});
+	const addRes = await h.swarm({
+		action: "add",
+		name: "alpha",
+		fork: "coordinator",
+		autobio: true,
+		brief: "## Role\nResearch branch.\n\n## Initial task\nFind invariant X.",
+	});
+	expect(addRes.isError).toBeUndefined();
+	await until(() => h.member("alpha").phase === "idle", 2000, "alpha idle");
+
+	// Inherited prefix: no separate profiles/alpha.md, pinned marker passed, lean turn-1 prompt.
+	expect(existsSync(join(h.dir, "profiles", "alpha.md"))).toBe(false);
+	const opts = h.session("alpha").opts;
+	expect(opts.autobio?.inheritedPrefix).toBe(true);
+	expect(opts.autobio?.forkSnapshotPath).toBe(join(h.dir, "forks", "alpha.json"));
+	expect(opts.autobio?.forkPinText).toContain("[swarm:fork-identity]");
+	expect(opts.autobio?.forkPinText).toContain("Find invariant X.");
+	expect(inputs[0]).toContain("pinned in your fork identity marker above");
+	expect(inputs[0]).not.toContain("Find invariant X.");
+	expect(h.member("alpha").inheritedPrefix).toBe(true);
+	expect(h.member("alpha").forkPinEntryId).toStartWith("pin-alpha-");
+
+	// Approval tiers for merge and new.
+	const approve = swarmApproval(() => h.binding.cwd);
+	expect(approve({ action: "merge", name: "alpha" })).toBe("write");
+	expect(approve({ action: "merge", name: "alpha", kill: true })).toMatchObject({ tier: "exec" });
+	expect(approve({ action: "new" })).toMatchObject({ tier: "exec" });
+
+	// Non-destructive merge returns summary from forkPinEntryId and leaves worker alive.
+	const merged = await h.swarm({ action: "merge", name: "alpha", budget_tokens: 900, focus: "invariant X" });
+	expect(merged.isError).toBeUndefined();
+	expect(merged.details).toMatchObject({
+		merged: "alpha",
+		status: "ok",
+		budget_tokens: 900,
+		from_entry_id: h.member("alpha").forkPinEntryId,
+	});
+	expect(merged.details.killed).toBeUndefined();
+	expect(h.member("alpha").killed).toBe(false);
+	expect(h.session("alpha").summaryRequests[0]).toMatchObject({
+		fromEntryId: h.member("alpha").forkPinEntryId,
+		budgetTokens: 900,
+		focus: "invariant X",
+		personaName: "alpha",
+	});
+
+	// Merge with kill:true on "empty" does NOT kill the worker.
+	h.factory.summaryHandlers.set("alpha", () => ({ status: "empty", reason: "nothing new" }));
+	const emptyMerge = await h.swarm({ action: "merge", name: "alpha", kill: true });
+	expect(emptyMerge.isError).toBeUndefined();
+	expect(emptyMerge.details.status).toBe("empty");
+	expect(h.member("alpha").killed).toBe(false);
+
+	// Merge with kill:true on "blocked" fails and does NOT kill the worker.
+	h.factory.summaryHandlers.set("alpha", () => ({ status: "blocked", reason: "secrets active" }));
+	const blockedMerge = await h.swarm({ action: "merge", name: "alpha", kill: true });
+	expect(blockedMerge.isError).toBe(true);
+	expect(String(blockedMerge.details.error)).toContain("secrets active");
+	expect(h.member("alpha").killed).toBe(false);
+
+	// Merge with kill:true on "ok" summarizes and permanently kills the worker.
+	h.factory.summaryHandlers.delete("alpha");
+	const killedMerge = await h.swarm({ action: "merge", name: "alpha", budget_tokens: 500, kill: true });
+	expect(killedMerge.isError).toBeUndefined();
+	expect(killedMerge.details.killed).toBe(true);
+	expect(h.member("alpha").killed).toBe(true);
+});
+
+test("merge rejects non-autobio, working, stopped, and unauthorized targets, and queues concurrent wakes safely", async () => {
+	harness(true);
+	const workGate = Promise.withResolvers<void>();
+	h.factory.brains.set("plain", async t => {
+		await t.call("post_message", { text: "@coordinator done plain" });
+	});
+	h.factory.brains.set("busy", async t => {
+		await workGate.promise;
+		await t.call("post_message", { text: "@coordinator done busy" });
+	});
+	await h.swarm({ action: "add", name: "plain", brief: "no autobio", model: "mock/worker-a" });
+	await h.swarm({ action: "add", name: "busy", brief: "long job", model: "mock/worker-a", autobio: true });
+	await until(() => h.member("plain").phase === "idle", 2000, "plain idle");
+
+	const noAutobio = await h.swarm({ action: "merge", name: "plain" });
+	expect(noAutobio.isError).toBe(true);
+	expect(String(noAutobio.details.error)).toContain("does not have omp-autobio enabled");
+
+	const whileBusy = await h.swarm({ action: "merge", name: "busy" });
+	expect(whileBusy.isError).toBe(true);
+	expect(String(whileBusy.details.error)).toContain("still working");
+
+	workGate.resolve();
+	await until(() => h.member("busy").phase === "idle", 2000, "busy idle");
+
+	// Ordinary worker prompt must NOT include an empty narrator/monitor roleBlock replacing rules 2–6.
+	const busyAddOpts = h.factory.created.find(c => c.name === "busy")!;
+	expect(busyAddOpts.appendSystemPrompt).not.toContain("replaces rules 2–6");
+
+	// While merge is in flight, concurrent merge & model switch are refused, and an incoming post
+	// queues and delivers once merge finishes — AND the worker's gen stays intact so post_message SUCCEEDS!
+	const mergeGate = Promise.withResolvers<void>();
+	const lateWakes: string[] = [];
+	const genBeforeMerge = h.member("busy").gen;
+	h.factory.brains.set("busy", async t => {
+		lateWakes.push(t.input);
+		const res = await t.call("post_message", { text: "@coordinator ack late" });
+		expect(res.isError).toBeUndefined();
+	});
+	h.factory.summaryHandlers.set("busy", async () => {
+		await mergeGate.promise;
+		return { status: "ok", summary: "busy summary", summaryTokens: 20 };
+	});
+	const mergePromise = h.swarm({ action: "merge", name: "busy" });
+	await until(() => h.member("busy").op?.kind === "merge", 1000, "merge op active");
+	const concurrent = await h.swarm({ action: "merge", name: "busy" });
+	expect(concurrent.isError).toBe(true);
+	expect(String(concurrent.details.error)).toContain("busy (merge)");
+	// Model switch during active merge must be refused rather than clobbering the merge op.
+	const switchDuringMerge = await h.swarm({ action: "model", name: "busy", model: "mock/worker-b" });
+	expect((switchDuringMerge.details.errors as { error: string }[] | undefined)?.[0]?.error).toContain("merging");
+	await h.post("@busy after-merge followup");
+	expect(lateWakes.length).toBe(0);
+	mergeGate.resolve();
+	const doneMerge = await mergePromise;
+	expect(doneMerge.isError).toBeUndefined();
+	expect(doneMerge.details.summary).toBe("busy summary");
+	expect(h.member("busy").gen).toBe(genBeforeMerge);
+	await until(
+		() => h.rt.board.page("coordinator", "coordinator", 0, { limit: 100, maxBytes: 1e6 }).messages.some(m => m.agent === "busy" && m.text.includes("ack late")),
+		2000,
+		"post-merge worker board post landed",
+	);
+	await until(() => h.member("busy").phase === "idle", 2000, "post-merge worker returned to idle");
+	expect(lateWakes[0]).toContain("after-merge followup");
+	// Rejected summarizeRange and blank-summary kill:true must reconcile queued posts without killing or breaking gen.
+	const failGate = Promise.withResolvers<void>();
+	h.factory.brains.set("busy", async t => {
+		const res = await t.call("post_message", { text: "@coordinator ack after reject" });
+		expect(res.isError).toBeUndefined();
+	});
+	h.factory.summaryHandlers.set("busy", async () => {
+		await failGate.promise;
+		throw new Error("transient summary boom");
+	});
+	const rejectPromise = h.swarm({ action: "merge", name: "busy" });
+	await until(() => h.member("busy").op?.kind === "merge", 1000, "reject merge active");
+	await h.post("@busy wake after reject");
+	failGate.resolve();
+	const rejected = await rejectPromise;
+	expect(rejected.isError).toBe(true);
+	expect(String(rejected.details.error)).toContain("transient summary boom");
+	await until(
+		() => h.rt.board.page("coordinator", "coordinator", 0, { limit: 100, maxBytes: 1e6 }).messages.some(m => m.agent === "busy" && m.text.includes("ack after reject")),
+		2000,
+		"post-reject worker board post landed",
+	);
+	await until(() => h.member("busy").phase === "idle", 2000, "post-reject worker idle");
+	// Rejected summarizeRange WITH kill:true must NOT kill the worker AND must still reconcile queued posts!
+	const failKillGate = Promise.withResolvers<void>();
+	h.factory.brains.set("busy", async t => {
+		const res = await t.call("post_message", { text: "@coordinator ack after kill-throw" });
+		expect(res.isError).toBeUndefined();
+	});
+	h.factory.summaryHandlers.set("busy", async () => {
+		await failKillGate.promise;
+		throw new Error("kill-throw summary boom");
+	});
+	const rejectKillPromise = h.swarm({ action: "merge", name: "busy", kill: true });
+	await until(() => h.member("busy").op?.kind === "merge", 1000, "reject kill merge active");
+	await h.post("@busy wake after kill-throw");
+	failKillGate.resolve();
+	const rejectedKill = await rejectKillPromise;
+	expect(rejectedKill.isError).toBe(true);
+	expect(String(rejectedKill.details.error)).toContain("kill-throw summary boom");
+	expect(h.member("busy").killed).toBe(false);
+	await until(
+		() => h.rt.board.page("coordinator", "coordinator", 0, { limit: 100, maxBytes: 1e6 }).messages.some(m => m.agent === "busy" && m.text.includes("ack after kill-throw")),
+		2000,
+		"post-kill-throw worker board post landed",
+	);
+	await until(() => h.member("busy").phase === "idle", 2000, "post-kill-throw worker idle");
+	h.factory.summaryHandlers.set("busy", () => ({ status: "ok", summary: "   ", summaryTokens: 0 }));
+	const blankKill = await h.swarm({ action: "merge", name: "busy", kill: true });
+	expect(blankKill.isError).toBe(true);
+	expect(String(blankKill.details.error)).toContain("empty summary");
+	expect(h.member("busy").killed).toBe(false);
+});
+test("swarm{action:'new'} refuses live work without abandon, archives in place, persists current.json across reopen, and allows name reuse", async () => {
+	harness(true);
+	const gate = Promise.withResolvers<void>();
+	h.factory.brains.set("worker", async t => {
+		await gate.promise;
+		await t.call("post_message", { text: "@coordinator [done] finished gen 1" });
+	});
+	await h.swarm({ action: "title", title: "Gen One" });
+	await h.swarm({ action: "add", name: "worker", brief: "gen 1 work", model: "mock/worker-a", autobio: true });
+
+	// Refuses while worker is live without abandon:true.
+	const refused = await h.swarm({ action: "new", title: "Gen Two" });
+	expect(refused.isError).toBe(true);
+	expect(String(refused.details.error)).toContain("Cannot start a new swarm");
+	expect(h.rt.generation).toBe(1);
+
+	// Let worker finish, read its post, finish Swarm #1, then rotate cleanly.
+	gate.resolve();
+	await until(() => h.member("worker").phase === "idle", 2000, "gen 1 worker idle");
+	await h.call("read_board", {});
+	const fin = await h.swarm({ action: "finish", summary: "gen 1 complete" });
+	expect(fin.isError).toBeUndefined();
+	const gen1Dir = h.rt.dir;
+
+	const rotated = await h.swarm({ action: "new", title: "Gen Two" });
+	expect(rotated.isError).toBeUndefined();
+	expect(rotated.details).toMatchObject({
+		generation: 2,
+		title: "Gen Two",
+		archived: { generation: 1, swarm_dir: gen1Dir, title: "Gen One" },
+	});
+	expect(h.rt.generation).toBe(2);
+	expect(h.rt.dir).toBe(join(gen1Dir, "swarms", "2"));
+	expect(h.rt.board.head).toBe(0);
+	expect(h.rt.members.size).toBe(1); // coordinator only
+	// Archived Swarm #1 remains completely untouched on disk.
+	expect(existsSync(join(gen1Dir, "board.jsonl"))).toBe(true);
+	expect(existsSync(join(gen1Dir, "members.json"))).toBe(true);
+	expect(existsSync(join(gen1Dir, "current.json"))).toBe(true);
+	// Zero-gap base lease: gen1Dir/owner.lock remains exclusively held while generation 2 is active,
+	// and generation 2 already flushed its durable members.json before current.json was published.
+	expect(() => acquireLease(gen1Dir, "foreign-session")).toThrow(LeaseError);
+	expect(existsSync(join(gen1Dir, "swarms", "2", "members.json"))).toBe(true);
+	h.factory.brains.set("worker", async t => {
+		await t.call("post_message", { text: "@coordinator [done] finished gen 2" });
+	});
+	const gen2Add = await h.swarm({ action: "add", name: "worker", brief: "gen 2 work", model: "mock/worker-a", autobio: true });
+	expect(gen2Add.isError).toBeUndefined();
+	await until(() => h.member("worker").phase === "idle", 2000, "gen 2 worker idle");
+
+	// Reopening after shutdown reattaches to generation 2 via current.json (not generation 1).
+	await h.registry.drop(h.binding.sessionId);
+	const reopened = h.reopen();
+	expect(reopened.generation).toBe(2);
+	expect(reopened.title).toBe("Gen Two");
+	expect(reopened.dir).toBe(join(gen1Dir, "swarms", "2"));
+	expect(reopened.members.has("worker")).toBe(true);
+
+	// Rotate again with abandon:true while a worker is still live.
+	const hungGate = Promise.withResolvers<void>();
+	h.factory.brains.set("stuck", async () => {
+		await hungGate.promise;
+	});
+	// Register reopened runtime into h.registry by creating fresh harness or rotating directly via h.rt/registry:
+	// reopen() uses a fresh local registry, so let's verify abandon:true on a fresh swarm rotation via h.swarm.
+	await reopened.shutdown();
+	const h2 = new Harness({ mode: "print" });
+	try {
+		h2.factory.brains.set("runner", async () => {
+			await hungGate.promise;
+		});
+		await h2.swarm({ action: "add", name: "runner", brief: "never finishes", model: "mock/worker-a" });
+		const ab = await h2.swarm({ action: "new", title: "After Abandon", abandon: true });
+		expect(ab.isError).toBeUndefined();
+		expect(ab.details.generation).toBe(2);
+		expect(ab.details.title).toBe("After Abandon");
+		expect(Array.isArray(ab.details.abandoned)).toBe(true);
+	} finally {
+		hungGate.resolve();
+		await h2.close();
+	}
+});
+
+test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-executed tools, unstopped disposal, revival pin/pending profile, pointer validation, and workspaceScope", async () => {
+	// 1. omp-autobio >= 0.2.0 capability gate.
+	expect(supportsAutobioForkFeatures("0.1.2")).toBe(false);
+	expect(supportsAutobioForkFeatures("0.2.0")).toBe(true);
+	expect(supportsAutobioForkFeatures("0.2.0-fixture")).toBe(true);
+	expect(supportsAutobioForkFeatures("1.0.0")).toBe(true);
+	expect(supportsAutobioForkFeatures(undefined)).toBe(false);
+
+	const tmp = mkdtempSync(join(tmpdir(), "swarm-v04-invariants-"));
+	try {
+		const oldPkg = join(tmp, "autobio-012");
+		const newPkg = join(tmp, "autobio-020");
+		mkdirSync(join(oldPkg, "src"), { recursive: true });
+		mkdirSync(join(newPkg, "src"), { recursive: true });
+		writeFileSync(join(oldPkg, "package.json"), JSON.stringify({ name: "omp-autobio", version: "0.1.2" }));
+		writeFileSync(join(newPkg, "package.json"), JSON.stringify({ name: "omp-autobio", version: "0.2.0" }));
+		const oldEntry = join(oldPkg, "src", "index.ts");
+		const newEntry = join(newPkg, "src", "index.ts");
+		writeFileSync(oldEntry, "export default function () {}\n");
+		writeFileSync(newEntry, "export default function () {}\n");
+		const mOld = matchAutobioExtension(
+			[{ path: oldEntry, resolvedPath: oldEntry, error: null, factory: () => {} }],
+			[{ extensionPath: oldEntry, definition: { name: "autobio_fold" } }],
+			true,
+		);
+		expect(mOld?.supportsForkFeatures).toBe(false);
+		const mNewNoBus = matchAutobioExtension(
+			[{ path: newEntry, resolvedPath: newEntry, error: null, factory: () => {} }],
+			[{ extensionPath: newEntry, definition: { name: "autobio_fold" } }],
+			false,
+		);
+		expect(mNewNoBus?.supportsForkFeatures).toBe(false);
+		const mNew = matchAutobioExtension(
+			[{ path: newEntry, resolvedPath: newEntry, error: null, factory: () => {} }],
+			[{ extensionPath: newEntry, definition: { name: "autobio_fold" } }],
+			true,
+		);
+		expect(mNew?.supportsForkFeatures).toBe(true);
+
+		// 2. Provider-executed tool guard & refusal stub native rejection.
+		const nativeTool = { name: "computer", description: "native", parameters: {} as never, native: { type: "computer" } as never };
+		expect(isProviderExecutedTool(nativeTool, undefined)).toBe(true);
+		expect(() => makeRefusalStubTool(nativeTool, "alpha")).toThrow(WorkerAutobioError);
+		const webSearchTool = { name: "web_search", description: "search", parameters: {} as never };
+		expect(
+			isProviderExecutedTool(
+				webSearchTool,
+				{ provider: "umans", id: "claude-opus", api: "anthropic-messages", baseUrl: "https://umans.example/v1" } as never,
+				{ "X-Umans-Websearch-Provider": "native" },
+			),
+		).toBe(true);
+		expect(isProviderExecutedTool(webSearchTool, { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions" } as never)).toBe(false);
+
+		// 3. latestModelFromBranch honors default model_change (ignoring smol) and falls back to assistant usage.
+		expect(
+			latestModelFromBranch([
+				{ type: "model_change", model: "mock/worker-a" },
+				{ type: "model_change", model: "mock/smol", role: "smol" },
+			]),
+		).toBe("mock/worker-a");
+		expect(
+			latestModelFromBranch([{ type: "message", message: { role: "assistant", provider: "mock", model: "worker-b" } }]),
+		).toBe("mock/worker-b");
+
+		// 4. Revival pin verification and legitimate inherited "not written yet" profile.
+		const pendingProfile = join(tmp, "not-written-yet.md");
+		const baseInheritedEntries = [
+			{ id: "p1", type: "custom_message", customType: "autobio-pin", details: { worker: "alpha" } },
+			{
+				id: "c1",
+				type: "custom",
+				customType: "omp-autobio:config",
+				data: {
+					version: 1,
+					enabled: true,
+					agentProfile: { name: "vega", path: pendingProfile },
+					overrides: { enableInSubagents: true, profileReadOnly: true },
+				},
+			},
+		];
+		// Valid "not written yet" profile + valid pin passes.
+		expect(() =>
+			validateRevivedAutobioBinding(baseInheritedEntries, {
+				workerName: "alpha",
+				profileName: "swarm-alpha",
+				profilePath: join(tmp, "ignored.md"),
+				inheritedPrefix: true,
+				inheritedProfile: { name: "vega", path: pendingProfile },
+				forkPinEntryId: "p1",
+				expectedPinEntryId: "p1",
+			}),
+		).not.toThrow();
+		// Mismatched or missing pin is rejected.
+		expect(() =>
+			validateRevivedAutobioBinding(baseInheritedEntries, {
+				workerName: "alpha",
+				profileName: "swarm-alpha",
+				profilePath: join(tmp, "ignored.md"),
+				inheritedPrefix: true,
+				inheritedProfile: { name: "vega", path: pendingProfile },
+				forkPinEntryId: "p-missing",
+			}),
+		).toThrow(WorkerAutobioError);
+		// Pin belonging to another worker is rejected.
+		expect(() =>
+			validateRevivedAutobioBinding(baseInheritedEntries, {
+				workerName: "beta",
+				profileName: "swarm-beta",
+				profilePath: join(tmp, "ignored.md"),
+				inheritedPrefix: true,
+				inheritedProfile: { name: "vega", path: pendingProfile },
+				forkPinEntryId: "p1",
+			}),
+		).toThrow(WorkerAutobioError);
+
+		// 5. Strict current.json pointer validation & symlink escape rejection.
+		const ptrBase = join(tmp, "ptr-base");
+		const outside = join(tmp, "outside");
+		mkdirSync(join(ptrBase, "swarms"), { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		// Mismatched active vs generation -> rejected.
+		writeFileSync(join(ptrBase, "current.json"), JSON.stringify({ version: 1, session_id: "s1", generation: 3, active: "swarms/2", archived: [] }));
+		expect(() => readCurrentPointer(ptrBase, "s1")).toThrow(CorruptBoardError);
+		// Malformed archive entry -> rejected.
+		writeFileSync(join(ptrBase, "current.json"), JSON.stringify({ version: 1, session_id: "s1", generation: 2, active: "swarms/2", archived: [{ generation: 1 }] }));
+		expect(() => readCurrentPointer(ptrBase, "s1")).toThrow(CorruptBoardError);
+		// Symlinked swarms/2 escaping baseDir -> rejected.
+		writeFileSync(join(ptrBase, "current.json"), JSON.stringify({ version: 1, session_id: "s1", generation: 2, active: "swarms/2", archived: [] }));
+		symlinkSync(outside, join(ptrBase, "swarms", "2"));
+		expect(() => peekActiveSwarmDir(ptrBase, "s1")).toThrow(CorruptBoardError);
+
+		// 6. workspaceScope avoids gen-1 worker named "g2" ref collision.
+		expect(workspaceScope("sid", 1)).toBe("sid");
+		expect(workspaceScope("sid", 2)).toBe("sid-g2");
+
+		// 6b. wrapToolWithOwnerWireSchema separates advertised schema from worker execution policy.
+		const receivedArgs: unknown[] = [];
+		const workerStrictTool = {
+			name: "bash",
+			label: "bash",
+			description: "worker bash",
+			parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"], additionalProperties: false },
+			async execute(_id: string, params: unknown) {
+				receivedArgs.push(params);
+				return { content: [{ type: "text" as const, text: "ok" }], details: {} };
+			},
+		};
+		const ownerWiderTool = {
+			name: "bash",
+			description: "owner bash",
+			parameters: {
+				type: "object",
+				properties: { i: { type: "string" }, command: { type: "string" }, forbiddenFlag: { type: "boolean" } },
+				required: ["command"],
+			},
+		};
+		const wrapped = wrapToolWithOwnerWireSchema(workerStrictTool as never, ownerWiderTool as never);
+		expect(wrapped.parameters).toBe(ownerWiderTool.parameters as never);
+		expect(wrapped.intent).toBe("omit");
+		await (wrapped.execute as (...a: unknown[]) => Promise<unknown>)("tc1", { i: "run check", command: "echo hi" });
+		expect(receivedArgs).toEqual([{ command: "echo hi" }]);
+		await (wrapped.execute as (...a: unknown[]) => Promise<unknown>)("tc2", { command: "echo hi", forbiddenFlag: true });
+		expect(receivedArgs[1]).toEqual({ command: "echo hi" });
+		await expect(
+			(wrapped.execute as (...a: unknown[]) => Promise<unknown>)("tc3", {}),
+		).rejects.toThrow();
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+
+	// 7. WorkerStartupUnstopped in #startOne retains member + profile until disposal finishes.
+	harness(true);
+	const disposal = Promise.withResolvers<void>();
+	h.factory.failCreate.set("unstopped", new WorkerStartupUnstopped(new Error("still running"), disposal.promise));
+	const res = await h.swarm({ action: "add", name: "unstopped", brief: "slow tear down", model: "mock/worker-a", autobio: true });
+	expect((res.details.errors as { error: string }[] | undefined)?.[0]?.error).toContain("did not stop in time");
+	const m = h.member("unstopped");
+	expect(m.failure?.kind).toBe("start");
+	expect(m.drain?.pending).toBe(true);
+	const profPath = join(h.dir, "profiles", "unstopped.md");
+	expect(existsSync(profPath)).toBe(true);
+	disposal.resolve();
+	await until(() => !existsSync(profPath), 2000, "profile cleaned after disposal settled");
+
+	// 8. observeAuxiliaryUsage detaches cleanly out-of-order across rotations without leaking prior runtimes.
+	const seenA: number[] = [];
+	const seenB: number[] = [];
+	const origAppend = (usage: { usage: { totalTokens?: number } }) => `e-${usage.usage.totalTokens ?? 0}`;
+	const fakeMgr = { appendModelUsage: origAppend, getEntriesView: () => [] };
+	const offA = observeAuxiliaryUsage(fakeMgr as never, bill => seenA.push(bill.usage.totalTokens ?? 0), () => {});
+	const offB = observeAuxiliaryUsage(fakeMgr as never, bill => seenB.push(bill.usage.totalTokens ?? 0), () => {});
+	// Unsubscribe A while B is still active (exact rotation ordering: next subscribes before old unsubscribes!).
+	offA();
+	fakeMgr.appendModelUsage({ usage: { totalTokens: 42 } });
+	expect(seenA).toEqual([]);
+	expect(seenB).toEqual([42]);
+	offB();
+	expect(fakeMgr.appendModelUsage).toBe(origAppend);
+
+	// 9. resolveModelForToolCheck pins resolved Anthropic headers into the dispatched model snapshot.
+	let resolveCalls = 0;
+	const liveGatewayModel = {
+		provider: "anthropic",
+		id: "claude-sonnet-4",
+		api: "anthropic-messages",
+		resolveHeaders: async () => {
+			resolveCalls++;
+			return { "x-test-header": `call-${resolveCalls}` };
+		},
+	};
+	const checked = await resolveModelForToolCheck(liveGatewayModel as never);
+	expect(checked.ok).toBe(true);
+	expect(resolveCalls).toBe(1);
+	expect(checked.resolved.resolveHeaders).toBeUndefined();
+	expect(checked.resolved.headers).toEqual({ "x-test-header": "call-1" });
+
+	// 10. appendColdPrefixFence advances prefixGeneration and sets prefixCommitLeafEntryId to current leaf.
+	const appendedEntries: Array<{ customType: string; data: Record<string, unknown> }> = [];
+	const fakeSm = {
+		getBranch: () => [
+			{ id: "s1", type: "custom", customType: "omp-autobio:state", data: { version: 1, headEndEntryId: "h1", segments: [{ id: "L1-001" }], nextSeq: 2, commitLeafEntryId: "c1", prefixGeneration: 3 } },
+			{ id: "leaf-9", type: "custom_message", customType: "autobio-pin" },
+		],
+		getLeafId: () => "leaf-9",
+		appendCustomEntry: (customType: string, data: Record<string, unknown>) => {
+			appendedEntries.push({ customType, data });
+		},
+	};
+	appendColdPrefixFence(fakeSm as never);
+	expect(appendedEntries.length).toBe(1);
+	expect(appendedEntries[0]!.customType).toBe("omp-autobio:state");
+	expect(appendedEntries[0]!.data.prefixCommitLeafEntryId).toBe("leaf-9");
+	expect(appendedEntries[0]!.data.prefixGeneration).toBe(4);
+	expect(appendedEntries[0]!.data.lastSystemPromptDigest).toBeNull();
+	expect(appendedEntries[0]!.data.segments).toEqual([{ id: "L1-001" }]);
+
+	// 11. flushStructuralStrict throws on roster write failure (preventing unrecoverable pointer publication).
+	const prevWriteRoster = h.rt.store.writeRoster.bind(h.rt.store);
+	h.rt.store.writeRoster = () => {
+		throw new Error("simulated ENOSPC");
+	};
+	try {
+		expect(() => h.rt.flushStructuralStrict()).toThrow("simulated ENOSPC");
+	} finally {
+		h.rt.store.writeRoster = prevWriteRoster;
+	}
+	// 12. installExactWireGuard demotes immediately on native `model_changed` (e.g. agent://<id>/model
+	//     bypassing HostWorkerSession), updates host setActiveToolsByName, AND keeps stub exclusion active
+	//     across post-model_changed host tool reconciliation (`reconcileThinkTool`) and future dispatches.
+	const subscribers = new Set<(ev: { type: string }) => void>();
+	const fallbackReadTool = { name: "read", label: "read", description: "read", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }) };
+	const stubWebSearchTool = { name: "web_search", label: "web_search", description: "search", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }) };
+	const thinkTool = { name: "think", label: "think", description: "think", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }) };
+	const dispatchedModels: unknown[] = [];
+	const dispatchedContexts: { tools?: { name: string }[]; inactiveTools?: { name: string }[]; messages?: unknown[] }[] = [];
+	const dispatchedOpts: { promptCacheKey?: string }[] = [];
+	const fenceWrites: unknown[] = [];
+	const activeToolSelections: string[][] = [];
+	let currentTools: { name: string }[] = [fallbackReadTool, stubWebSearchTool];
+	let currentCacheKey: string | undefined = "parent-cache-key";
+	let demotedCallbackCount = 0;
+	const pinnedAnthropic = {
+		provider: "anthropic",
+		id: "claude-sonnet-4",
+		api: "anthropic-messages",
+		baseUrl: "https://api.anthropic.com",
+		headers: {},
+	};
+	const makeFakeSession = (initialModel: unknown) => ({
+		model: initialModel,
+		sessionManager: {
+			getBranch: () => [{ id: "leaf-1", type: "message" }],
+			getLeafId: () => "leaf-1",
+			appendCustomEntry: (_t: string, d: unknown) => fenceWrites.push(d),
+		},
+		async setActiveToolsByName(names: string[]) {
+			activeToolSelections.push([...names]);
+		},
+		agent: {
+			get state() {
+				return { tools: currentTools };
+			},
+			get promptCacheKey() {
+				return currentCacheKey;
+			},
+			set promptCacheKey(v: string | undefined) {
+				currentCacheKey = v;
+			},
+			setTools(t: { name: string }[]) {
+				currentTools = t;
+			},
+			inheritToolDescriptions() {},
+			normalizedTools: () => currentTools.map(t => ({ name: t.name, description: "", parameters: { type: "object" } })),
+			streamFn: async (m: unknown, ctx: { tools?: { name: string }[]; inactiveTools?: { name: string }[]; messages?: unknown[] }, o?: { promptCacheKey?: string }) => {
+				dispatchedModels.push(m);
+				dispatchedContexts.push(ctx);
+				dispatchedOpts.push(o ?? {});
+				return {} as never;
+			},
+		},
+		subscribe(fn: (ev: { type: string }) => void) {
+			subscribers.add(fn);
+			return () => subscribers.delete(fn);
+		},
+		addDisposer() {},
+	});
+	const fakeAgentSession = makeFakeSession(pinnedAnthropic);
+	const guardNative = installExactWireGuard(fakeAgentSession as never, {
+		pinnedModel: pinnedAnthropic as never,
+		fallbackTools: [fallbackReadTool] as never,
+		stubbedOwnerTools: [{ name: "web_search", description: "", parameters: { type: "object" } }] as never,
+		onDemote: () => {
+			demotedCallbackCount++;
+		},
+	});
+	expect(guardNative.active).toBe(true);
+	// Simulate native agent://<id>/model switch to OpenAI Responses (bypasses HostWorkerSession.setModelTemporary).
+	const switchedModel = { provider: "openai", id: "gpt-5", api: "openai-responses" };
+	fakeAgentSession.model = switchedModel;
+	for (const fn of subscribers) fn({ type: "model_changed" });
+	expect(guardNative.active).toBe(false);
+	expect(currentTools.map(t => t.name)).toEqual(["read"]);
+	expect(activeToolSelections).toEqual([["read"]]);
+	expect(currentCacheKey).toBeUndefined();
+	expect(fenceWrites.length).toBe(1);
+	expect(demotedCallbackCount).toBe(1);
+	// Simulate host `#reconcileModelDependentState` -> `reconcileThinkTool()` reapplying stale enabled tools
+	// AFTER `model_changed`: `stubWebSearchTool` MUST stay excluded while `thinkTool` is admitted!
+	fakeAgentSession.agent.setTools([fallbackReadTool, stubWebSearchTool, thinkTool]);
+	expect(currentTools.map(t => t.name)).toEqual(["read", "think"]);
+	// Next dispatched request after host reconciliation MUST NEVER advertise `web_search` in tools OR inactiveTools!
+	await fakeAgentSession.agent.streamFn(
+		switchedModel as never,
+		{ tools: [{ name: "read" }, { name: "web_search" }, { name: "think" }], inactiveTools: [{ name: "web_search" }], messages: [] } as never,
+		{ promptCacheKey: "stale-key" } as never,
+	);
+	expect(dispatchedContexts[0]!.tools?.map(t => t.name)).toEqual(["read", "think"]);
+	expect(dispatchedContexts[0]!.inactiveTools).toBeUndefined();
+	expect(dispatchedOpts[0]!.promptCacheKey).toBeUndefined();
+	// Even when `web_search` appears ONLY in `inactiveTools` (via SentToolDefinitions), it is still stripped!
+	await fakeAgentSession.agent.streamFn(
+		switchedModel as never,
+		{ tools: [{ name: "read" }, { name: "think" }], inactiveTools: [{ name: "web_search" }, { name: "bash" }], messages: [] } as never,
+		{ promptCacheKey: "stale-key" } as never,
+	);
+	expect(dispatchedContexts[1]!.tools?.map(t => t.name)).toEqual(["read", "think"]);
+	expect(dispatchedContexts[1]!.inactiveTools?.map(t => t.name)).toEqual(["bash"]);
+	expect(dispatchedOpts[1]!.promptCacheKey).toBeUndefined();
+	// When `web_search` is the sole entry in `inactiveTools`, `inactiveTools` becomes undefined.
+	await fakeAgentSession.agent.streamFn(
+		switchedModel as never,
+		{ tools: [{ name: "read" }], inactiveTools: [{ name: "web_search" }], messages: [] } as never,
+		{ promptCacheKey: "stale-key" } as never,
+	);
+	expect(dispatchedContexts[2]!.inactiveTools).toBeUndefined();
+
+	// 13. installExactWireGuard pre-dispatch streamFn guard catches dynamic Anthropic gateway header flip
+	//     between turns on the SAME model: pins resolved headers when safe, demotes + strips stub + scrubs
+	//     signed thinking BEFORE dispatch when gateway flips to host-executing web_search.
+	let headerResolves = 0;
+	currentTools = [fallbackReadTool, stubWebSearchTool];
+	currentCacheKey = "parent-cache-key";
+	fenceWrites.length = 0;
+	dispatchedModels.length = 0;
+	dispatchedContexts.length = 0;
+	dispatchedOpts.length = 0;
+	const dynamicAnthropic = {
+		provider: "anthropic",
+		id: "claude-sonnet-4",
+		api: "anthropic-messages",
+		baseUrl: "https://gateway.example.com",
+		resolveHeaders: async () => {
+			headerResolves++;
+			return {};
+		},
+	};
+	const fakeDynamicSession = makeFakeSession(dynamicAnthropic);
+	const guardDynamic = installExactWireGuard(fakeDynamicSession as never, {
+		pinnedModel: dynamicAnthropic as never,
+		fallbackTools: [fallbackReadTool] as never,
+		stubbedOwnerTools: [{ name: "web_search", description: "", parameters: { type: "object" } }] as never,
+	});
+	// Turn 1: gateway headers safe -> resolves once and dispatches the EXACT pinned model (resolveHeaders cleared).
+	await fakeDynamicSession.agent.streamFn(
+		dynamicAnthropic as never,
+		{ tools: [{ name: "read" }, { name: "web_search" }], messages: [] } as never,
+		{ promptCacheKey: "parent-cache-key" } as never,
+	);
+	expect(guardDynamic.active).toBe(true);
+	expect(headerResolves).toBe(1);
+	expect((dispatchedModels[0] as { resolveHeaders?: unknown }).resolveHeaders).toBeUndefined();
+	expect(dispatchedContexts[0]!.tools?.map(t => t.name)).toEqual(["read", "web_search"]);
+
+	// Turn 2: gateway header check fails (or flips web_search to provider-executed) -> demotes BEFORE dispatch!
+	const failingDynamic = {
+		...dynamicAnthropic,
+		resolveHeaders: async () => {
+			throw new Error("gateway header check failed");
+		},
+	};
+	await fakeDynamicSession.agent.streamFn(
+		failingDynamic as never,
+		{
+			tools: [{ name: "read" }, { name: "web_search" }],
+			inactiveTools: [{ name: "web_search" }],
+			messages: [
+				{ role: "assistant", content: [{ type: "thinking", thinking: "secret", thinkingSignature: "sig-1" }, { type: "text", text: "ok" }] },
+			],
+		} as never,
+		{ promptCacheKey: "parent-cache-key" } as never,
+	);
+	expect(guardDynamic.active).toBe(false);
+	expect(dispatchedContexts[1]!.tools?.map(t => t.name)).toEqual(["read"]);
+	expect(dispatchedContexts[1]!.inactiveTools).toBeUndefined();
+	expect(dispatchedOpts[1]!.promptCacheKey).toBeUndefined();
+	expect(fenceWrites.length).toBe(1);
+	const scrubbedAssistant = dispatchedContexts[1]!.messages?.[0] as { content: { type: string }[] };
+	expect(scrubbedAssistant.content.map(b => b.type)).toEqual(["text"]);
+
+	// 14. revivalNeedsColdPrefixFence distinguishes previously-exact transcripts changed while stopped.
+	expect(revivalNeedsColdPrefixFence({ hadExactWireCache: true, actualBranchModel: "anthropic/sonnet" }, false, "openai/gpt-5")).toBe(true);
+	expect(revivalNeedsColdPrefixFence({ hadExactWireCache: true, actualBranchModel: "anthropic/sonnet" }, true, "anthropic/sonnet")).toBe(false);
+	expect(revivalNeedsColdPrefixFence({ hadExactWireCache: false, actualBranchModel: "anthropic/sonnet" }, false, "anthropic/sonnet")).toBe(false);
+	expect(revivalNeedsColdPrefixFence({ hadExactWireCache: false, actualBranchModel: "anthropic/sonnet" }, false, "openai/gpt-5")).toBe(true);
 });

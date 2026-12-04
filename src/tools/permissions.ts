@@ -14,13 +14,14 @@ export type Operation =
 	| "revive"
 	| "model"
 	| "scout"
+	| "merge"
+	| "new"
 	| "finish"
 	| "title"
 	| "channel_create"
 	| "channel_archive"
 	| "channel_subscribe"
 	| "post_message";
-
 export interface Actor {
 	name: string;
 	role: Role;
@@ -61,8 +62,10 @@ export function permitted(op: Operation, actor: Actor, target?: Target): string 
 			return self || ownHelper ? null : deny(`a worker can fork only itself or a helper it added, not ${target.name}`);
 		case "kill":
 		case "revive":
+		case "merge":
 			if (!target) return deny(`${op} needs a target`);
-			if (target.role === "coordinator") return deny(`the coordinator cannot be ${op === "kill" ? "killed" : "revived"}`);
+			if (target.role === "coordinator")
+				return deny(`the coordinator cannot be ${op === "kill" ? "killed" : op === "revive" ? "revived" : "merged"}`);
 			if (coordinator) return null;
 			return ownHelper ? null : deny(`${actor.name} can ${op} only helpers it added; ${target.name} was added by ${target.addedBy || "coordinator"}`);
 		case "model":
@@ -72,6 +75,8 @@ export function permitted(op: Operation, actor: Actor, target?: Target): string 
 			return self || ownHelper ? null : deny(`${actor.name} can change only its own model or a helper's, not ${target.name}'s`);
 		case "scout":
 			return coordinator ? null : deny("only the coordinator can configure scouts");
+		case "new":
+			return coordinator ? null : deny("only the coordinator can start a new swarm");
 		case "finish":
 		case "title":
 		case "channel_create":
