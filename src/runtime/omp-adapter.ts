@@ -2,8 +2,8 @@
 // Every import is static: the compiled omp binary resolves @oh-my-pi/* only through static
 // imports (H1). Restricted workers register in the host's process-global registry with CAS.
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	type AgentRef,
@@ -36,12 +36,13 @@ import { TASK_SUBAGENT_EVENT_CHANNEL, type SubagentEventPayload } from "@oh-my-p
 import { cfgAsyncMaxJobs, cfgAsyncPrintWake } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import type { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import { parseFrontmatter } from "@oh-my-pi/pi-utils";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { DEFAULT_SCOUT_EFFORT, EFFORTS, isEffort, raceTimeout, TIMING } from "../env.ts";
+import { type ImageContent, type Model, type Tool, toolWireSchema, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { DEFAULT_SCOUT_EFFORT, EFFORTS, isEffort, MEMBER_TOOL_NAMES, raceTimeout, TIMING } from "../env.ts";
 import { HubBridge } from "./hub-bridge.ts";
 import { preferredAgentId } from "./member.ts";
 import type { CoordinatorBinding } from "./coordinator.ts";
-import { WorkerAutobioError, WorkerStartupUnstopped } from "./ports.ts";
+import { modelKey, WorkerAutobioError, WorkerStartupUnstopped } from "./ports.ts";
 import { leasePrintWake } from "./print-wake.ts";
 import type {
 	CreateWorkerOptions,
@@ -49,8 +50,12 @@ import type {
 	ImageAttachment,
 	HostMessage,
 	ModelInfo,
+	RangeSummaryRequest,
+	RangeSummaryResult,
 	SessionFactory,
 	RequestBill,
+	RequestUsage,
+	SpendRefusal,
 	ThinkingCaps,
 	UsageKind,
 	TranscriptEntry,
@@ -66,9 +71,14 @@ type RegisteredToolDef = Parameters<ExtensionAPI["registerTool"]>[0];
 const AUTOBIO_EXTENSION_NAME = "omp-autobio";
 const AUTOBIO_CONFIG_ENTRY_TYPE = "omp-autobio:config";
 const AUTOBIO_STATE_ENTRY_TYPE = "omp-autobio:state";
+export const AUTOBIO_PIN_CUSTOM_TYPE = "autobio-pin";
+export const SUMMARIZE_RANGE_EVENT = "omp-autobio:summarize-range";
+const AUTOBIO_HEAD_MARKER = "# Autobiographical Context (omp-autobio)";
 const AUTOBIO_FOLD_TOOL = "autobio_fold";
+const AUTOBIO_TOOL_PREFIX = "autobio_";
 const AUTOBIO_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const AUTOBIO_RESERVED_PROFILE_NAMES: Readonly<Record<string, true>> = { main: true, sub: true };
+const MEMBER_TOOL_SET = new Set<string>(MEMBER_TOOL_NAMES);
 const AUTOBIO_UNSUPPORTED_APIS: Readonly<Record<string, true>> = {
 	"antigravity-acp": true,
 	"cursor-agent": true,
@@ -92,7 +102,22 @@ export function autobioTransportError(model: ModelInfo | undefined): string | un
 	return `autobio is not supported for ${model.provider}/${model.id}${apiSuffix}: that transport keeps server-side conversation state that omp-autobio cannot fold`;
 }
 
-function findPackageRoot(entryPath: string, expectedName: string): string | undefined {
+interface PackageInfo {
+	root: string;
+	version?: string;
+}
+
+/** Whether an `omp-autobio` package version supports v0.2.0+ fork capabilities (`profileReadOnly`, `autobio-pin`, `summarize-range`). */
+export function supportsAutobioForkFeatures(version: string | undefined): boolean {
+	if (!version) return false;
+	const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+	if (!m) return false;
+	const major = Number(m[1]);
+	const minor = Number(m[2]);
+	return major > 0 || (major === 0 && minor >= 2);
+}
+
+function findPackageInfo(entryPath: string, expectedName: string): PackageInfo | undefined {
 	if (!entryPath || entryPath.startsWith("<")) return undefined;
 	const candidates = [entryPath];
 	try {
@@ -105,8 +130,10 @@ function findPackageRoot(entryPath: string, expectedName: string): string | unde
 			const pkgPath = join(dir, "package.json");
 			if (existsSync(pkgPath)) {
 				try {
-					const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
-					if (pkg.name === expectedName) return dir;
+					const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown; version?: unknown };
+					if (pkg.name === expectedName) {
+						return { root: dir, version: typeof pkg.version === "string" ? pkg.version : undefined };
+					}
 				} catch {}
 				break;
 			}
@@ -121,6 +148,9 @@ function findPackageRoot(entryPath: string, expectedName: string): string | unde
 export interface AutobioHostExtension {
 	prepared: PreparedExtension;
 	packageRoot: string;
+	version?: string;
+	/** True when `omp-autobio >= 0.2.0` is loaded and exposes `profileReadOnly` / pinned barriers / range summarization. */
+	supportsForkFeatures: boolean;
 }
 
 export interface RegisteredToolRef {
@@ -136,27 +166,34 @@ export interface RegisteredToolRef {
 export function matchAutobioExtension(
 	preparedExtensions: readonly PreparedExtension[],
 	registeredTools: readonly RegisteredToolRef[],
+	hasSummarizeRangeListener?: boolean,
 ): AutobioHostExtension | undefined {
 	const foldTools = registeredTools.filter(t => t.definition.name === AUTOBIO_FOLD_TOOL);
 	if (!foldTools.length) return undefined;
 	for (const prepared of preparedExtensions) {
 		if (prepared.factory === null || prepared.error !== null) continue;
-		const packageRoot = findPackageRoot(prepared.resolvedPath, AUTOBIO_EXTENSION_NAME);
-		if (!packageRoot) continue;
+		const pkg = findPackageInfo(prepared.resolvedPath, AUTOBIO_EXTENSION_NAME);
+		if (!pkg) continue;
 		const ownsTool = foldTools.some(
 			tool => sameRealPath(prepared.resolvedPath, tool.extensionPath) || sameRealPath(prepared.path, tool.extensionPath),
 		);
-		if (ownsTool) return { prepared, packageRoot };
+		if (ownsTool) {
+			const supportsForkFeatures =
+				supportsAutobioForkFeatures(pkg.version) && (hasSummarizeRangeListener ?? true);
+			return { prepared, packageRoot: pkg.root, version: pkg.version, supportsForkFeatures };
+		}
 	}
 	return undefined;
 }
 
-function findAutobioExtension(sid: string): AutobioHostExtension | undefined {
+function findAutobioExtension(sid: string, events?: ExtensionAPI["events"]): AutobioHostExtension | undefined {
 	const main = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
 	if (!(main instanceof AgentSession) || main.sessionManager.getSessionId() !== sid) return undefined;
+	const hasRangeListener = events ? events.hasListeners(SUMMARIZE_RANGE_EVENT) : undefined;
 	return matchAutobioExtension(
 		main.preparedExtensions ?? [],
 		main.extensionRunner?.getAllRegisteredTools() ?? [],
+		hasRangeListener,
 	);
 }
 
@@ -164,7 +201,334 @@ function findAutobioExtension(sid: string): AutobioHostExtension | undefined {
 export function autobioAvailable(sid: string): boolean {
 	return findAutobioExtension(sid) !== undefined;
 }
+/** Whether `omp-autobio` is currently active in the main session identified by `sid`. */
+export function autobioActive(sid: string): boolean {
+	if (!findAutobioExtension(sid)) return false;
+	const main = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
+	if (!(main instanceof AgentSession) || main.sessionManager.getSessionId() !== sid) return false;
+	if (main.systemPrompt.some(b => b.includes(AUTOBIO_HEAD_MARKER))) return true;
+	const cfg = effectiveAutobioConfig(main.sessionManager.getBranch() as readonly { type?: string; customType?: string; data?: unknown }[]);
+	return cfg?.enabled === true;
+}
 
+/** Extracts `{ name, path }` from an active Autobio Core Identity Profile Head block when no session-local config entry exists. */
+export function extractProfileFromSystemPrompt(systemPrompt: readonly string[]): { name: string; path: string } | null {
+	for (const block of systemPrompt) {
+		if (!block.includes(AUTOBIO_HEAD_MARKER)) continue;
+		const m =
+			/^## Core Identity Profile: ([^\n]+?)(?: \(not written yet\))?\n\n(?:Your own enduring identity document, bound to this session from|No identity document exists at) `([^`]+)`/m.exec(
+				block,
+			);
+		if (m?.[1]?.trim() && m?.[2]?.trim()) {
+			return { name: m[1].trim(), path: m[2].trim() };
+		}
+	}
+	return null;
+}
+
+export interface ForkPrefixSnapshot {
+	version: 1;
+	systemPrompt: string[];
+	ownerTools: Tool[];
+	modelKey: string;
+	thinkingLevel?: string;
+	promptCacheKey?: string;
+	taskPromptCacheKey?: string;
+	inheritedProfile: { name: string; path: string } | null;
+	forkSource: string;
+	forkPinEntryId: string;
+}
+
+function writeForkSnapshotAtomic(snapshotPath: string, snapshot: ForkPrefixSnapshot): void {
+	const dir = dirname(snapshotPath);
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	if (!lstatSync(dir).isDirectory()) {
+		throw new WorkerAutobioError(`autobio fork snapshot directory is not a regular directory: ${dir}`);
+	}
+	const tmp = `${snapshotPath}.${process.pid}.${Date.now()}.tmp`;
+	writeFileSync(tmp, `${JSON.stringify(snapshot)}\n`, { mode: 0o600 });
+	try {
+		renameSync(tmp, snapshotPath);
+	} catch (err) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {}
+		throw err;
+	}
+}
+
+export function readForkSnapshot(snapshotPath: string): ForkPrefixSnapshot {
+	let raw: string;
+	try {
+		const st = lstatSync(snapshotPath);
+		if (!st.isFile()) throw new WorkerAutobioError(`autobio fork snapshot is not a regular file: ${snapshotPath}`);
+		raw = readFileSync(snapshotPath, "utf8");
+	} catch (err) {
+		if (err instanceof WorkerAutobioError) throw err;
+		throw new WorkerAutobioError(`autobio fork snapshot unavailable (${snapshotPath}): ${err instanceof Error ? err.message : String(err)}`);
+	}
+	let parsed: Partial<ForkPrefixSnapshot>;
+	try {
+		parsed = JSON.parse(raw) as Partial<ForkPrefixSnapshot>;
+	} catch (err) {
+		throw new WorkerAutobioError(`autobio fork snapshot invalid (${snapshotPath}): ${err instanceof Error ? err.message : String(err)}`);
+	}
+	if (
+		!parsed ||
+		typeof parsed !== "object" ||
+		parsed.version !== 1 ||
+		!Array.isArray(parsed.systemPrompt) ||
+		!parsed.systemPrompt.every(s => typeof s === "string") ||
+		!Array.isArray(parsed.ownerTools) ||
+		typeof parsed.modelKey !== "string" ||
+		typeof parsed.forkSource !== "string" ||
+		typeof parsed.forkPinEntryId !== "string" ||
+		!parsed.forkPinEntryId.trim()
+	) {
+		throw new WorkerAutobioError(`autobio fork snapshot invalid (${snapshotPath}): unexpected schema`);
+	}
+	const prof = parsed.inheritedProfile;
+	if (prof !== null && (!prof || typeof prof !== "object" || typeof prof.name !== "string" || typeof prof.path !== "string")) {
+		throw new WorkerAutobioError(`autobio fork snapshot invalid (${snapshotPath}): bad inheritedProfile`);
+	}
+	return parsed as ForkPrefixSnapshot;
+}
+
+/**
+ * Whether `ownerTool` would be executed by the provider/gateway itself (never dispatched to a local
+ * refusal stub). Matches the host's check in `pi-coding-agent/src/sdk.ts`.
+ */
+export function isProviderExecutedTool(
+	ownerTool: Tool,
+	model: Model | undefined,
+	resolvedHeaders?: Record<string, string>,
+): boolean {
+	if (ownerTool.native !== undefined) return true;
+	if (model?.api === "anthropic-messages") {
+		if (anthropicHostRunsTool(model as Model<"anthropic-messages">, ownerTool.name, resolvedHeaders)) return true;
+	}
+	return false;
+}
+
+/**
+ * Synthesizes a wire-identical refusal stub for a parent tool not permitted in a forked worker.
+ * Keeping the parent's exact wire schema (`parameters`, `strict`, `examples`, etc.) and setting
+ * `intent: "omit"` ensures `normalizeTools` + `inheritToolDescriptions` send byte-identical wire
+ * tool specs while refusing any call at runtime without touching host UI, MCP, or external stores.
+ * Refuses to stub provider-native tools (`ownerTool.native !== undefined`).
+ */
+export function makeRefusalStubTool(ownerTool: Tool, workerName: string): CustomTool {
+	if (ownerTool.native !== undefined) {
+		throw new WorkerAutobioError(`cannot create a local refusal stub for provider-native tool "${ownerTool.name}"`);
+	}
+	const tool = {
+		name: ownerTool.name,
+		label: ownerTool.name,
+		description: ownerTool.description ?? "",
+		parameters: ownerTool.parameters,
+		intent: "omit" as const,
+		loadMode: "essential" as const,
+		approval: "read" as const,
+		...(ownerTool.strict !== undefined ? { strict: ownerTool.strict } : {}),
+		...(ownerTool.deferLoading !== undefined ? { deferLoading: ownerTool.deferLoading } : {}),
+		...(ownerTool.customFormat !== undefined ? { customFormat: ownerTool.customFormat } : {}),
+		...(ownerTool.customWireName !== undefined ? { customWireName: ownerTool.customWireName } : {}),
+		...(ownerTool.examples !== undefined ? { examples: ownerTool.examples } : {}),
+		__isToolDefinition: true as const,
+		async execute() {
+			const error = `tool "${ownerTool.name}" is not available in forked swarm worker "${workerName}"; use your swarm tools or post on the board`;
+			return { content: [{ type: "text" as const, text: JSON.stringify({ error }) }], details: { error }, isError: true };
+		},
+	};
+	return tool as unknown as CustomTool;
+}
+
+/** Reads the latest v1 `omp-autobio:state` entry after the last `reset_boundary`, if any. */
+function latestAutobioState(entries: readonly { type?: string; customType?: string; data?: unknown }[]): Record<string, unknown> | undefined {
+	let resetIndex = -1;
+	for (let i = 0; i < entries.length; i++) {
+		if (entries[i]?.type === "reset_boundary") resetIndex = i;
+	}
+	for (let i = entries.length - 1; i > resetIndex; i--) {
+		const entry = entries[i];
+		if (
+			entry?.type === "custom" &&
+			entry.customType === AUTOBIO_STATE_ENTRY_TYPE &&
+			entry.data &&
+			typeof entry.data === "object" &&
+			!Array.isArray(entry.data) &&
+			(entry.data as Record<string, unknown>).version === 1
+		) {
+			return entry.data as Record<string, unknown>;
+		}
+	}
+	return undefined;
+}
+
+/** Reads the latest active `provider/id` model from a session branch (`model_change` or assistant usage). */
+export function latestModelFromBranch(
+	entries: readonly {
+		type?: string;
+		model?: string;
+		role?: string;
+		message?: { role?: string; provider?: string; model?: string };
+	}[],
+): string {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (
+			entry?.type === "model_change" &&
+			(!entry.role || entry.role === "default") &&
+			typeof entry.model === "string" &&
+			entry.model.trim()
+		) {
+			return entry.model.trim();
+		}
+		if (
+			entry?.type === "message" &&
+			entry.message?.role === "assistant" &&
+			typeof entry.message.provider === "string" &&
+			typeof entry.message.model === "string" &&
+			entry.message.provider &&
+			entry.message.model
+		) {
+			return `${entry.message.provider}/${entry.message.model}`;
+		}
+	}
+	return "";
+}
+
+function toolWireShape(tool: Tool): string {
+	const { description: _, ...shape } = tool;
+	return JSON.stringify(shape);
+}
+
+function schemaOwnsIntentField(tool: AgentSession["state"]["tools"][number]): boolean {
+	try {
+		const schema = toolWireSchema(tool);
+		const props = schema.properties;
+		return !!props && typeof props === "object" && Object.hasOwn(props, "i");
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Wraps an allowed worker `AgentTool` so its advertised wire schema matches `ownerTool` byte-for-byte
+ * while execution ALWAYS runs the underlying worker tool under the worker's strict runtime policy
+ * (stripping harness `i` if the worker tool does not own it, and validating against the worker tool's
+ * own schema whenever `!workerTool.lenientArgValidation`).
+ */
+export function wrapToolWithOwnerWireSchema(
+	workerTool: AgentSession["state"]["tools"][number],
+	ownerTool: Tool,
+): AgentSession["state"]["tools"][number] {
+	const workerOwnsIntent = schemaOwnsIntentField(workerTool);
+	const wrapped = Object.create(Object.getPrototypeOf(workerTool) as object | null, {
+		...Object.getOwnPropertyDescriptors(workerTool),
+		description: { value: ownerTool.description ?? "", enumerable: true, configurable: true },
+		parameters: { value: ownerTool.parameters, enumerable: true, configurable: true },
+		intent: { value: "omit" as const, enumerable: true, configurable: true },
+		speculation: { value: undefined, enumerable: true, configurable: true },
+		strict: { value: ownerTool.strict, enumerable: true, configurable: true },
+		deferLoading: { value: ownerTool.deferLoading, enumerable: true, configurable: true },
+		customFormat: { value: ownerTool.customFormat, enumerable: true, configurable: true },
+		customWireName: { value: ownerTool.customWireName, enumerable: true, configurable: true },
+		examples: { value: ownerTool.examples, enumerable: true, configurable: true },
+		execute: {
+			enumerable: true,
+			configurable: true,
+			value: async (
+				toolCallId: string,
+				params: unknown,
+				signal?: AbortSignal,
+				onUpdate?: unknown,
+				context?: unknown,
+			) => {
+				let nextParams = params;
+				if (!workerOwnsIntent && nextParams && typeof nextParams === "object" && !Array.isArray(nextParams) && Object.hasOwn(nextParams, "i")) {
+					const copy = { ...(nextParams as Record<string, unknown>) };
+					delete copy.i;
+					nextParams = copy;
+				}
+				if (!workerTool.lenientArgValidation && nextParams && typeof nextParams === "object" && !Array.isArray(nextParams)) {
+					nextParams = validateToolArguments(workerTool, {
+						type: "toolCall",
+						id: toolCallId,
+						name: workerTool.name,
+						arguments: nextParams as Record<string, unknown>,
+					});
+				}
+				return (workerTool.execute as (...args: unknown[]) => Promise<unknown>)(
+					toolCallId,
+					nextParams,
+					signal,
+					onUpdate,
+					context,
+				);
+			},
+		},
+	});
+	return wrapped as AgentSession["state"]["tools"][number];
+}
+
+/**
+ * Aligns the worker agent's active tools to `ownerTools` (order, wire schemas via policy-preserving
+ * wrappers when needed, and inherited wording) and verifies byte-for-byte equality on BOTH
+ * `session.systemPrompt` and `session.agent.normalizedTools()`. Returns `true` ONLY when exact
+ * prefix equality is verified.
+ */
+function alignAndVerifyOwnerPrefix(
+	session: AgentSession,
+	expectedSystemPrompt: readonly string[],
+	ownerTools: readonly Tool[],
+): boolean {
+	if (session.systemPrompt.length !== expectedSystemPrompt.length) return false;
+	for (let i = 0; i < expectedSystemPrompt.length; i++) {
+		if (session.systemPrompt[i] !== expectedSystemPrompt[i]) return false;
+	}
+	const current = session.agent.state.tools;
+	const byName = new Map(current.map(tool => [tool.name, tool]));
+	const normByName = new Map(session.agent.normalizedTools().map(tool => [tool.name, tool]));
+	const ordered: typeof current = [];
+	for (const ownerTool of ownerTools) {
+		const found = byName.get(ownerTool.name);
+		if (!found) return false;
+		const norm = normByName.get(ownerTool.name);
+		if (!norm) return false;
+		if (toolWireShape(norm) !== toolWireShape(ownerTool)) {
+			if (ownerTool.native !== undefined || found.native !== undefined) return false;
+			ordered.push(wrapToolWithOwnerWireSchema(found, ownerTool));
+		} else {
+			ordered.push(found);
+		}
+	}
+	session.agent.setTools(ordered);
+	session.agent.inheritToolDescriptions(ownerTools);
+	const verified = session.agent.normalizedTools();
+	if (verified.length !== ownerTools.length) return false;
+	for (let i = 0; i < ownerTools.length; i++) {
+		if (JSON.stringify(verified[i]) !== JSON.stringify(ownerTools[i])) return false;
+	}
+	return true;
+}
+
+function samePathOrParentReal(a: string, b: string): boolean {
+	if (sameRealPath(a, b)) return true;
+	const ra = resolve(a);
+	const rb = resolve(b);
+	if (ra === rb) return true;
+	return basename(ra) === basename(rb) && sameRealPath(dirname(ra), dirname(rb));
+}
+
+function sameProfileRef(
+	a: { name: string; path: string } | null | undefined,
+	b: { name: string; path: string } | null | undefined,
+): boolean {
+	if (!a && !b) return true;
+	if (!a || !b) return false;
+	return a.name === b.name && samePathOrParentReal(a.path, b.path);
+}
 /**
  * Validates an on-disk `omp-autobio` agent profile using the host's frontmatter parser.
  * Throws `WorkerAutobioError` (retryable, never `lost`) when missing, unreadable, or malformed.
@@ -298,8 +662,16 @@ export function effectiveAutobioConfig(entries: readonly { type?: string; custom
  * the expected worker identity. Throws retryable `WorkerAutobioError` on any mismatch or damage.
  */
 export function validateRevivedAutobioBinding(
-	entries: readonly { type?: string; customType?: string; data?: unknown }[],
-	expected: { workerName: string; profileName: string; profilePath: string },
+	entries: readonly { id?: string; type?: string; customType?: string; details?: unknown; data?: unknown }[],
+	expected: {
+		workerName: string;
+		profileName: string;
+		profilePath: string;
+		inheritedPrefix?: boolean;
+		inheritedProfile?: { name: string; path: string } | null;
+		forkPinEntryId?: string;
+		expectedPinEntryId?: string;
+	},
 ): void {
 	const cfg = effectiveAutobioConfig(entries);
 	if (!cfg || cfg.enabled !== true) {
@@ -307,6 +679,83 @@ export function validateRevivedAutobioBinding(
 	}
 	if (cfg.overrides?.enableInSubagents !== true) {
 		throw new WorkerAutobioError(`worker "${expected.workerName}" transcript omp-autobio:config lacks overrides.enableInSubagents === true`);
+	}
+	if (expected.inheritedPrefix) {
+		if (cfg.overrides?.profileReadOnly !== true) {
+			throw new WorkerAutobioError(`forked worker "${expected.workerName}" transcript omp-autobio:config lacks overrides.profileReadOnly === true`);
+		}
+		const pinId = expected.forkPinEntryId?.trim() ?? "";
+		if (!pinId) {
+			throw new WorkerAutobioError(`forked worker "${expected.workerName}" fork snapshot has no forkPinEntryId`);
+		}
+		if (expected.expectedPinEntryId && pinId !== expected.expectedPinEntryId) {
+			throw new WorkerAutobioError(
+				`forked worker "${expected.workerName}" snapshot forkPinEntryId "${pinId}" does not match roster "${expected.expectedPinEntryId}"`,
+			);
+		}
+		let resetIndex = -1;
+		for (let i = 0; i < entries.length; i++) {
+			if (entries[i]?.type === "reset_boundary") resetIndex = i;
+		}
+		const pinEntry = entries
+			.slice(resetIndex + 1)
+			.find(e => e.type === "custom_message" && e.customType === AUTOBIO_PIN_CUSTOM_TYPE && e.id === pinId);
+		if (!pinEntry) {
+			throw new WorkerAutobioError(
+				`forked worker "${expected.workerName}" transcript is missing pinned fork marker "${pinId}"`,
+			);
+		}
+		const pinDetails =
+			pinEntry.details && typeof pinEntry.details === "object" && !Array.isArray(pinEntry.details)
+				? (pinEntry.details as Record<string, unknown>)
+				: undefined;
+		if (typeof pinDetails?.worker === "string" && pinDetails.worker !== expected.workerName) {
+			throw new WorkerAutobioError(
+				`forked worker "${expected.workerName}" pinned fork marker "${pinId}" belongs to "${pinDetails.worker}"`,
+			);
+		}
+		const expectedProfile = expected.inheritedProfile ?? null;
+		const actualProfile = cfg.agentProfile ?? null;
+		if (expectedProfile === null) {
+			if (actualProfile !== null) {
+				throw new WorkerAutobioError(
+					`forked worker "${expected.workerName}" transcript binds profile ${JSON.stringify(actualProfile)}, expected null`,
+				);
+			}
+			return;
+		}
+		if (!actualProfile || !actualProfile.path.trim() || actualProfile.name !== expectedProfile.name) {
+			throw new WorkerAutobioError(
+				`forked worker "${expected.workerName}" transcript omp-autobio:config profile binding (${JSON.stringify(actualProfile)}) does not match inherited profile "${expectedProfile.name}"`,
+			);
+		}
+		if (!samePathOrParentReal(actualProfile.path, expectedProfile.path)) {
+			throw new WorkerAutobioError(
+				`forked worker "${expected.workerName}" transcript omp-autobio:config points to "${actualProfile.path}", expected "${expectedProfile.path}"`,
+			);
+		}
+		// Legitimate inherited profiles may not exist on disk yet ("not written yet"); validate strictly
+		// if present (or if a non-regular entry/broken symlink exists), and validate name syntax when absent.
+		let existsOrBrokenLink = true;
+		try {
+			lstatSync(actualProfile.path);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") existsOrBrokenLink = false;
+		}
+		if (existsOrBrokenLink) {
+			const parsed = validateAutobioProfileFile(actualProfile.path);
+			if (parsed.name !== expectedProfile.name) {
+				throw new WorkerAutobioError(
+					`inherited autobio profile "${actualProfile.path}" declares name "${parsed.name}", expected "${expectedProfile.name}"`,
+				);
+			}
+		} else if (
+			!AUTOBIO_PROFILE_NAME_RE.test(expectedProfile.name) ||
+			Object.hasOwn(AUTOBIO_RESERVED_PROFILE_NAMES, expectedProfile.name.toLowerCase())
+		) {
+			throw new WorkerAutobioError(`inherited autobio profile has unsupported name "${expectedProfile.name}"`);
+		}
+		return;
 	}
 	if (cfg.overrides?.headConversationTokens !== 0) {
 		throw new WorkerAutobioError(`worker "${expected.workerName}" transcript omp-autobio:config does not preserve overrides.headConversationTokens === 0`);
@@ -329,7 +778,6 @@ export function validateRevivedAutobioBinding(
 		);
 	}
 }
-
 export const HOST_VERSION: string = VERSION;
 
 /** The calling session's live Settings (inside a main-session handler or tool call, H14). */
@@ -364,17 +812,262 @@ function sameRealPath(a: string, b: string): boolean {
 	}
 }
 
+export interface ExactWireGuardOptions {
+	pinnedModel: Model;
+	fallbackTools: AgentSession["state"]["tools"][number][];
+	stubbedOwnerTools: Tool[];
+	onDemote?: () => void;
+	/** Start already demoted (installs permanent stub-exclusion filters without re-fencing). */
+	startDemoted?: boolean;
+}
+export interface ExactWireGuardHandle {
+	readonly active: boolean;
+	demote(): void;
+	recheck(candidate: Model, signal?: AbortSignal): Promise<{ dispatchModel: Model; active: boolean }>;
+}
+
+interface HostWorkerExtra {
+	eventBus: ExtensionAPI["events"];
+	onOwnedUsage?: (bill: RequestBill, kind?: UsageKind) => void;
+	checkSwarmSpend?: () => SpendRefusal | undefined;
+	forkPinEntryId?: string;
+	inheritedPrefix?: boolean;
+	exactWire?: ExactWireGuardHandle;
+}
+
+export function appendColdPrefixFence(sessionManager: SessionManager): void {
+	const prev = latestAutobioState(
+		sessionManager.getBranch() as readonly { type?: string; customType?: string; data?: unknown }[],
+	);
+	const prevGen = typeof prev?.prefixGeneration === "number" ? prev.prefixGeneration : 0;
+	sessionManager.appendCustomEntry(AUTOBIO_STATE_ENTRY_TYPE, {
+		version: 1,
+		headEndEntryId: prev?.headEndEntryId ?? null,
+		segments: Array.isArray(prev?.segments) ? prev.segments : [],
+		nextSeq: typeof prev?.nextSeq === "number" ? prev.nextSeq : 1,
+		commitLeafEntryId: prev?.commitLeafEntryId ?? null,
+		prefixCommitLeafEntryId: sessionManager.getLeafId(),
+		lastSystemPromptDigest: null,
+		lastHeadTokens: null,
+		lastHeadModelKey: null,
+		prefixGeneration: prevGen + 1,
+		stats: prev?.stats ?? { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
+	});
+}
+
+/**
+ * Resolves dynamic Anthropic headers once into a pinned model snapshot matching omp 19.4.2
+ * (`pi-coding-agent/src/sdk.ts:1833-1837`) so provider-executed tool admission and dispatch
+ * ALWAYS observe the exact same resolved headers.
+ */
+export async function resolveModelForToolCheck(
+	model: Model,
+	signal?: AbortSignal,
+): Promise<{ resolved: Model; headers?: Record<string, string>; ok: boolean }> {
+	if (model.api !== "anthropic-messages" || !model.resolveHeaders) {
+		return { resolved: model, headers: model.headers, ok: true };
+	}
+	try {
+		const resolvedHeaders = { ...(await model.resolveHeaders(signal)) };
+		const resolved: Model = { ...model, resolveHeaders: undefined, headers: resolvedHeaders };
+		return { resolved, headers: resolvedHeaders, ok: true };
+	} catch {
+		return { resolved: model, headers: undefined, ok: false };
+	}
+}
+function scrubMessagesForImmediateDemote(messages: readonly unknown[]): unknown[] {
+	const out: unknown[] = [];
+	for (const raw of messages) {
+		if (!raw || typeof raw !== "object" || (raw as { role?: unknown }).role !== "assistant") {
+			out.push(raw);
+			continue;
+		}
+		const msg = raw as Record<string, unknown>;
+		const content = Array.isArray(msg.content) ? msg.content : undefined;
+		let nextContent = content;
+		if (content) {
+			const cleaned: unknown[] = [];
+			for (const block of content) {
+				if (!block || typeof block !== "object") {
+					cleaned.push(block);
+					continue;
+				}
+				const b = block as Record<string, unknown>;
+				if (b.type === "redactedThinking") continue;
+				if (b.type === "thinking" && b.thinkingSignature !== undefined) continue;
+				if (b.type === "toolCall" && b.thoughtSignature !== undefined) {
+					const { thoughtSignature: _stale, ...rest } = b;
+					cleaned.push(rest);
+					continue;
+				}
+				cleaned.push(block);
+			}
+			if (cleaned.length === 0) continue;
+			nextContent = cleaned;
+		}
+		if (nextContent !== content || msg.providerPayload !== undefined || msg.responseId !== undefined) {
+			const copy: Record<string, unknown> = { ...msg, ...(nextContent ? { content: nextContent } : {}) };
+			delete copy.providerPayload;
+			delete copy.responseId;
+			out.push(copy);
+		} else {
+			out.push(raw);
+		}
+	}
+	return out;
+}
+
+/**
+ * Enforces the Option A exact-wire refusal-stub invariant on the underlying `AgentSession` at BOTH:
+ * 1. Model-change boundaries (`model_changed` / `retry_fallback_applied`), covering native `agent://<id>/model`
+ *    writes (`applyAgentModelChange`), `swarm{action:"model"}`, and automatic fallbacks; AND
+ * 2. Pre-dispatch (`session.agent.streamFn`), resolving dynamic Anthropic headers once into a pinned
+ *    model snapshot and demoting + stripping stubs/signed reasoning before any request leaves if the
+ *    model or gateway tool-execution policy changed.
+ */
+export function installExactWireGuard(session: AgentSession, opts: ExactWireGuardOptions): ExactWireGuardHandle {
+	let active = !opts.startDemoted;
+	const stubbedNames = new Set(opts.stubbedOwnerTools.map(t => t.name));
+	const fallbackNames = opts.fallbackTools.map(t => t.name);
+	const samePinnedModel = (m: Model | undefined): boolean =>
+		!!m && m.provider === opts.pinnedModel.provider && m.id === opts.pinnedModel.id && m.api === opts.pinnedModel.api;
+
+	// Permanently prevent host model-dependent reconciliation (e.g. `reconcileThinkTool` ->
+	// `applyActiveToolsByName` after `model_changed`) from re-advertising excluded refusal stubs.
+	const origSetTools = session.agent.setTools.bind(session.agent);
+	session.agent.setTools = (nextTools => {
+		if (active || stubbedNames.size === 0) {
+			origSetTools(nextTools);
+			return;
+		}
+		origSetTools(nextTools.filter(t => !stubbedNames.has(t.name)));
+	}) as typeof session.agent.setTools;
+
+	const demote = (): void => {
+		if (!active) return;
+		active = false;
+		origSetTools(opts.fallbackTools);
+		session.agent.inheritToolDescriptions([]);
+		session.agent.promptCacheKey = undefined;
+		if (typeof session.setActiveToolsByName === "function") {
+			void session.setActiveToolsByName(fallbackNames).catch(() => {});
+		}
+		appendColdPrefixFence(session.sessionManager);
+		opts.onDemote?.();
+	};
+
+	const recheck = async (candidate: Model, signal?: AbortSignal): Promise<{ dispatchModel: Model; active: boolean }> => {
+		if (!active) return { dispatchModel: candidate, active: false };
+		if (!samePinnedModel(candidate)) {
+			demote();
+			return { dispatchModel: candidate, active: false };
+		}
+		const checked = await resolveModelForToolCheck(candidate, signal);
+		const unsafeStub =
+			!checked.ok ||
+			opts.stubbedOwnerTools.some(t => isProviderExecutedTool(t, checked.resolved, checked.headers));
+		if (unsafeStub) {
+			demote();
+			return { dispatchModel: checked.ok ? checked.resolved : candidate, active: false };
+		}
+		return { dispatchModel: checked.resolved, active: true };
+	};
+
+	const unsub = session.subscribe(ev => {
+		if (!active) return;
+		if (ev.type === "model_changed" || ev.type === "retry_fallback_applied") {
+			if (!samePinnedModel(session.model)) demote();
+		}
+	});
+	session.addDisposer(unsub);
+
+	const filterInactive = (inactive: readonly Tool[] | undefined): Tool[] | undefined => {
+		if (!inactive) return undefined;
+		const kept = stubbedNames.size > 0 ? inactive.filter(t => !stubbedNames.has(t.name)) : [...inactive];
+		return kept.length > 0 ? kept : undefined;
+	};
+
+	const origStreamFn = session.agent.streamFn;
+	session.agent.streamFn = async (streamModel, context, streamOptions) => {
+		if (!active) {
+			const hasStubActive = stubbedNames.size > 0 && Boolean(context.tools?.some(t => stubbedNames.has(t.name)));
+			const hasStubInactive = stubbedNames.size > 0 && Boolean(context.inactiveTools?.some(t => stubbedNames.has(t.name)));
+			if (hasStubActive || hasStubInactive) {
+				const filteredTools = hasStubActive ? context.tools!.filter(t => !stubbedNames.has(t.name)) : context.tools;
+				const filteredInactive = hasStubInactive ? filterInactive(context.inactiveTools) : context.inactiveTools;
+				const curTools = session.agent.state?.tools;
+				if (Array.isArray(curTools) && curTools.some(t => stubbedNames.has(t.name))) {
+					origSetTools(curTools.filter(t => !stubbedNames.has(t.name)));
+				}
+				return origStreamFn(
+					streamModel,
+					{ ...context, tools: filteredTools, inactiveTools: filteredInactive },
+					{ ...streamOptions, promptCacheKey: undefined },
+				);
+			}
+			return origStreamFn(streamModel, context, streamOptions);
+		}
+		const res = await recheck(streamModel, streamOptions?.signal);
+		if (!res.active) {
+			const safeTools = session.agent.normalizedTools().filter(t => !stubbedNames.has(t.name));
+			const safeInactive = filterInactive(context.inactiveTools);
+			const safeMessages = scrubMessagesForImmediateDemote(context.messages) as typeof context.messages;
+			return origStreamFn(
+				res.dispatchModel,
+				{ ...context, tools: safeTools, inactiveTools: safeInactive, messages: safeMessages },
+				{ ...streamOptions, promptCacheKey: undefined },
+			);
+		}
+		return origStreamFn(res.dispatchModel, context, streamOptions);
+	};
+
+	return {
+		get active(): boolean {
+			return active;
+		},
+		demote,
+		recheck,
+	};
+}
+
+/**
+ * Whether reviving an inherited-prefix autobio worker must append a cold-prefix fence before
+ * initializing extensions: true whenever the transcript previously used Option A exact wire cache
+ * and this revival cannot use it (including stopped-worker model changes where `sameModel` is false),
+ * or whenever the revival target model differs from the transcript's latest recorded model.
+ */
+export function revivalNeedsColdPrefixFence(
+	plan: { hadExactWireCache?: boolean; actualBranchModel?: string } | undefined,
+	exactWireCache: boolean,
+	targetModelKey: string,
+): boolean {
+	if (!plan || exactWireCache) return false;
+	if (plan.hadExactWireCache) return true;
+	return !!plan.actualBranchModel && plan.actualBranchModel !== targetModelKey;
+}
+
 class HostWorkerSession implements WorkerSession {
 	readonly #s: AgentSession;
 	readonly #binding: CoordinatorBinding;
 	readonly #host: WorkerRegistration;
+	readonly #eventBus: ExtensionAPI["events"];
+	readonly #onOwnedUsage?: (bill: RequestBill, kind?: UsageKind) => void;
+	readonly #checkSwarmSpend?: () => SpendRefusal | undefined;
+	readonly #exactWire?: ExactWireGuardHandle;
+	readonly forkPinEntryId?: string;
+	readonly inheritedPrefix?: boolean;
 
-	constructor(session: AgentSession, binding: CoordinatorBinding, host: WorkerRegistration) {
+	constructor(session: AgentSession, binding: CoordinatorBinding, host: WorkerRegistration, extra: HostWorkerExtra) {
 		this.#s = session;
 		this.#binding = binding;
 		this.#host = host;
+		this.#eventBus = extra.eventBus;
+		this.#onOwnedUsage = extra.onOwnedUsage;
+		this.#checkSwarmSpend = extra.checkSwarmSpend;
+		this.#exactWire = extra.exactWire;
+		this.forkPinEntryId = extra.forkPinEntryId;
+		this.inheritedPrefix = extra.inheritedPrefix;
 	}
-
 	get agentId(): string {
 		return this.#host.id;
 	}
@@ -433,7 +1126,8 @@ class HostWorkerSession implements WorkerSession {
 	async setModelTemporary(model: ModelInfo, effort?: string): Promise<void> {
 		const host = this.#binding.hostModel(model);
 		if (!host) throw new Error(`model ${model.provider}/${model.id} is not available`);
-		await this.#s.setModelTemporary(host, effort as Parameters<AgentSession["setModelTemporary"]>[1]);
+		const checked = this.#exactWire ? await this.#exactWire.recheck(host) : undefined;
+		await this.#s.setModelTemporary(checked?.dispatchModel ?? host, effort as Parameters<AgentSession["setModelTemporary"]>[1]);
 	}
 	setThinkingLevel(effort: string | undefined): void {
 		this.#s.setThinkingLevel(effort as Parameters<AgentSession["setThinkingLevel"]>[0]);
@@ -449,6 +1143,54 @@ class HostWorkerSession implements WorkerSession {
 	}
 	setBoardWait(waitId: string, waiting: boolean): void {
 		this.#host.setBoardWait(waitId, waiting);
+	}
+	async summarizeRange(request: RangeSummaryRequest): Promise<RangeSummaryResult> {
+		if (this.#s.isDisposed) return { status: "blocked", reason: "worker session is disposed" };
+		const ac = new AbortController();
+		const onAbort = () => ac.abort();
+		if (request.signal) {
+			if (request.signal.aborted) return { status: "aborted", reason: "aborted" };
+			request.signal.addEventListener("abort", onAbort, { once: true });
+		}
+		let pending: Promise<RangeSummaryResult> | undefined;
+		let spendBlocked = false;
+		try {
+			this.#eventBus.emit(SUMMARIZE_RANGE_EVENT, {
+				version: 1,
+				sessionId: this.sessionId,
+				options: {
+					fromEntryId: request.fromEntryId,
+					toEntryId: request.toEntryId,
+					budgetTokens: request.budgetTokens,
+					focus: request.focus,
+					personaName: request.personaName,
+					signal: ac.signal,
+					onUsage: (usage: RequestUsage, model: Model) => {
+						this.#onOwnedUsage?.({ provider: model.provider, model: model.id, usage }, "own");
+						if (this.#checkSwarmSpend?.()) {
+							spendBlocked = true;
+							ac.abort();
+						}
+					},
+				},
+				respond: (p: Promise<RangeSummaryResult>) => {
+					if (!pending) pending = p;
+				},
+			});
+			if (!pending) {
+				return {
+					status: "blocked",
+					reason: "worker's omp-autobio did not handle summarize-range (requires omp-autobio >= 0.2.0)",
+				};
+			}
+			const result = await pending;
+			if (spendBlocked && result.status === "aborted") {
+				return { status: "blocked", reason: this.#checkSwarmSpend?.()?.message ?? "swarm spend ceiling reached during merge" };
+			}
+			return result;
+		} finally {
+			request.signal?.removeEventListener("abort", onAbort);
+		}
 	}
 	stop(): Promise<void> {
 		return this.#host.dispose(true);
@@ -512,26 +1254,56 @@ function reportBill(bill: BillSink, log: (line: string) => void, entry: RequestB
 	try { bill(entry, kind); } catch (error) { log(`omp-agy-swarm: model usage accounting failed: ${String(error)}`); }
 }
 
-/** Stateless eval and other auxiliary calls are journaled, not assistant events. */
-function observeAuxiliaryUsage(
-	manager: SessionManager, bill: BillSink, log: (line: string) => void,
+type AuxUsageSubscriber = (entryId: string, usage: RequestBill) => void;
+interface AuxUsageDispatch {
+	readonly original: SessionManager["appendModelUsage"];
+	readonly subscribers: Set<AuxUsageSubscriber>;
+}
+const auxUsageDispatchers = new WeakMap<SessionManager, AuxUsageDispatch>();
+
+/**
+ * Stateless eval and other auxiliary calls are journaled, not assistant events.
+ * Uses a single per-SessionManager subscriber Set so rotating runtimes can subscribe/unsubscribe
+ * in any order without chaining wrappers or retaining archived runtimes.
+ */
+export function observeAuxiliaryUsage(
+	manager: SessionManager,
+	bill: BillSink,
+	log: (line: string) => void,
 	journal?: ScoutJournal,
 ): () => void {
-	const append = manager.appendModelUsage;
-	const wrapped: typeof append = function (usage, owner) {
-		const entryId = append.call(manager, usage, owner);
-		if (entryId !== undefined) {
-			if (journal) journal.record(entryId, usage);
-			else reportBill(bill, log, usage, "own");
-		}
-		return entryId;
+	let dispatch = auxUsageDispatchers.get(manager);
+	if (!dispatch) {
+		const original = manager.appendModelUsage;
+		const subscribers = new Set<AuxUsageSubscriber>();
+		const wrapped: typeof original = function (usage, owner) {
+			const entryId = original.call(manager, usage, owner);
+			if (entryId !== undefined) {
+				for (const sub of [...subscribers]) sub(entryId, usage);
+			}
+			return entryId;
+		};
+		manager.appendModelUsage = wrapped;
+		dispatch = { original, subscribers };
+		auxUsageDispatchers.set(manager, dispatch);
+	}
+	const subscriber: AuxUsageSubscriber = (entryId, usage) => {
+		if (journal) journal.record(entryId, usage);
+		else reportBill(bill, log, usage, "own");
 	};
-	manager.appendModelUsage = wrapped;
+	dispatch.subscribers.add(subscriber);
 	// Auto-prewalk can journal before the first started frame.
 	if (journal) journal.scan(manager.getEntriesView());
-	return () => { if (manager.appendModelUsage === wrapped) manager.appendModelUsage = append; };
+	return () => {
+		const cur = auxUsageDispatchers.get(manager);
+		if (!cur) return;
+		cur.subscribers.delete(subscriber);
+		if (cur.subscribers.size === 0) {
+			manager.appendModelUsage = cur.original;
+			auxUsageDispatchers.delete(manager);
+		}
+	};
 }
-
 /** One observer per swarm. Registry refs, not the spelling of ids, establish ownership. */
 class ScoutUsage {
 	readonly #registry = AgentRegistry.global();
@@ -1081,9 +1853,52 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			const rootFile = binding.sessionFile();
 			const base = binding.settings;
 			if (!base) throw new Error("the coordinator's settings are not captured yet");
-			const autobioHost = o.autobio ? findAutobioExtension(coordinatorId) : undefined;
+			const autobioHost = o.autobio ? findAutobioExtension(coordinatorId, events) : undefined;
 			if (o.autobio && !autobioHost) throw new WorkerAutobioError("omp-autobio is not loaded in this omp session");
-			if (o.autobio && o.mode.kind !== "revive") validateAutobioProfileFile(o.autobio.profilePath);
+			if (o.autobio?.inheritedPrefix && !autobioHost?.supportsForkFeatures) {
+				throw new WorkerAutobioError(
+					`inherited-prefix autobio fork requires omp-autobio >= 0.2.0 with profileReadOnly and pinned barrier support (loaded ${autobioHost?.version ?? "unknown"})`,
+				);
+			}
+			const model: Model | undefined = o.model ? binding.hostModel(o.model) : undefined;
+			const targetModelKey = modelKey(model ?? o.model);
+			const registry = AgentRegistry.global();
+			const lifecycle = AgentLifecycleManager.global();
+
+			// Flush live parent session before SessionManager.forkFrom so recent entries are durable on disk.
+			// Require BOTH matching sessionId AND matching transcript path so a stopped parent's recycled
+			// agentId can never pair an unrelated live registry session with the requested transcript.
+			let liveParentSession: AgentSession | undefined;
+			if (o.mode.kind === "fork") {
+				const sourceName = o.autobio?.forkSource;
+				if (sourceName === "coordinator" || (!sourceName && rootFile && sameRealPath(o.mode.sourceFile, rootFile))) {
+					const main = registry.get(MAIN_AGENT_ID)?.session;
+					if (
+						main instanceof AgentSession &&
+						main.sessionManager.getSessionId() === coordinatorId &&
+						main.sessionManager.getSessionFile() &&
+						sameRealPath(main.sessionManager.getSessionFile()!, o.mode.sourceFile)
+					) {
+						liveParentSession = main;
+					}
+				} else if (o.autobio?.forkSourceAgentId && o.autobio.forkSourceConversationId) {
+					const worker = registry.get(o.autobio.forkSourceAgentId)?.session;
+					if (
+						worker instanceof AgentSession &&
+						worker.sessionManager.getSessionId() === o.autobio.forkSourceConversationId &&
+						worker.sessionManager.getSessionFile() &&
+						sameRealPath(worker.sessionManager.getSessionFile()!, o.mode.sourceFile)
+					) {
+						liveParentSession = worker;
+					}
+				}
+				if (liveParentSession) {
+					await liveParentSession.sessionManager.ensureOnDisk();
+					await liveParentSession.sessionManager.flush();
+					o.signal.throwIfAborted();
+				}
+			}
+
 			const jobs = o.role === "worker"
 				? (manager ??= new AsyncJobManager({ maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(base)) }))
 				: undefined;
@@ -1093,6 +1908,9 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			const effort = isEffort(override?.effort) ? override.effort : DEFAULT_SCOUT_EFFORT;
 			const operatorCap = requestedScout && cfgTaskMaxEffort.get(scoped);
 			const pinCap = operatorCap && (EFFORTS.indexOf(effort) < EFFORTS.indexOf(operatorCap) ? effort : operatorCap);
+			// ALWAYS enforce the worker's full runtime policy (scout pin effort cap, "off" prohibition,
+			// task.enableEffort: false, async.enabled). Option A exact wire cache separates advertised
+			// wire schemas from execution policy instead of weakening runtime settings.
 			const settings = createSubagentSettings(scoped, {
 				...subagentLspWritethroughSettings(scoped),
 				// Worker sessions disable IRC; don't advertise cross-instance agents either.
@@ -1103,18 +1921,30 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				// omp applies maxEffort to worker-supplied model pins, not native
 				// configured selectors. Its ceiling cannot express "off".
 				...(pinCap === "off" ? { "task.perCallModel": "off" } : pinCap ? { "task.maxEffort": pinCap } : {}),
-				...(jobs ? { "async.enabled": true, "task.enableEffort": false } : {
-					"async.enabled": false,
-					"bash.autoBackground.enabled": false,
-					"eval.autoBackground.enabled": false,
-				}),
+				...(jobs
+					? { "async.enabled": true, "task.enableEffort": false }
+					: {
+							"async.enabled": false,
+							"bash.autoBackground.enabled": false,
+							"eval.autoBackground.enabled": false,
+						}),
 			});
 			mkdirSync(o.sessionsDir, { recursive: true, mode: 0o700 });
-			// Hub and tree cost match lexical paths. The store uses realpath for
-			// leases, so restore Main's spelling (e.g. /home vs /var/home) only
-			// when it names this same physical sessions directory.
-			const rooted = rootFile?.endsWith(".jsonl") ? join(rootFile.slice(0, -".jsonl".length), "swarm", "sessions") : undefined;
-			const sessionsDir = rooted && rooted !== o.sessionsDir && sameRealPath(rooted, o.sessionsDir) ? rooted : o.sessionsDir;
+			// leases, so restore Main's spelling (e.g. /home vs /var/home) whenever
+			// o.sessionsDir lies inside Main's physical swarm directory (including swarms/<N>).
+			const rootBase = rootFile?.endsWith(".jsonl") ? join(rootFile.slice(0, -".jsonl".length), "swarm") : undefined;
+			let sessionsDir = o.sessionsDir;
+			if (rootBase && existsSync(rootBase)) {
+				try {
+					const rootBaseReal = realpathSync(rootBase);
+					const sessionsReal = realpathSync(o.sessionsDir);
+					const rel = relative(rootBaseReal, sessionsReal);
+					if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+						const candidate = join(rootBase, rel);
+						if (candidate !== o.sessionsDir && sameRealPath(candidate, o.sessionsDir)) sessionsDir = candidate;
+					}
+				} catch {}
+			}
 			let sessionManager: SessionManager;
 			if (o.mode.kind === "revive") {
 				const file = dirname(o.mode.file) === o.sessionsDir ? join(sessionsDir, basename(o.mode.file)) : o.mode.file;
@@ -1140,33 +1970,207 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				// persisting an empty manager retains the host's normal file naming.
 				sessionManager = await SessionManager.inMemory(o.cwd).persistCopy({ sessionDir: sessionsDir, suppressBreadcrumb: true });
 			}
-			const model: Model | undefined = o.model ? binding.hostModel(o.model) : undefined;
+			interface InheritedPrefixPlan {
+				systemPrompt: string[];
+				ownerTools: Tool[];
+				parentModelKey: string;
+				promptCacheKey?: string;
+				taskPromptCacheKey?: string;
+				credentialSourceSessionId?: string;
+				inheritedProfile: { name: string; path: string } | null;
+				parentOverrides?: Record<string, unknown>;
+				exactWireCache: boolean;
+				hadExactWireCache?: boolean;
+				actualBranchModel?: string;
+			}
+			let inheritedPlan: InheritedPrefixPlan | undefined;
+			let revivedSnapshot: ForkPrefixSnapshot | undefined;
+			let forkPinEntryId: string | undefined;
 			if (o.autobio) {
 				const transportErr = autobioTransportError(model ?? o.model);
 				if (transportErr) {
 					await sessionManager.close().catch(() => {});
 					throw new WorkerAutobioError(transportErr);
 				}
-				if (o.mode.kind === "revive") {
+				const rawBranch = sessionManager.getBranch() as readonly {
+					id?: string;
+					type?: string;
+					customType?: string;
+					details?: unknown;
+					data?: unknown;
+					model?: string;
+					role?: string;
+					message?: { role?: string; provider?: string; model?: string };
+				}[];
+				if (o.mode.kind === "revive" && o.autobio.inheritedPrefix) {
+					if (!o.autobio.forkSnapshotPath) {
+						await sessionManager.close().catch(() => {});
+						throw new WorkerAutobioError(`forked worker "${o.name}" has no fork snapshot path to revive`);
+					}
 					try {
-						validateRevivedAutobioBinding(sessionManager.getBranch(), {
+						revivedSnapshot = readForkSnapshot(o.autobio.forkSnapshotPath);
+						validateRevivedAutobioBinding(rawBranch, {
 							workerName: o.name,
 							profileName: o.autobio.profileName,
 							profilePath: o.autobio.profilePath,
+							inheritedPrefix: true,
+							inheritedProfile: revivedSnapshot.inheritedProfile,
+							forkPinEntryId: revivedSnapshot.forkPinEntryId,
+							expectedPinEntryId: o.autobio.expectedForkPinEntryId,
 						});
 					} catch (err) {
 						await sessionManager.close().catch(() => {});
 						throw err;
 					}
+					forkPinEntryId = revivedSnapshot.forkPinEntryId;
+					const actualBranchModel = latestModelFromBranch(rawBranch);
+					const hadExactWireCache =
+						!!revivedSnapshot.modelKey &&
+						revivedSnapshot.systemPrompt.length > 0 &&
+						revivedSnapshot.ownerTools.length > 0;
+					const sameModel =
+						hadExactWireCache &&
+						revivedSnapshot.modelKey === targetModelKey &&
+						(!actualBranchModel || actualBranchModel === revivedSnapshot.modelKey);
+					inheritedPlan = {
+						systemPrompt: revivedSnapshot.systemPrompt,
+						ownerTools: revivedSnapshot.ownerTools,
+						parentModelKey: revivedSnapshot.modelKey,
+						promptCacheKey: sameModel ? revivedSnapshot.promptCacheKey : undefined,
+						taskPromptCacheKey: sameModel ? revivedSnapshot.taskPromptCacheKey : undefined,
+						inheritedProfile: revivedSnapshot.inheritedProfile,
+						exactWireCache: sameModel,
+						hadExactWireCache,
+						actualBranchModel,
+					};
+				} else if (o.mode.kind === "revive") {
+					try {
+						validateRevivedAutobioBinding(rawBranch, {
+							workerName: o.name,
+							profileName: o.autobio.profileName,
+							profilePath: o.autobio.profilePath,
+							inheritedPrefix: false,
+						});
+					} catch (err) {
+						await sessionManager.close().catch(() => {});
+						throw err;
+					}
+				} else if (o.mode.kind === "fork" && o.autobio.inheritedPrefix) {
+					const parentCfg = effectiveAutobioConfig(rawBranch);
+					if (liveParentSession) {
+						const parentPrompt = [...liveParentSession.systemPrompt];
+						const ownerTools = liveParentSession.agent.normalizedTools();
+						const parentModelKey = modelKey(liveParentSession.model);
+						const taskPromptCacheKey = liveParentSession.sessionManager.getHeader()?.taskPromptCacheKey;
+						const promptCacheKey =
+							liveParentSession.agent.promptCacheKey ??
+							(taskPromptCacheKey === undefined ? liveParentSession.sessionId : undefined);
+						const inheritedProfile =
+							parentCfg?.agentProfile !== undefined
+								? parentCfg.agentProfile
+								: extractProfileFromSystemPrompt(parentPrompt);
+						const sameModel = !!parentModelKey && parentModelKey === targetModelKey;
+						inheritedPlan = {
+							systemPrompt: parentPrompt,
+							ownerTools,
+							parentModelKey,
+							promptCacheKey: sameModel ? promptCacheKey : undefined,
+							taskPromptCacheKey: sameModel ? taskPromptCacheKey : undefined,
+							credentialSourceSessionId: sameModel ? liveParentSession.agent.sessionId : undefined,
+							inheritedProfile,
+							parentOverrides: parentCfg?.overrides,
+							exactWireCache: sameModel && parentPrompt.length > 0 && ownerTools.length > 0,
+						};
+					} else {
+						// Cold fork from a stopped autobio worker: derive the parent's ACTUAL latest model and
+						// session-local overrides from the forked transcript rather than a stale creation snapshot.
+						const actualParentModelKey = latestModelFromBranch(rawBranch);
+						let srcSnap: ForkPrefixSnapshot | undefined;
+						if (o.autobio.forkSourceSnapshotPath && existsSync(o.autobio.forkSourceSnapshotPath)) {
+							try {
+								srcSnap = readForkSnapshot(o.autobio.forkSourceSnapshotPath);
+							} catch (err) {
+								await sessionManager.close().catch(() => {});
+								throw err;
+							}
+						}
+						const inheritedProfile =
+							parentCfg?.agentProfile !== undefined
+								? parentCfg.agentProfile
+								: (srcSnap?.inheritedProfile ?? null);
+						const snapshotValid =
+							!!srcSnap &&
+							!!actualParentModelKey &&
+							srcSnap.modelKey === actualParentModelKey &&
+							actualParentModelKey === targetModelKey &&
+							srcSnap.systemPrompt.length > 0 &&
+							srcSnap.ownerTools.length > 0 &&
+							sameProfileRef(inheritedProfile, srcSnap.inheritedProfile);
+						inheritedPlan = {
+							systemPrompt: snapshotValid ? srcSnap!.systemPrompt : [],
+							ownerTools: snapshotValid ? srcSnap!.ownerTools : [],
+							parentModelKey: actualParentModelKey,
+							promptCacheKey: snapshotValid ? srcSnap!.promptCacheKey : undefined,
+							taskPromptCacheKey: snapshotValid ? srcSnap!.taskPromptCacheKey : undefined,
+							inheritedProfile,
+							parentOverrides: parentCfg?.overrides,
+							exactWireCache: snapshotValid,
+						};
+					}
+				} else {
+					try {
+						validateAutobioProfileFile(o.autobio.profilePath);
+					} catch (err) {
+						await sessionManager.close().catch(() => {});
+						throw err;
+					}
+				}
+				if (o.mode.kind === "fork" && o.autobio.forkPinText) {
+					// Append standalone pinned fork identity marker BEFORE createAgentSession (and before the retry loop)
+					// so AgentSession loads it directly into messages and omp-autobio treats it as a fold/merge barrier.
+					forkPinEntryId = sessionManager.appendCustomMessageEntry(
+						AUTOBIO_PIN_CUSTOM_TYPE,
+						o.autobio.forkPinText,
+						true,
+						{
+							label: o.autobio.forkPinLabel ?? `fork:${o.name}`,
+							forkSource: o.autobio.forkSource,
+							worker: o.name,
+							inheritedPrefix: o.autobio.inheritedPrefix === true,
+						},
+					);
 				}
 			}
-			const registry = AgentRegistry.global();
-			const lifecycle = AgentLifecycleManager.global();
+			// Pre-check provider-executed excluded tools before claiming exact wire cache: a local refusal stub
+			// cannot stop a provider/gateway-executed tool (e.g. Umans Anthropic gateway web_search or native tools).
+			// Resolve dynamic Anthropic headers ONCE and dispatch the exact same resolved model (omp 19.4.2 sdk.ts:1833).
+			let exactWireCache = inheritedPlan?.exactWireCache === true;
+			let dispatchModel: Model | undefined = model;
+			const stubbedOwnerTools: Tool[] = [];
+			if (exactWireCache && inheritedPlan && model) {
+				const allowedBuiltins = new Set(o.toolNames.filter(n => !MEMBER_TOOL_SET.has(n)));
+				const memberNames = new Set((o.customTools as { name?: string }[]).map(t => t.name).filter((n): n is string => !!n));
+				const checked = await resolveModelForToolCheck(model, o.signal);
+				if (!checked.ok) {
+					exactWireCache = false;
+				} else {
+					for (const ownerTool of inheritedPlan.ownerTools) {
+						if (memberNames.has(ownerTool.name) || allowedBuiltins.has(ownerTool.name) || ownerTool.name.startsWith(AUTOBIO_TOOL_PREFIX)) continue;
+						if (isProviderExecutedTool(ownerTool, checked.resolved, checked.headers)) {
+							exactWireCache = false;
+							break;
+						}
+						stubbedOwnerTools.push(ownerTool);
+					}
+					if (exactWireCache) dispatchModel = checked.resolved;
+				}
+			}
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error(`Agent "${o.name}" has no transcript path.`);
 			const baseId = preferredAgentId(o.name);
 			const preferredKey = o.agentId.toLowerCase();
 			let attempt = 0;
+			let autobioSeeded = false;
 			for (;;) {
 				if (o.signal.aborted) {
 					await sessionManager.close().catch(() => {});
@@ -1200,6 +2204,16 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						cfgTaskAgentModelOverrides.override(settings, { ...native, scout });
 					}
 					const customTools: CustomTool[] = [...(o.customTools as CustomTool[])];
+					let toolNames = o.toolNames;
+					if (exactWireCache && inheritedPlan) {
+						const allowedBuiltins = new Set(o.toolNames.filter(n => !MEMBER_TOOL_SET.has(n)));
+						const memberNames = new Set((o.customTools as { name?: string }[]).map(t => t.name).filter((n): n is string => !!n));
+						for (const ownerTool of inheritedPlan.ownerTools) {
+							if (memberNames.has(ownerTool.name) || allowedBuiltins.has(ownerTool.name) || ownerTool.name.startsWith(AUTOBIO_TOOL_PREFIX)) continue;
+							customTools.push(makeRefusalStubTool(ownerTool, o.name));
+						}
+						toolNames = inheritedPlan.ownerTools.map(t => t.name);
+					}
 					const preparedExtensions: PreparedExtension[] = [];
 					if (requestedScout && !(override?.model && override.effort)) {
 						preparedExtensions.push({
@@ -1227,7 +2241,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						});
 					}
 					if (autobioHost) preparedExtensions.push(wrapAutobioExtension(autobioHost.prepared, customTools));
-					const { session } = await createAgentSession({
+					const { session, eventBus: workerEventBus } = await createAgentSession({
 						cwd: o.cwd,
 						authStorage: binding.ctx.modelRegistry.authStorage,
 						modelRegistry: binding.ctx.modelRegistry,
@@ -1235,17 +2249,17 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						asyncJobManager: jobs,
 						sessionManager,
 						costGate,
-						model,
+						model: exactWireCache ? dispatchModel : model,
 						thinkingLevel: o.effort as CreateAgentSessionOptions["thinkingLevel"],
 						restrictToolNames: true,
 						allowRestrictedCustomTools: true,
-						toolNames: o.toolNames,
+						toolNames,
 						customTools,
 						disableExtensionDiscovery: true,
 						additionalExtensionPaths: autobioHost?.packageRoot ? [autobioHost.packageRoot] : undefined,
 						enableMCP: false,
 						enableIrc: false,
-						enableLsp: o.enableLsp,
+						enableLsp: exactWireCache && inheritedPlan ? inheritedPlan.ownerTools.some(t => t.name === "lsp") : o.enableLsp,
 						lspReadOnly: false,
 						skipPythonPreflight: true,
 						hasUI: false,
@@ -1273,42 +2287,101 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						disableModelFallback: true,
 						disableServerSideFallback: true,
 						cacheWarming: "off",
-						appendSystemPrompt: o.appendSystemPrompt,
+						...(exactWireCache && inheritedPlan
+							? {
+									systemPrompt: inheritedPlan.systemPrompt,
+									providerPromptCacheKey: inheritedPlan.promptCacheKey,
+									providerPromptCacheKeySource: inheritedPlan.promptCacheKey ? ("fork" as const) : undefined,
+									taskPromptCacheKey: inheritedPlan.taskPromptCacheKey,
+									credentialSourceSessionId: inheritedPlan.credentialSourceSessionId,
+								}
+							: { appendSystemPrompt: o.appendSystemPrompt }),
 					});
 					sdkReturned = true;
 					workerSession = session;
 					scoutToolActive &&= session.getActiveToolNames().includes("task");
 					if (o.onOwnedUsage && !usage) usage = new ScoutUsage(events, log);
 					registration.attach(session, events, usage);
-					if (o.autobio && o.mode.kind !== "revive") {
-						// Seed AFTER createAgentSession so new sessions keep native model_change and
-						// thinking_level_change journaling, and BEFORE initializeExtensions emits
-						// session_start so omp-autobio reads the binding on startup.
-						sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
-							version: 1,
-							enabled: true,
-							agentProfile: { name: o.autobio.profileName, path: o.autobio.profilePath },
-							overrides: {
-								enableInSubagents: true,
-								headConversationTokens: 0,
-								personaName: o.name,
-							},
-						});
-						if (o.mode.kind === "fork") {
-							// Forked branches retain raw parent history, but must NOT inherit a parent's
-							// locked headEndEntryId or prior persona's folded segments. Seed a clean v1
-							// state fenced at the fork point so this worker folds under its own brief.
-							sessionManager.appendCustomEntry(AUTOBIO_STATE_ENTRY_TYPE, {
+					if (o.mode.kind === "fork") {
+						// Drop inherited parent todo list reminders so the fork works on its own brief.
+						try {
+							session.setTodoPhases([]);
+						} catch {}
+					}
+					const rawAllowedToolNames = new Set([...o.toolNames, ...MEMBER_TOOL_NAMES]);
+					if (exactWireCache && inheritedPlan) {
+						// Verify exact-prefix preconditions BEFORE seeding omp-autobio:state or initializing
+						// extensions so any drift falls back cleanly with a prefixCommitLeafEntryId fence.
+						const sysOk =
+							session.systemPrompt.length === inheritedPlan.systemPrompt.length &&
+							inheritedPlan.systemPrompt.every((b, i) => session.systemPrompt[i] === b);
+						const allKnownNames = new Set([
+							...session.getActiveToolNames(),
+							...(customTools as { name?: string }[]).map(t => t.name).filter((n): n is string => !!n),
+						]);
+						const hasNormalizedTools = session.agent.normalizedTools().length > 0;
+						const allOwnerPresent = inheritedPlan.ownerTools.every(t => allKnownNames.has(t.name));
+						if (!sysOk || !hasNormalizedTools || !allOwnerPresent) {
+							exactWireCache = false;
+							const permittedTools = session.agent.state.tools.filter(
+								t => rawAllowedToolNames.has(t.name) || t.name.startsWith(AUTOBIO_TOOL_PREFIX),
+							);
+							session.agent.setTools(permittedTools);
+							session.agent.inheritToolDescriptions([]);
+							session.agent.promptCacheKey = undefined;
+						}
+					}
+					if (o.mode.kind === "revive" && o.autobio?.inheritedPrefix && revivalNeedsColdPrefixFence(inheritedPlan, exactWireCache, targetModelKey)) {
+						appendColdPrefixFence(sessionManager);
+					}
+					if (o.autobio && o.mode.kind !== "revive" && !autobioSeeded) {
+						autobioSeeded = true;
+						if (o.mode.kind === "fork" && o.autobio.inheritedPrefix && inheritedPlan) {
+							sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
 								version: 1,
-								headEndEntryId: null,
-								segments: [],
-								nextSeq: 1,
-								commitLeafEntryId: null,
-								prefixCommitLeafEntryId: sessionManager.getLeafId(),
-								lastSystemPromptDigest: null,
-								prefixGeneration: 1,
-								stats: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
+								enabled: true,
+								agentProfile: inheritedPlan.inheritedProfile,
+								overrides: {
+									...(inheritedPlan.parentOverrides ?? {}),
+									enableInSubagents: true,
+									profileReadOnly: true,
+									personaName: o.name,
+								},
 							});
+							if (!exactWireCache) {
+								// Cross-model (or cold) fork from an autobio parent: keep compiled segments & headEndEntryId,
+								// but advance prefixCommitLeafEntryId so prior-model signed reasoning is scrubbed cleanly.
+								appendColdPrefixFence(sessionManager);
+							}
+						} else {
+							// Seed AFTER createAgentSession so new sessions keep native model_change and
+							// thinking_level_change journaling, and BEFORE initializeExtensions emits
+							// session_start so omp-autobio reads the binding on startup.
+							sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
+								version: 1,
+								enabled: true,
+								agentProfile: { name: o.autobio.profileName, path: o.autobio.profilePath },
+								overrides: {
+									enableInSubagents: true,
+									headConversationTokens: 0,
+									personaName: o.name,
+								},
+							});
+							if (o.mode.kind === "fork") {
+								// Forking a non-autobio parent: retain raw history, fence prefix at fork point,
+								// and start with an empty segment list under this worker's own brief profile.
+								sessionManager.appendCustomEntry(AUTOBIO_STATE_ENTRY_TYPE, {
+									version: 1,
+									headEndEntryId: null,
+									segments: [],
+									nextSeq: 1,
+									commitLeafEntryId: null,
+									prefixCommitLeafEntryId: sessionManager.getLeafId(),
+									lastSystemPromptDigest: null,
+									prefixGeneration: 1,
+									stats: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
+								});
+							}
 						}
 					}
 					await initializeExtensions(session, {
@@ -1316,18 +2389,85 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						reportSendError: (_action, err) => log(`omp-agy-swarm: ${o.name}: send failed: ${err.message}`),
 						reportRuntimeError: err => log(`omp-agy-swarm: ${o.name}: extension error: ${err.error}`),
 					});
-					registration.check();
+					const unwrappedPermittedTools = session.agent.state.tools.filter(
+						t => rawAllowedToolNames.has(t.name) || t.name.startsWith(AUTOBIO_TOOL_PREFIX),
+					);
+					let exactVerified = false;
+					if (exactWireCache && inheritedPlan) {
+						// Align exact wire tool order, schemas, and owner wording AFTER initializeExtensions (syncTools),
+						// then verify the normalized prefix byte-for-byte before claiming exact cache preservation.
+						exactVerified = alignAndVerifyOwnerPrefix(session, inheritedPlan.systemPrompt, inheritedPlan.ownerTools);
+						if (!exactVerified) {
+							// Verification failed: drop refusal stubs/wrappers, clear inherited cache key, update
+							// host enabled-tool selection to permitted worker tools + autobio tools, AND advance the
+							// cold-prefix fence so prior signed reasoning is never replayed against a different prefix.
+							session.agent.setTools(unwrappedPermittedTools);
+							session.agent.inheritToolDescriptions([]);
+							session.agent.promptCacheKey = undefined;
+							if (typeof session.setActiveToolsByName === "function") {
+								await session.setActiveToolsByName(unwrappedPermittedTools.map(t => t.name)).catch(() => {});
+							}
+							if (o.autobio) {
+								appendColdPrefixFence(sessionManager);
+							}
+						}
+					}
+					if (!exactVerified) toolNames = o.toolNames;
+					const writeSnapshot = (exact: boolean): void => {
+						if (!o.autobio?.inheritedPrefix || !inheritedPlan || !o.autobio.forkSnapshotPath) return;
+						writeForkSnapshotAtomic(o.autobio.forkSnapshotPath, {
+							version: 1,
+							systemPrompt: exact ? inheritedPlan.systemPrompt : [],
+							ownerTools: exact ? inheritedPlan.ownerTools : [],
+							modelKey: exact ? inheritedPlan.parentModelKey : "",
+							thinkingLevel: o.effort,
+							promptCacheKey: exact ? inheritedPlan.promptCacheKey : undefined,
+							taskPromptCacheKey: exact ? inheritedPlan.taskPromptCacheKey : undefined,
+							inheritedProfile: inheritedPlan.inheritedProfile,
+							forkSource: o.autobio.forkSource ?? revivedSnapshot?.forkSource ?? "",
+							forkPinEntryId: forkPinEntryId ?? "",
+						});
+					};
+					if (o.mode.kind === "fork" || (o.mode.kind === "revive" && inheritedPlan?.hadExactWireCache && !exactVerified)) {
+						writeSnapshot(exactVerified);
+					}
+					let exactWireGuard: ExactWireGuardHandle | undefined;
+					if (exactVerified && dispatchModel) {
+						exactWireGuard = installExactWireGuard(session, {
+							pinnedModel: dispatchModel,
+							fallbackTools: unwrappedPermittedTools,
+							stubbedOwnerTools,
+							onDemote: () => writeSnapshot(false),
+						});
+					} else if (stubbedOwnerTools.length > 0 && (dispatchModel ?? model)) {
+						// Even if exact-wire verification failed at startup, keep excluded stubs permanently
+						// blocked from host reconciliation and future provider dispatches.
+						await session.setActiveToolsByName?.(unwrappedPermittedTools.map(t => t.name)).catch(() => {});
+						installExactWireGuard(session, {
+							pinnedModel: (dispatchModel ?? model)!,
+							fallbackTools: unwrappedPermittedTools,
+							stubbedOwnerTools,
+							startDemoted: true,
+						});
+					}
 					const active = new Set(session.getActiveToolNames());
 					if (o.autobio && !active.has(AUTOBIO_FOLD_TOOL)) {
 						throw new WorkerAutobioError(`omp-autobio did not activate for worker "${o.name}" (check model transport and omp-autobio configuration)`);
 					}
-					for (const name of o.toolNames) {
+					for (const name of toolNames) {
 						if (!active.has(name) && !loggedMissing.has(name)) {
 							loggedMissing.add(name);
 							log(`omp-agy-swarm: tool ${name} is not available to workers in this host; dropped`);
 						}
 					}
-					return new HostWorkerSession(session, binding, registration);
+					return new HostWorkerSession(session, binding, registration, {
+						eventBus: workerEventBus,
+						onOwnedUsage: o.onOwnedUsage,
+						checkSwarmSpend: o.checkSwarmSpend,
+						forkPinEntryId,
+						inheritedPrefix: o.autobio?.inheritedPrefix,
+						exactWire: exactWireGuard,
+					});
 				} catch (err) {
 					const collision = !registration.registered && (err instanceof RegistryIdOccupied
 						|| (err instanceof Error && err.message === `Agent "${id}" is already owned by another session generation.`));

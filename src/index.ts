@@ -8,7 +8,7 @@ import { MEMBER_TOOL_NAMES, readEnv, SUPPORTED_HOST, TIMING } from "./env.ts";
 import { CoordinatorBinding } from "./runtime/coordinator.ts";
 import { stopGate } from "./runtime/gate.ts";
 import { applyPreSwarmSwitch } from "./runtime/models.ts";
-import { autobioAvailable, autobioTransportError, createSessionFactory, HOST_VERSION, mainCanResume, scopedSettings, thinkingCaps } from "./runtime/omp-adapter.ts";
+import { autobioActive, autobioAvailable, autobioTransportError, createSessionFactory, HOST_VERSION, mainCanResume, scopedSettings, thinkingCaps } from "./runtime/omp-adapter.ts";
 import type { HostMessage } from "./runtime/ports.ts";
 import { parseDirectMessage } from "./runtime/prompts.ts";
 import { registry } from "./runtime/registry.ts";
@@ -37,7 +37,7 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 
 	const bind = (ctx: ExtensionContext): CoordinatorBinding => {
 		const settings = scopedSettings();
-		if (!binding) binding = new CoordinatorBinding(pi, ctx, settings, { available: autobioAvailable, transportError: autobioTransportError });
+		if (!binding) binding = new CoordinatorBinding(pi, ctx, settings, { available: autobioAvailable, active: autobioActive, transportError: autobioTransportError });
 		else binding.update(ctx, settings);
 		return binding;
 	};
@@ -74,13 +74,14 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 		boundCwd: () => binding?.cwd,
 		runtime: sid => registry.get(sid),
 		ensure: b => registry.ensure(b, deps(b)),
+		rotate: (b, opts) => registry.rotate(b, deps(b), opts),
 		refusal: sid => registry.refusal(sid),
 	})) {
 		pi.registerTool(tool);
 	}
 	const commands = registerCommands(pi, ui);
 	registry.onCreated(rt => commands.onRuntime(rt));
-
+	registry.onDropped(rt => commands.onShutdown(rt));
 	pi.on("session_start", async (_e, ctx) => {
 		if (ctx.agent.kind !== "main") return;
 		await pi.setActiveTools([...new Set([...pi.getActiveTools(), ...MEMBER_TOOL_NAMES])]);
@@ -230,10 +231,7 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 		// Resuming the same session file can replace its transcript without changing the id.
 		registry.get(sid)?.onMainTranscriptReset();
 		for (const rt of registry.all()) {
-			if (rt.sid !== sid) {
-				commands.onShutdown(rt);
-				await registry.drop(rt.sid);
-			}
+			if (rt.sid !== sid) await registry.drop(rt.sid);
 		}
 		registry.attach(b, deps(b));
 		const refusal = registry.refusal(sid);
@@ -242,9 +240,6 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async (_e, ctx) => {
 		if (ctx.agent.kind !== "main") return;
-		for (const rt of registry.all()) {
-			commands.onShutdown(rt);
-			await registry.drop(rt.sid);
-		}
+		for (const rt of registry.all()) await registry.drop(rt.sid);
 	});
 }

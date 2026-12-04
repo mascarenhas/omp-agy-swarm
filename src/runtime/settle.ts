@@ -224,6 +224,7 @@ export function settleRun(rt: SwarmRuntime, m: Member, error?: string): void {
 		startBoundarySwitch(rt, m);
 		return;
 	}
+	rt.writeMetrics();
 	rt.changed();
 	reconcile(rt, m);
 }

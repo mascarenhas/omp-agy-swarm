@@ -119,6 +119,10 @@ export interface MemberRecord {
 	brief_presented?: boolean;
 	task?: string;
 	autobio?: boolean;
+	/** True when an autobio fork inherited its parent's Foundation Head, profile, and wire prefix. */
+	inherited_prefix?: boolean;
+	/** Entry ID of the worker's pinned fork identity marker (`autobio-pin`), used by `merge`. */
+	fork_pin_entry_id?: string;
 	channels: StoredSet;
 	session_file: string | null;
 	workspace: WorkspaceRecord;

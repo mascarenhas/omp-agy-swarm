@@ -349,6 +349,8 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 			forkSource: m.fork || undefined,
 			early,
 			autobio: m.autobio,
+			inheritedPrefix: m.inheritedPrefix,
+			forkPinned: !!m.forkPinEntryId,
 		});
 		d.carriesBrief = true;
 		d.carriesPosts = early.length > 0;

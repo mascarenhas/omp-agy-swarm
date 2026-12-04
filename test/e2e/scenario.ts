@@ -14,9 +14,8 @@ export interface RunSpec {
 	/** Replaces the default plugin loading args (`--no-extensions -e <repo>`). */
 	pluginArgs?: string[];
 	args?: string[];
-	env?: Record<string, string | undefined>;
+	env?: Record<string, string | undefined> | ((c: Ctx) => Record<string, string | undefined>);
 	script?: (c: Ctx) => Script;
-	/** Polled every 20 ms while omp runs; true → SIGKILL (crash simulation). */
 	killWhen?: (c: Ctx) => boolean;
 	/** Runs before this omp run starts (e.g. delete a transcript between runs). */
 	before?: (c: Ctx) => void;
@@ -66,9 +65,8 @@ export async function runOmp(c: Ctx, run: RunSpec, noSwarmDirEnv: boolean): Prom
 		MOCK_PORT: String(c.mock.port),
 		OMP_SWARM_DIR: noSwarmDirEnv ? undefined : c.swarm,
 		NO_COLOR: "1",
-		...run.env,
+		...(typeof run.env === "function" ? run.env(c) : run.env),
 	};
-	for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k];
 	const t0 = performance.now();
 	const proc = Bun.spawn(cmd, { cwd: run.cwd?.(c) ?? c.repo, env: env as Record<string, string>, stdout: "pipe", stderr: "pipe" });
 	let listeners = 0;

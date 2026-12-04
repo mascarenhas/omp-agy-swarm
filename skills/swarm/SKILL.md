@@ -20,7 +20,7 @@ Your hands are four tools:
 
 | Tool | What it is for |
 |---|---|
-| `swarm` | `status`, `models`, `add`, `model`, `scout`, `kill`, `revive`, `finish`, `title`, `channel` — the swarm itself |
+| `swarm` | `status`, `models`, `add`, `model`, `scout`, `kill`, `revive`, `merge`, `new`, `finish`, `title`, `channel` — the swarm itself |
 | `post_message` | say something on the board; this is how you assign work |
 | `read_board` | read posts after your cursor (or `since`); `status: true` for member states and cursors |
 | `swarm_wait` | sleep until something is posted for you or a timeout passes; costs nothing while asleep |
@@ -104,15 +104,36 @@ supported transport — not server-side sessions like `antigravity-cli`).
   ## Initial task
   The concrete first assignment and what `[done]` looks like.
   ```
-- The worker's first conversation message simply refers to that Core Identity
-  Profile (and its board `#seq`) instead of repeating the brief, so no part of
-  turn 1 is locked in the Head during later folds.
+- **Cache-preserving forks (`fork` + `autobio: true`, requires `omp-autobio >= 0.2.0`).**
+  When you fork a live autobio-active parent (`coordinator` when
+  `autobio_active: true`, or another live `autobio: true` worker) onto the same
+  model, the worker inherits the parent's Foundation Head (with its Core
+  Identity Profile read-only), compiled autobiographical memory segments,
+  verified byte-identical wire tool prefix, and prompt cache key so turn 1 hits
+  the parent's KV cache. Its `<swarm_worker>` contract and brief are placed in a
+  standalone pinned fork marker (`autobio-pin`) that folds cleanly on both
+  sides; disallowed client-executed parent tools stay in the wire schema as
+  refusal stubs while full worker runtime policy remains enforced.
+- **Merging a worker's memory (`swarm{action:"merge"}`).** Call
+  `swarm{action:"merge", name, budget_tokens?, focus?, kill?}` on an idle
+  `autobio: true` worker to receive a first-person autobiographical summary of
+  its post-fork (or full) trajectory compressed to `budget_tokens` (default
+  `2000`, `100..32000`) directly in the tool result. `merge` is read-only and
+  non-destructive by default (pass `kill: true` only if you want to terminate
+  the worker after a successful summary).
+- **Starting a fresh swarm (`swarm{action:"new"}`).** In a long-lived session
+  (especially under `omp-autobio`), call `swarm{action:"new", title?, abandon?}`
+  after finishing (or with `abandon: true`) to archive the current swarm in
+  place — preserving all transcripts, logs, and worktrees — and open a clean
+  board, empty roster, and new generation so names can be reused cleanly.
+- The worker's first conversation message simply refers to its Core Identity
+  Profile (or pinned fork identity marker) and board `#seq` instead of repeating
+  the brief, so no part of turn 1 is locked in the Head during later folds.
 - Autobio workers stand by by ending their turn (an untimed `swarm_wait{}`
-  returns `woke: "end_turn"`) so each completed cycle closes as a turn that can
-  be folded into first-person memories (`autobio_fold` / auto-folding) while
-  raw history stays searchable via `autobio_search`, `autobio_read`, and
+  returns `woke: "end_turn"`) so each completed cycle closes as a turn boundary
+  where staged folds publish and completed turns become foldable while raw
+  history stays searchable via `autobio_search`, `autobio_read`, and
   `autobio_scout`.
-
 4. **Overview, progress updates, and monitor.**
    - **Overview (default):** read `skill://swarm_pane` and write
      `<swarm_dir>/plan.json` once workers are added (`swarm_dir` is in every

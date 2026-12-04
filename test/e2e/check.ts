@@ -67,6 +67,8 @@ export interface RosterMember {
 	agent_id?: string;
 	gen?: number;
 	autobio?: boolean;
+	inherited_prefix?: boolean;
+	fork_pin_entry_id?: string;
 	session_file: string | null;
 	killed: boolean;
 	killed_at?: string | null;

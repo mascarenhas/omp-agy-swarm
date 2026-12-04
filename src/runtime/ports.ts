@@ -141,6 +141,42 @@ export interface WakeSources {
 	readonly queued: boolean;
 }
 
+export interface RangeSummaryRequest {
+	fromEntryId?: string;
+	toEntryId?: string;
+	budgetTokens: number;
+	focus?: string;
+	personaName?: string;
+	signal?: AbortSignal;
+}
+
+export interface RangeSummaryUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+	costTotal: number;
+}
+
+export interface RangeSummaryResult {
+	status: "ok" | "empty" | "blocked" | "aborted" | "unfit" | "error";
+	reason?: string;
+	summary?: string;
+	summaryTokens?: number;
+	fromEntryId?: string;
+	toEntryId?: string;
+	lastIncludedEntryId?: string;
+	startTurn?: number;
+	endTurn?: number;
+	segmentIdsIncluded?: string[];
+	verbatimTurnsIncluded?: number;
+	passes?: number;
+	modelKey?: string;
+	servedModel?: string;
+	usage?: RangeSummaryUsage;
+}
+
 export interface WorkerSession {
 	readonly agentId: string;
 	readonly sessionId: string;
@@ -156,6 +192,10 @@ export interface WorkerSession {
 	readonly hasBackgroundWork: boolean;
 	/** The latest model request the host's cost gate refused (a new object per refusal). */
 	readonly costCapRefusal: { readonly message: string } | undefined;
+	/** Entry ID of the pinned fork identity marker (`autobio-pin`) written on fork, if any. */
+	readonly forkPinEntryId?: string;
+	/** True when this worker inherited its parent's Foundation Head, profile, and wire prefix. */
+	readonly inheritedPrefix?: boolean;
 	prompt(text: string): Promise<unknown>;
 	steer(text: string, images?: readonly ImageAttachment[], onAdmitted?: () => void): Promise<boolean>;
 	sendCustomMessage(message: CustomWakeMessage, options: { deliverAs: "aside" }): Promise<boolean>;
@@ -168,6 +208,8 @@ export interface WorkerSession {
 	/** Current-branch entries (live transcript source). */
 	branchEntries(): readonly TranscriptEntry[];
 	setBoardWait(waitId: string, waiting: boolean): void;
+	/** Read-only autobiographical range summary via omp-autobio (v0.2.0+). */
+	summarizeRange?(request: RangeSummaryRequest): Promise<RangeSummaryResult>;
 	/** Explicit swarm kill. Other disposal paths leave the member revivable. */
 	stop(): Promise<void>;
 	dispose(): Promise<void>;
@@ -200,10 +242,28 @@ export class WorkerAutobioError extends Error {
 }
 
 export interface AutobioWorkerOptions {
-	/** Valid omp-autobio profile name (never "main" or "sub"). */
+	/** Valid omp-autobio profile name (never "main" or "sub"); used when not inheriting parent prefix. */
 	profileName: string;
 	/** Absolute path to the worker's core identity profile file (<swarm_dir>/profiles/<name>.md). */
 	profilePath: string;
+	/** Absolute path to the worker's saved Option A prefix snapshot (<swarm_dir>/forks/<name>.json). */
+	forkSnapshotPath?: string;
+	/** True when the worker inherits its parent's Foundation Head, profile (read-only), and prefix. */
+	inheritedPrefix?: boolean;
+	/** Pinned fork identity marker text (`autobio-pin`) appended right after the forked parent history. */
+	forkPinText?: string;
+	/** Short label stored in `autobio-pin` entry details (`fork:<name>`). */
+	forkPinLabel?: string;
+	/** Fork source member name ("coordinator" or worker name). */
+	forkSource?: string;
+	/** Fork source's persisted conversation (session) ID for live registry identity verification. */
+	forkSourceConversationId?: string;
+	/** Fork source's live AgentRegistry id when forking another live worker. */
+	forkSourceAgentId?: string;
+	/** Fork source's saved Option A prefix snapshot path when forking a stopped Option A worker. */
+	forkSourceSnapshotPath?: string;
+	/** Expected pinned fork entry ID persisted in members.json (validated on revival). */
+	expectedForkPinEntryId?: string;
 }
 
 export interface CreateWorkerOptions {
@@ -279,6 +339,8 @@ export interface CoordinatorPort {
 	resolveModel(spec: string): ModelInfo | undefined;
 	hasAuth(model: ModelInfo): boolean;
 	autobioAvailable(): boolean;
+	/** Whether omp-autobio is currently active in the main (coordinator) session. */
+	autobioActive?(): boolean;
 	autobioTransportError(model: ModelInfo | undefined): string | undefined;
 	setModel(model: ModelInfo): Promise<boolean>;
 	setThinkingLevel(effort: string): void;

@@ -33,11 +33,21 @@ function callText(tool: string, args: Record<string, unknown>): string {
 				return `swarm add ${who}${bits ? ` (${bits})` : ""}`;
 			}
 			if (a === "model") return `swarm model ${name || "self"} → ${shortModel(args.model) || ""}${effort ? ` · ${effort}` : ""}`;
+			if (a === "merge") {
+				const bits = [typeof args.budget_tokens === "number" && args.budget_tokens > 0 && `${args.budget_tokens} tok`, args.kill === true && "kill"]
+					.filter(Boolean)
+					.join(" · ");
+				return `swarm merge ${name}${bits ? ` (${bits})` : ""}`;
+			}
+			if (a === "new") {
+				const title = typeof args.title === "string" ? args.title.trim() : "";
+				return `swarm new${title ? ` "${title}"` : ""}${args.abandon === true ? " (abandon)" : ""}`;
+			}
 			if (a === "channel") return `swarm channel ${args.op === "omit" ? "" : args.op ?? ""} ${channel ? `#${channel}` : ""}`;
 			return `swarm ${a}${name ? ` ${name}` : ""}`;
 		}
 		case "post_message": {
-			const text = String(args.text ?? "");
+			const text = typeof args.text === "string" ? args.text : "";
 			const to = text.match(/^\s*(@[#\w-]+)/)?.[1] ?? "";
 			return `post${to ? ` → ${to}` : ""}${channel ? ` · #${channel}` : ""}`;
 		}
@@ -76,6 +86,13 @@ function resultText(tool: string, details: Record<string, unknown> | undefined):
 		case "swarm": {
 			if (Array.isArray(details.added)) return `added ${(details.added as { name: string }[]).map(a => a.name).join(", ") || "nobody"}`;
 			if (Array.isArray(details.killed)) return `killed ${(details.killed as string[]).join(", ")}`;
+			if (typeof details.merged === "string") {
+				const tok = typeof details.summary_tokens === "number" ? ` (${details.summary_tokens} tok)` : "";
+				return `merged ${details.merged}${tok}${details.killed ? " · killed" : ""}`;
+			}
+			if (typeof details.generation === "number" && "archived" in details) {
+				return `swarm #${details.generation}${details.title ? ` · ${details.title}` : ""}`;
+			}
 			if (Array.isArray(details.members)) return `${details.members.length} members · ${details.completion ?? ""}`;
 			if (details.completion) return String(details.completion);
 			return "";

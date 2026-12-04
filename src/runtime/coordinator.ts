@@ -15,6 +15,7 @@ export class CoordinatorBinding implements CoordinatorPort {
 	pendingSelfSwitch: PendingSwitch | undefined;
 	readonly #autobio: {
 		available: (sid: string) => boolean;
+		active: (sid: string) => boolean;
 		transportError: (model: ModelInfo | undefined) => string | undefined;
 	};
 
@@ -22,15 +23,24 @@ export class CoordinatorBinding implements CoordinatorPort {
 		pi: ExtensionAPI,
 		ctx: ExtensionContext,
 		settings: Settings | undefined,
-		autobio: { available: (sid: string) => boolean; transportError: (model: ModelInfo | undefined) => string | undefined } = {
+		autobio: {
+			available: (sid: string) => boolean;
+			active?: (sid: string) => boolean;
+			transportError: (model: ModelInfo | undefined) => string | undefined;
+		} = {
 			available: () => false,
+			active: () => false,
 			transportError: () => undefined,
 		},
 	) {
 		this.pi = pi;
 		this.#ctx = ctx;
 		this.settings = settings;
-		this.#autobio = autobio;
+		this.#autobio = {
+			available: autobio.available,
+			active: autobio.active ?? (() => false),
+			transportError: autobio.transportError,
+		};
 	}
 
 	update(ctx: ExtensionContext, settings: Settings | undefined): void {
@@ -114,6 +124,10 @@ export class CoordinatorBinding implements CoordinatorPort {
 
 	autobioAvailable(): boolean {
 		return this.#autobio.available(this.sessionId);
+	}
+
+	autobioActive(): boolean {
+		return this.#autobio.active(this.sessionId);
 	}
 
 	autobioTransportError(model: ModelInfo | undefined): string | undefined {

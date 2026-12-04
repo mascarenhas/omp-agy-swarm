@@ -21,7 +21,7 @@ import type {
 import { LIMITS, raceTimeout, type SwarmEnv, TIMING } from "../env.ts";
 import { messageText } from "./activity.ts";
 import { acknowledge, handoffPrompt, reconcile, release, settleToolDelivery, wakePendingFor } from "./delivery.ts";
-import { completionCurrent, completionLabel, decide, declareIncomplete, evaluateQuiescence, liveTaskWork, liveWorkReason, owed, recordGateCompletion } from "./gate.ts";
+import { completionCurrent, completionLabel, decide, declareIncomplete, doneMarker, evaluateQuiescence, liveTaskWork, liveWorkReason, owed, recordGateCompletion } from "./gate.ts";
 import { type Member, memberFromRecord, Member as MemberClass, type Op, type OpKind, preferredAgentId, roleDefaultMode } from "./member.ts";
 import { applyCoordinatorSwitch, QuotaCache } from "./models.ts";
 import {
@@ -33,6 +33,7 @@ import {
 	type ModelInfo,
 	type PendingSwitch,
 	type RequestUsage,
+	type RangeSummaryResult,
 	type SpendRefusal,
 	type SessionFactory,
 	type ThinkingCaps,
@@ -43,8 +44,8 @@ import {
 } from "./ports.ts";
 import { compactedReminder, deliveryIdOf, onWorkerEvent } from "./settle.ts";
 import { claim, standsByAtTurnEnd, turnEndModel } from "./waits.ts";
-import { addWorktree, cwdInside, type DisposeResult, discardFreshWorktree, disposeWorkspace, type GitRunner, type PreparedGroup, prepareGroup, verifyWorktree } from "./workspace.ts";
-import { autobioProfileMarkdown, autobioProfileName, directMessageText, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
+import { addWorktree, cwdInside, type DisposeResult, discardFreshWorktree, disposeWorkspace, type GitRunner, type PreparedGroup, prepareGroup, verifyWorktree, workspaceScope } from "./workspace.ts";
+import { autobioProfileMarkdown, autobioProfileName, directMessageText, forkPinMarker, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { describeBase } from "./workspace.ts";
 import { DEFAULT_WORKER_TOOLS, HARD_EXCLUDED_TOOLS, hasKey, NARRATOR_TOOLS } from "../env.ts";
@@ -107,6 +108,12 @@ export interface ReviveSkip {
 	reason: string;
 }
 
+export interface MergeOutcome {
+	member: string;
+	result: RangeSummaryResult;
+	killed?: boolean;
+	workspace?: DisposeResult;
+}
 const MEMBER_TOOLS_BY_ROLE: Record<Role, readonly string[]> = {
 	coordinator: [],
 	worker: ["swarm", "post_message", "read_board", "swarm_wait"],
@@ -123,6 +130,9 @@ function tokenCount(n: number | undefined): number {
 export class SwarmRuntime {
 	readonly sid: string;
 	readonly dir: string;
+	/** Root swarm directory holding `current.json` and archived generations (`dir` for generation 1 or ephemeral). */
+	readonly baseDir: string;
+	readonly generation: number;
 	readonly ephemeral: boolean;
 	readonly store: SwarmStore;
 	readonly board: Board;
@@ -171,13 +181,15 @@ export class SwarmRuntime {
 	#rosterText = "";
 	readonly retained: { name: string; path: string; reason: string; cleanup: string }[] = [];
 
-	private constructor(binding: CoordinatorPort, deps: RuntimeDeps, store: SwarmStore, ephemeral: boolean) {
+	private constructor(binding: CoordinatorPort, deps: RuntimeDeps, store: SwarmStore, ephemeral: boolean, generation: number, baseDir: string) {
 		this.binding = binding;
 		this.deps = deps;
 		this.env = deps.env;
 		this.sid = binding.sessionId;
 		this.store = store;
 		this.dir = store.dir;
+		this.baseDir = baseDir;
+		this.generation = generation;
 		this.ephemeral = ephemeral;
 		this.board = new Board({ boardMembers: () => this.#boardMembers() });
 		this.factory = deps.makeFactory(this.sid);
@@ -194,9 +206,21 @@ export class SwarmRuntime {
 	}
 
 	/** Opens (creating or loading) the swarm of the binding's session in `dir`. Throws LeaseError/CorruptBoardError. */
-	static open(binding: CoordinatorPort, deps: RuntimeDeps, dir: string, ephemeral: boolean): SwarmRuntime {
-		const { store, loaded } = SwarmStore.open(dir, binding.sessionId, deps.storeOptions);
-		const rt = new SwarmRuntime(binding, deps, store, ephemeral);
+	static open(
+		binding: CoordinatorPort,
+		deps: RuntimeDeps,
+		dir: string,
+		ephemeral: boolean,
+		generation = 1,
+		baseDir = dir,
+		openOpts?: { skipBaseLease?: boolean },
+	): SwarmRuntime {
+		const { store, loaded } = SwarmStore.open(dir, binding.sessionId, {
+			...deps.storeOptions,
+			baseDir,
+			skipBaseLease: openOpts?.skipBaseLease,
+		});
+		const rt = new SwarmRuntime(binding, deps, store, ephemeral, generation, baseDir);
 		try {
 			rt.#load(loaded);
 		} catch (err) {
@@ -376,7 +400,14 @@ export class SwarmRuntime {
 	flushStructural(): void {
 		clearTimeout(this.#flushTimer);
 		this.#flushTimer = undefined;
-		this.#writeRoster(true);
+		this.#writeRoster(true, undefined, false);
+	}
+
+	/** Throwing durable checkpoint used before atomic rotation pointer publication. */
+	flushStructuralStrict(): void {
+		clearTimeout(this.#flushTimer);
+		this.#flushTimer = undefined;
+		this.#writeRoster(true, undefined, true);
 	}
 
 	/** Coalesced checkpoint for cursor/state changes (≤ 250 ms lag; a lagging cursor only replays). */
@@ -384,20 +415,20 @@ export class SwarmRuntime {
 		if (this.#flushTimer || this.closing) return;
 		this.#flushTimer = setTimeout(() => {
 			this.#flushTimer = undefined;
-			this.#writeRoster(false);
+			this.#writeRoster(false, undefined, false);
 		}, TIMING.flushDebounceMs);
 	}
 
-	#writeRoster(structural: boolean, snapshot?: RosterFile): void {
+	#writeRoster(structural: boolean, snapshot?: RosterFile, throwOnError = false): void {
 		try {
 			const snap = snapshot ?? this.rosterSnapshot();
 			this.store.writeRoster(snap, structural);
 			this.#rosterText = JSON.stringify(snap, null, 1);
 		} catch (err) {
 			this.log(`omp-agy-swarm: roster checkpoint failed: ${(err as Error).message}`);
+			if (throwOnError) throw err;
 		}
 	}
-
 	/** The last flushed roster text (web Raw tab; never re-serialized per poll). */
 	get rosterText(): string {
 		return this.#rosterText;
@@ -604,7 +635,9 @@ export class SwarmRuntime {
 			m.op.cancelled = true;
 			m.op.abort.abort();
 		}
-		const gen = kind === "switch" ? m.gen : ++m.gen;
+		// Session-preserving operations (switch, merge) must NOT mint a new generation;
+		// incrementing m.gen would invalidate the live worker's tools, event subscription, and host hooks.
+		const gen = kind === "switch" || kind === "merge" ? m.gen : ++m.gen;
 		const op: Op = { kind, gen, cancelled: false, abort: new AbortController() };
 		m.op = op;
 		this.keepAlive();
@@ -970,7 +1003,7 @@ export class SwarmRuntime {
 		const prepare = (): Promise<PreparedGroup> => {
 			if (!prepared) {
 				const mode = group.workspace === "share" ? "share" : "branch";
-				prepared = prepareGroup(this.deps.git, mode, this.callerCwd(caller), this.dir, this.sid, this.env.shareMaxMb, groupAbort.signal);
+				prepared = prepareGroup(this.deps.git, mode, this.callerCwd(caller), this.baseDir, workspaceScope(this.sid, this.generation), this.env.shareMaxMb, groupAbort.signal);
 				prepared.then(g => outcome.notes.push(...g.notes)).catch(() => {});
 			}
 			return prepared;
@@ -1006,6 +1039,7 @@ export class SwarmRuntime {
 		let ws: WorkspaceRecord | undefined;
 		let session: WorkerSession | undefined;
 		let createdProfilePath: string | undefined;
+		let createdForkSnapshotPath: string | undefined;
 		const check = (): void => {
 			if (!this.opValid(m, op)) throw new OpCancelled();
 		};
@@ -1015,7 +1049,7 @@ export class SwarmRuntime {
 			else {
 				const g = await prepare();
 				check();
-				const r = await addWorktree(this.deps.git, g, this.dir, this.sid, m.name, op.abort.signal);
+				const r = await addWorktree(this.deps.git, g, this.dir, workspaceScope(this.sid, this.generation), m.name, op.abort.signal);
 				ws = r.ws;
 				// Recorded before the next check: a kill that cancelled us disposes this worktree.
 				m.workspace = ws;
@@ -1025,22 +1059,56 @@ export class SwarmRuntime {
 			m.workspace = ws;
 			const model = group.model;
 			const toolNames = this.toolNamesFor(m.role);
+			const forkSourceMember = group.fork && group.fork.source !== "coordinator" ? this.members.get(group.fork.source) : undefined;
+			const inheritedPrefix =
+				m.autobio && !!group.fork
+					? group.fork.source === "coordinator"
+						? this.binding.autobioActive?.() === true
+						: forkSourceMember?.autobio === true
+					: false;
+			m.inheritedPrefix = inheritedPrefix;
 			const contract = this.#appendPrompt(m, ws, model);
 			let autobio: CreateWorkerOptions["autobio"];
 			if (m.autobio) {
-				const profilesDir = join(this.dir, "profiles");
-				mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
-				if (!lstatSync(profilesDir).isDirectory()) {
-					throw new WorkerAutobioError(`autobio profiles directory is not a regular directory: ${profilesDir}`);
-				}
 				const profilePath = this.#autobioProfilePath(m.name);
-				writeFileSync(
+				if (!inheritedPrefix) {
+					const profilesDir = join(this.dir, "profiles");
+					mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
+					if (!lstatSync(profilesDir).isDirectory()) {
+						throw new WorkerAutobioError(`autobio profiles directory is not a regular directory: ${profilesDir}`);
+					}
+					writeFileSync(
+						profilePath,
+						autobioProfileMarkdown({ name: m.name, addedBy: m.addedBy, brief: m.brief, task: m.task || undefined }),
+						{ flag: "wx", mode: 0o600 },
+					);
+					createdProfilePath = profilePath;
+				}
+				const forkSnapshotPath = inheritedPrefix ? this.#forkSnapshotPath(m.name) : undefined;
+				if (forkSnapshotPath) createdForkSnapshotPath = forkSnapshotPath;
+				autobio = {
+					profileName: autobioProfileName(m.name),
 					profilePath,
-					autobioProfileMarkdown({ name: m.name, addedBy: m.addedBy, brief: m.brief, task: m.task || undefined }),
-					{ flag: "wx", mode: 0o600 },
-				);
-				createdProfilePath = profilePath;
-				autobio = { profileName: autobioProfileName(m.name), profilePath };
+					...(inheritedPrefix ? { inheritedPrefix: true, forkSnapshotPath } : {}),
+					...(group.fork
+						? {
+								forkSource: group.fork.source,
+								forkSourceConversationId: group.fork.source === "coordinator" ? this.sid : forkSourceMember?.conversationId,
+								forkSourceAgentId: forkSourceMember?.session?.agentId ?? forkSourceMember?.agentId,
+								forkSourceSnapshotPath: forkSourceMember?.inheritedPrefix ? this.#forkSnapshotPath(forkSourceMember.name) : undefined,
+								forkPinLabel: `fork:${m.name}`,
+								forkPinText: forkPinMarker({
+									name: m.name,
+									addedBy: m.addedBy,
+									forkSource: group.fork.source,
+									contract,
+									brief: m.brief,
+									task: m.task || undefined,
+									inheritedPrefix,
+								}),
+							}
+						: {}),
+				};
 			}
 			session = await this.factory.create({
 				name: m.name,
@@ -1080,7 +1148,7 @@ export class SwarmRuntime {
 				void p.then(fn, fn);
 			};
 			const discardCreatedProfile = (force = false): void => {
-				// Remove an exclusively created profile unless the roster still retains a revivable member for it.
+				// Remove created profile / fork snapshot files unless the roster still retains a revivable member for them.
 				const revivable =
 					!force &&
 					this.members.get(m.name) === m &&
@@ -1093,6 +1161,12 @@ export class SwarmRuntime {
 						rmSync(createdProfilePath, { force: true });
 					} catch {}
 					createdProfilePath = undefined;
+				}
+				if (createdForkSnapshotPath && !revivable) {
+					try {
+						rmSync(createdForkSnapshotPath, { force: true });
+					} catch {}
+					createdForkSnapshotPath = undefined;
 				}
 			};
 			if (err instanceof WorkerStartupUnstopped) op.disposal = err.disposal;
@@ -1166,6 +1240,10 @@ export class SwarmRuntime {
 		return join(this.dir, "profiles", `${name}.md`);
 	}
 
+	#forkSnapshotPath(name: string): string {
+		return join(this.dir, "forks", `${name}.json`);
+	}
+
 	#appendPrompt(m: Member, ws: WorkspaceRecord, model: ModelInfo | undefined): string {
 		const contract = workerContract({
 			name: m.name,
@@ -1177,6 +1255,7 @@ export class SwarmRuntime {
 			backgroundJobs: m.role === "worker",
 			turnEndStandby: m.autobio || turnEndModel(model),
 			autobio: m.autobio,
+			inheritedPrefix: m.inheritedPrefix,
 		});
 		if (m.role !== "narrator" && m.role !== "monitor") return contract;
 		let body = "";
@@ -1191,6 +1270,8 @@ export class SwarmRuntime {
 		m.session = session;
 		m.conversationId = session.sessionId;
 		m.sessionFile = session.sessionFile ? basename(session.sessionFile) : null;
+		if (session.forkPinEntryId) m.forkPinEntryId = session.forkPinEntryId;
+		if (session.inheritedPrefix !== undefined) m.inheritedPrefix = session.inheritedPrefix;
 		m.model = modelKey(session.model) || m.model;
 		m.effort = session.thinkingLevel ?? "";
 		m.expectedModel = m.model;
@@ -1322,7 +1403,7 @@ export class SwarmRuntime {
 
 	async #disposeWs(m: Member, opts: { discardIgnored: boolean; keepWorkspace: boolean }): Promise<DisposeResult | null> {
 		const res = await disposeWorkspace(this.deps.git, m.workspace, {
-			sid: this.sid,
+			sid: workspaceScope(this.sid, this.generation),
 			name: m.name,
 			discardIgnored: opts.discardIgnored,
 			keepWorkspace: opts.keepWorkspace,
@@ -1424,7 +1505,19 @@ export class SwarmRuntime {
 				appendSystemPrompt: this.#appendPrompt(m, m.workspace, model),
 				mode: { kind: "revive", file, conversationId: m.conversationId },
 				enableLsp: m.role === "worker",
-				autobio: m.autobio ? { profileName: autobioProfileName(m.name), profilePath: this.#autobioProfilePath(m.name) } : undefined,
+				autobio: m.autobio
+					? {
+							profileName: autobioProfileName(m.name),
+							profilePath: this.#autobioProfilePath(m.name),
+							...(m.inheritedPrefix
+								? {
+										inheritedPrefix: true,
+										forkSnapshotPath: this.#forkSnapshotPath(m.name),
+										...(m.forkPinEntryId ? { expectedForkPinEntryId: m.forkPinEntryId } : {}),
+									}
+								: {}),
+						}
+					: undefined,
 			});
 		} catch (err) {
 			if (err instanceof WorkerStartupUnstopped) {
@@ -1461,6 +1554,104 @@ export class SwarmRuntime {
 	}
 
 	// -------------------------------------------------------------------------
+	// merge (read-only autobiographical range summarization via omp-autobio v0.2.0+)
+	// -------------------------------------------------------------------------
+
+	async merge(
+		m: Member,
+		opts: {
+			budgetTokens: number;
+			focus?: string;
+			kill: boolean;
+			discardIgnored: boolean;
+			keepWorkspace: boolean;
+			signal?: AbortSignal;
+		},
+	): Promise<MergeOutcome | { error: string }> {
+		if (this.closing) return { error: "the swarm is shutting down" };
+		if (this.finishing) return { error: "finish is in progress" };
+		if (m.role !== "worker") return { error: `only workers can be merged (${m.name} is ${m.role})` };
+		if (m.killed) return { error: `${m.name} is killed` };
+		if (!m.autobio) return { error: `${m.name} does not have omp-autobio enabled; merge requires an autobio worker` };
+		if (this.spendExceeded()) return { error: `the swarm's spend ceiling ($${this.env.maxCostUsd}) was reached` };
+		if (m.phase === "stopped" || !m.session) return { error: `${m.name} is stopped; revive it before merging` };
+		if (m.op) return { error: `${m.name} is busy (${m.op.kind}); wait until it is idle before merging` };
+		if (
+			m.delivery ||
+			m.pendingSteers > 0 ||
+			(m.phase !== "idle" && m.phase !== "parked") ||
+			m.hostWorking ||
+			m.session.isStreaming ||
+			m.session.hasPendingSteering ||
+			m.session.hasBackgroundWork
+		) {
+			return { error: `${m.name} is still working; wait until it is idle before merging` };
+		}
+		const summarizeRange = m.session.summarizeRange?.bind(m.session);
+		if (!summarizeRange) {
+			return { error: `${m.name}'s session does not support autobiographical range summarization (requires omp-autobio >= 0.2.0)` };
+		}
+		if (opts.signal?.aborted) return { error: "aborted" };
+		const op = this.beginOp(m, "merge");
+		const onAbort = () => {
+			op.abort.abort();
+		};
+		opts.signal?.addEventListener("abort", onAbort, { once: true });
+		this.changed();
+		let result: RangeSummaryResult;
+		let opStillValid = false;
+		let willKill = false;
+		try {
+			result = await summarizeRange({
+				fromEntryId: m.forkPinEntryId || undefined,
+				budgetTokens: opts.budgetTokens,
+				focus: opts.focus,
+				personaName: m.name,
+				signal: op.abort.signal,
+			});
+			opStillValid = this.opValid(m, op);
+			willKill =
+				opts.kill &&
+				opStillValid &&
+				!opts.signal?.aborted &&
+				result.status === "ok" &&
+				typeof result.summary === "string" &&
+				result.summary.trim().length > 0;
+		} catch (err) {
+			return { error: err instanceof Error ? err.message : String(err) };
+		} finally {
+			opts.signal?.removeEventListener("abort", onAbort);
+			if (m.op === op) {
+				m.op = undefined;
+				this.changed();
+			}
+			if (!this.closing) {
+				this.flushStructural();
+				this.writeMetrics();
+			}
+			// Always reconcile queued posts whenever the worker survives (including thrown errors with kill:true!).
+			if (!this.closing && !m.killed && m.session && !willKill) {
+				reconcile(this, m);
+			}
+		}
+		if (!opStillValid || opts.signal?.aborted) {
+			return { error: this.closing ? "the swarm is shutting down" : m.killed ? `${m.name} was killed during merge` : opts.signal?.aborted ? "aborted" : "merge was cancelled" };
+		}
+		if (result.status === "empty") {
+			return { member: m.name, result };
+		}
+		if (result.status !== "ok") {
+			return { error: result.reason ?? `merge failed (${result.status})` };
+		}
+		if (opts.kill) {
+			if (typeof result.summary !== "string" || !result.summary.trim()) {
+				return { error: "merge returned an empty summary; worker was not killed" };
+			}
+			const ws = await this.kill(m, { discardIgnored: opts.discardIgnored, keepWorkspace: opts.keepWorkspace });
+			return { member: m.name, result, killed: true, workspace: ws ?? undefined };
+		}
+		return { member: m.name, result };
+	}
 	// finish (§7.2 with SW-03 and SW-14)
 	// -------------------------------------------------------------------------
 
@@ -1495,7 +1686,7 @@ export class SwarmRuntime {
 				const asyncWork = m.awaiting || !!session?.hasBackgroundWork;
 				const pendingSteer = m.pendingSteers > 0 || !!session?.hasPendingSteering;
 				let was: string;
-				if (m.op) was = m.op.kind === "start" ? "starting" : m.op.kind === "revive" ? "reviving" : "switching";
+				if (m.op) was = m.op.kind === "start" ? "starting" : m.op.kind === "revive" ? "reviving" : m.op.kind === "merge" ? "merging" : "switching";
 				else if (m.phase === "stopped") was = "stopped";
 				else if (m.phase === "parked") was = m.waiter?.deadline !== undefined ? "waiting with a timeout" : asyncWork ? "in swarm_wait with background work" : pendingSteer ? "pending direct message" : "";
 				else if (asyncWork) was = m.hostWorking || m.phase === "working" ? "working with pending background work" : "waiting on background work";
@@ -1799,6 +1990,8 @@ export class SwarmRuntime {
 		if (m.stats.cost) row.cost = Number(m.stats.cost.toFixed(6));
 		if (m.workspace.state === "retained") row.workspace_retained = m.workspace.retained_reason;
 		if (m.autobio) row.autobio = true;
+		if (m.inheritedPrefix) row.inherited_prefix = true;
+		if (m.forkPinEntryId) row.fork_pin_entry_id = m.forkPinEntryId;
 		return row;
 	}
 
@@ -1825,8 +2018,18 @@ export class SwarmRuntime {
 
 	async shutdown(): Promise<void> {
 		if (this.closing) return;
-		if (!this.outcome && (this.#rootShutdownHadLiveWork || liveTaskWork(this).length)) {
-			this.outcome = { value: "aborted", reason: "shutdown with live work", at: new Date().toISOString(), terminal: true };
+		if (!this.outcome) {
+			if (this.#rootShutdownHadLiveWork || liveTaskWork(this).length) {
+				this.outcome = { value: "aborted", reason: "shutdown with live work", at: new Date().toISOString(), terminal: true };
+			} else if (completionCurrent(this)) {
+				const done = doneMarker(this);
+				this.outcome = {
+					value: done?.abandoned ? "complete_with_abandonment" : "complete",
+					reason: "completion accepted",
+					at: new Date().toISOString(),
+					terminal: true,
+				};
+			}
 		}
 		this.closing = true;
 		this.factory.setPrintWake(false);

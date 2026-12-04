@@ -217,11 +217,10 @@ export async function switchMember(
 		rt.changed();
 		return { kind: "switched", entry: entry(resumed) };
 	}
-
+	if (target.op) return { kind: "error", error: `${target.name} is ${target.detail}; try again when it is waiting` };
 	if (target.phase !== "parked" && (target.phase !== "idle" || target.hostWorking))
 		return { kind: "error", error: `\`${target.name}\` is working; switch it when it is waiting` };
 	if (!rt.binding.hasAuth(model)) return { kind: "error", error: `no credentials are configured for ${targetKey}` };
-
 	const op = rt.beginOp(target, "switch");
 	let prior: { mode: string; remaining: number } | undefined;
 	if (target.phase === "parked" && target.waiter) {

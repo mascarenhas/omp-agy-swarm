@@ -15,6 +15,7 @@ import type {
 	TranscriptEntry,
 	UsageSource,
 } from "../../src/runtime/ports.ts";
+import { SwarmRegistry } from "../../src/runtime/registry.ts";
 import { type RuntimeDeps, SwarmRuntime } from "../../src/runtime/runtime.ts";
 import { defaultGit } from "../../src/runtime/workspace.ts";
 import { makeMemberTools } from "../../src/tools/member-tools.ts";
@@ -84,6 +85,7 @@ export class FakeBinding implements CoordinatorPort {
 	/** Called for each wake sent to the interactive coordinator. */
 	onWake: ((m: CustomWakeMessage) => void) | undefined;
 	autobio = false;
+	autobioIsActive = false;
 
 	constructor(sid: string, mode: "tui" | "rpc" | "print" | "json", cwd: string) {
 		this.sessionId = sid;
@@ -117,6 +119,9 @@ export class FakeBinding implements CoordinatorPort {
 	}
 	autobioAvailable(): boolean {
 		return this.autobio;
+	}
+	autobioActive(): boolean {
+		return this.autobio && this.autobioIsActive;
 	}
 	autobioTransportError(model: ModelInfo | undefined): string | undefined {
 		if (!model) return undefined;
@@ -172,6 +177,7 @@ export class Harness {
 	readonly binding: FakeBinding;
 	readonly factory: ScriptedFactory;
 	readonly deps: RuntimeDeps;
+	readonly registry = new SwarmRegistry();
 	readonly logs: string[] = [];
 	rt: SwarmRuntime;
 	readonly schemas = buildSchemas(zod as unknown as Zod);
@@ -195,13 +201,23 @@ export class Harness {
 			git: defaultGit,
 			log: l => this.logs.push(l),
 		};
-		this.rt = SwarmRuntime.open(this.binding, this.deps, this.dir, false);
+		const opened = this.registry.ensure(this.binding, this.deps);
+		if ("error" in opened) throw new Error(opened.error);
+		this.rt = opened;
 	}
 
-	/** Re-opens the same swarm dir as a new process would (after shutdown or a simulated crash). */
+	/** Re-opens the active swarm dir as a new process would (after shutdown or a simulated crash). */
 	reopen(): SwarmRuntime {
 		this.factory.sessions.clear();
-		this.rt = SwarmRuntime.open(this.binding, this.deps, this.dir, false);
+		const reg = new SwarmRegistry();
+		const attached = reg.attach(this.binding, this.deps);
+		if (!attached) {
+			const created = reg.ensure(this.binding, this.deps);
+			if ("error" in created) throw new Error(created.error);
+			this.rt = created;
+		} else {
+			this.rt = attached;
+		}
 		return this.rt;
 	}
 
@@ -210,6 +226,11 @@ export class Harness {
 			rt: this.rt,
 			caller: this.rt.coordinator,
 			ensure: () => this.rt,
+			rotate: async opts => {
+				const out = await this.registry.rotate(this.binding, this.deps, opts);
+				if (!("error" in out)) this.rt = out.rt;
+				return out;
+			},
 			env: this.deps.env,
 			binding: this.binding,
 			caps: fakeCaps,
@@ -219,7 +240,6 @@ export class Harness {
 			isWorker: false,
 		};
 	}
-
 	/** A coordinator tool call with the host's receipts (message_end before, tool_execution_end after). */
 	async call(tool: "swarm" | "post_message" | "read_board" | "swarm_wait", params: Record<string, unknown>, opts: { signal?: AbortSignal; batch?: string[]; id?: string } = {}): Promise<ToolResult> {
 		const id = opts.id ?? `ccall_${++callSeq}`;

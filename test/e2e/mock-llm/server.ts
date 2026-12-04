@@ -3,8 +3,8 @@
 // whose `times` budget is not used up) answers; otherwise the model's default, else "OK".
 // Every request is logged with its model, reasoning_effort, tool names and message roles.
 
+import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
-
 export interface ToolCallSpec {
 	name: string;
 	args?: Record<string, unknown>;
@@ -44,12 +44,14 @@ export interface LoggedRequest {
 	reasoning_effort: unknown;
 	hasReasoningField: boolean;
 	tools: string[];
+	toolsDigest?: string;
+	systemDigest?: string;
+	promptCacheKey?: string;
 	roles: string[];
 	last: string;
 	rule: number;
 	messages: number;
 }
-
 interface ChatMessage {
 	role: string;
 	content?: unknown;
@@ -132,20 +134,26 @@ export class MockLlm {
 			messages?: ChatMessage[];
 			tools?: { function?: { name?: string } }[];
 			reasoning_effort?: unknown;
+			prompt_cache_key?: string;
 			stream?: boolean;
 		};
 		const model = body.model;
 		const messages = body.messages ?? [];
 		// Composer predictions and title generation also hit the model: answer them plainly.
 		const sys = contentText(messages[0]?.content);
-		const isAux = !body.tools?.length && messages.length <= 3 && /predict|title|summar/i.test(sys);
+		const isAux = !body.tools?.length && messages.length <= 3 && /predict|title|summar/i.test(sys) && !/autobiographical|first-person memory/i.test(sys);
 		const { reply, rule } = isAux ? { reply: { text: "ok" } as Reply, rule: -3 } : this.#pick(model, messages);
+		const sysMsgs = messages.filter(m => m.role === "system" || m.role === "developer");
+		const sha = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 16);
 		const entry: LoggedRequest = {
 			n: ++this.#n,
 			model,
 			reasoning_effort: body.reasoning_effort,
 			hasReasoningField: "reasoning_effort" in body,
 			tools: (body.tools ?? []).map(t => t.function?.name ?? "").filter(Boolean),
+			toolsDigest: sha(body.tools ?? []),
+			systemDigest: sha(sysMsgs),
+			...(typeof body.prompt_cache_key === "string" ? { promptCacheKey: body.prompt_cache_key } : {}),
 			roles: messages.map(m => m.role),
 			last: render(messages[messages.length - 1]).slice(0, 400),
 			rule,

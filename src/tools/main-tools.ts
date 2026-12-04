@@ -6,6 +6,7 @@ import type { AgentSession, ExtensionContext, ToolDefinition } from "@oh-my-pi/p
 import type { SwarmEnv } from "../env.ts";
 import type { CoordinatorBinding } from "../runtime/coordinator.ts";
 import type { ThinkingCaps } from "../runtime/ports.ts";
+import type { RotateOutcome } from "../runtime/registry.ts";
 import type { SwarmRuntime } from "../runtime/runtime.ts";
 import {
 	earlierBoardOrEffect,
@@ -45,24 +46,32 @@ export interface MainToolHost {
 	boundCwd(): string | undefined;
 	runtime(sid: string): SwarmRuntime | undefined;
 	ensure(binding: CoordinatorBinding): SwarmRuntime | { error: string };
+	rotate?(binding: CoordinatorBinding, opts: { title?: string; abandon: boolean }): Promise<RotateOutcome | { error: string }>;
 	refusal(sid: string): string | undefined;
 }
 
-const EXEC_ACTIONS: Readonly<Record<string, true>> = { add: true, revive: true, kill: true, finish: true };
+const EXEC_ACTIONS: Readonly<Record<string, true>> = { add: true, revive: true, kill: true, new: true, finish: true };
 const READ_ACTIONS: Readonly<Record<string, true>> = { status: true, models: true };
 
 export function swarmApproval(cwd: () => string) {
 	return (args: unknown): "read" | "write" | { tier: "exec"; reason: string } => {
-		const a = args && typeof args === "object" ? (args as { action?: unknown; op?: unknown }) : {};
+		const a = args && typeof args === "object" ? (args as { action?: unknown; op?: unknown; kill?: unknown }) : {};
 		const action = typeof a.action === "string" ? a.action : "";
 		if (Object.hasOwn(READ_ACTIONS, action) || (action === "channel" && a.op === "list")) return "read";
+		if (action === "merge") {
+			return a.kill === true
+				? { tier: "exec", reason: "summarizes a worker and permanently kills it (may remove its git worktree)" }
+				: "write";
+		}
 		if (Object.hasOwn(EXEC_ACTIONS, action)) {
 			const reason =
 				action === "add" || action === "revive"
 					? `starts unattended agents that run with all their tools auto-approved in ${cwd()}`
 					: action === "kill"
 						? "stops a member permanently and may remove its git worktree"
-						: "ends the swarm's work and may cancel running members";
+						: action === "new"
+							? "archives the current swarm and starts a fresh empty board and roster"
+							: "ends the swarm's work and may cancel running members";
 			return { tier: "exec", reason };
 		}
 		return "write";
@@ -101,6 +110,7 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 			rt: rt ?? null,
 			caller: rt?.coordinator ?? null,
 			ensure: () => host.ensure(binding),
+			rotate: host.rotate ? opts => host.rotate!(binding, opts) : undefined,
 			env: host.env,
 			binding,
 			caps: host.caps,
