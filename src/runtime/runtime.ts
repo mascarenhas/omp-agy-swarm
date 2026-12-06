@@ -93,7 +93,22 @@ export interface AddGroup {
 	effort: string | undefined;
 	workspace: WorkspaceMode;
 	channels: string[] | undefined;
-	fork?: { source: string; file: string };
+	fork?: {
+		source: string;
+		file: string;
+		/** Verified canonical source transcript path (written to child header `parentSession`). */
+		canonicalFile?: string;
+		archived?: {
+			generation: number;
+			dir: string;
+			memberName: string;
+			autobio: boolean;
+			inheritedPrefix: boolean;
+			conversationId: string;
+			forkPinEntryId?: string;
+			snapshotPath?: string;
+		};
+	};
 	autobio?: boolean;
 }
 
@@ -1069,13 +1084,15 @@ export class SwarmRuntime {
 			m.workspace = ws;
 			const model = group.model;
 			const toolNames = this.toolNamesFor(m.role);
-			const forkSourceMember = group.fork && group.fork.source !== "coordinator" ? this.members.get(group.fork.source) : undefined;
-			const inheritedPrefix =
-				m.autobio && !!group.fork
-					? group.fork.source === "coordinator"
-						? this.binding.autobioActive?.() === true
-						: forkSourceMember?.autobio === true
-					: false;
+			const forkSourceMember =
+				group.fork && group.fork.source !== "coordinator" && !group.fork.archived
+					? this.members.get(group.fork.source)
+					: undefined;
+			const sourceAutobio =
+				group.fork?.source === "coordinator"
+					? this.binding.autobioActive?.() === true
+					: (forkSourceMember?.autobio ?? group.fork?.archived?.autobio ?? false);
+			const inheritedPrefix = m.autobio && !!group.fork ? sourceAutobio : false;
 			m.inheritedPrefix = inheritedPrefix;
 			const contract = this.#appendPrompt(m, ws, model);
 			let autobio: CreateWorkerOptions["autobio"];
@@ -1103,10 +1120,16 @@ export class SwarmRuntime {
 					...(group.fork
 						? {
 								forkSource: group.fork.source,
-								forkSourceConversationId: group.fork.source === "coordinator" ? this.sid : forkSourceMember?.conversationId,
-								forkSourceAgentId: forkSourceMember?.session?.agentId ?? forkSourceMember?.agentId,
-								forkSourceSnapshotPath: forkSourceMember?.inheritedPrefix ? this.#forkSnapshotPath(forkSourceMember.name) : undefined,
-								forkPinLabel: `fork:${m.name}`,
+								forkSourceConversationId:
+									group.fork.source === "coordinator"
+										? this.sid
+										: (forkSourceMember?.conversationId ?? group.fork.archived?.conversationId),
+								forkSourceAgentId: forkSourceMember ? (forkSourceMember.session?.agentId ?? forkSourceMember.agentId) : undefined,
+								forkSourceMemberName: forkSourceMember?.name ?? group.fork.archived?.memberName,
+								forkSourcePinEntryId: forkSourceMember?.forkPinEntryId ?? group.fork.archived?.forkPinEntryId,
+								forkSourceSnapshotPath: forkSourceMember?.inheritedPrefix
+									? this.#forkSnapshotPath(forkSourceMember.name)
+									: group.fork.archived?.snapshotPath,
 								forkPinText: forkPinMarker({
 									name: m.name,
 									addedBy: m.addedBy,
@@ -1138,7 +1161,18 @@ export class SwarmRuntime {
 				toolNames,
 				customTools: this.deps.makeMemberTools(this, m, op.gen),
 				appendSystemPrompt: contract,
-				mode: group.fork ? { kind: "fork", sourceFile: group.fork.file } : { kind: "new" },
+				mode: group.fork
+					? {
+							kind: "fork",
+							sourceFile: group.fork.file,
+							...(group.fork.canonicalFile ? { canonicalSourceFile: group.fork.canonicalFile } : {}),
+							...(group.fork.archived?.conversationId
+								? { expectedSourceConversationId: group.fork.archived.conversationId }
+								: forkSourceMember?.conversationId
+									? { expectedSourceConversationId: forkSourceMember.conversationId }
+									: {}),
+						}
+					: { kind: "new" },
 				enableLsp: m.role === "worker",
 				autobio,
 			});

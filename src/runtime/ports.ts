@@ -218,7 +218,7 @@ export interface WorkerSession {
 export type SessionMode =
 	| { kind: "new" }
 	| { kind: "revive"; file: string; conversationId: string }
-	| { kind: "fork"; sourceFile: string };
+	| { kind: "fork"; sourceFile: string; canonicalSourceFile?: string; expectedSourceConversationId?: string };
 
 export interface WorkerIdentity {
 	agentId: string;
@@ -262,6 +262,10 @@ export interface AutobioWorkerOptions {
 	forkSourceAgentId?: string;
 	/** Fork source's saved Option A prefix snapshot path when forking a stopped Option A worker. */
 	forkSourceSnapshotPath?: string;
+	/** Fork source member name (for verifying Option A cold-fork snapshot pin ownership). */
+	forkSourceMemberName?: string;
+	/** Fork source pinned fork entry ID recorded in roster (for verifying Option A cold-fork snapshot). */
+	forkSourcePinEntryId?: string;
 	/** Expected pinned fork entry ID persisted in members.json (validated on revival). */
 	expectedForkPinEntryId?: string;
 }

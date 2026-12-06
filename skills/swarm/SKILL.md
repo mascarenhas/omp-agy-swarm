@@ -121,11 +121,19 @@ supported transport — not server-side sessions like `antigravity-cli`).
   `2000`, `100..32000`) directly in the tool result. `merge` is read-only and
   non-destructive by default (pass `kill: true` only if you want to terminate
   the worker after a successful summary).
-- **Starting a fresh swarm (`swarm{action:"new"}`).** In a long-lived session
+- **Starting a fresh swarm (`swarm{action:"new"}`) & cross-generation forking.** In a long-lived session
   (especially under `omp-autobio`), call `swarm{action:"new", title?, abandon?}`
   after finishing (or with `abandon: true`) to archive the current swarm in
   place — preserving all transcripts, logs, and worktrees — and open a clean
   board, empty roster, and new generation so names can be reused cleanly.
+  Coordinators can carry forward a specialist from an archived generation (including
+  generations from prior sessions before `/autobio roll` or `/fork`, discovered via
+  `parentSession` lineage and listed under `archived_generations` in `swarm{action:"status"}`)
+  by passing `fork: "prev/<name>"` (most recent archived generation), `fork: "g<N>/<name>"`
+  (specific generation), or `fork: "<session_id>:g<N>/<name>"` (when multiple sessions
+  share a generation number) on `add`. Combining with `autobio: true` preserves the archived
+  worker's compiled memories, read-only Core Identity Profile, archive chain, and (when its
+  saved prefix snapshot matches the target model and pin) Option A wire-prefix cache.
 - The worker's first conversation message simply refers to its Core Identity
   Profile (or pinned fork identity marker) and board `#seq` instead of repeating
   the brief, so no part of turn 1 is locked in the Head during later folds.

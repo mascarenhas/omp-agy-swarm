@@ -1,9 +1,18 @@
 // Process-global map: coordinator session id → SwarmRuntime (one runtime per sid, §3.1).
 
-import { rmSync } from "node:fs";
-import { join } from "node:path";
-import { LeaseError } from "../board/lock.ts";
-import { commitCurrentPointer, CorruptBoardError, hasRoster, peekActiveSwarmDir, prepareRotationDir, resolveSwarmDir } from "../board/store.ts";
+import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { highestAncestorGeneration, resolveOwnSwarmBase } from "../board/archive.ts";
+import { acquireLease, type Lease, LeaseError } from "../board/lock.ts";
+import {
+	commitCurrentPointer,
+	CorruptBoardError,
+	hasRoster,
+	peekActiveSwarmDir,
+	prepareInitialGenerationDir,
+	prepareRotationDir,
+	readCurrentPointer,
+	resolveSwarmDir,
+} from "../board/store.ts";
 import type { AbandonedItem } from "../board/types.ts";
 import { completionCurrent, completionLabel, liveTaskWork, liveWorkReason, owed } from "./gate.ts";
 import type { CoordinatorPort } from "./ports.ts";
@@ -57,6 +66,26 @@ export class SwarmRegistry {
 		return () => this.#droppedListeners.delete(cb);
 	}
 
+	#notifyCreated(rt: SwarmRuntime, log?: (line: string) => void): void {
+		for (const cb of this.#createdListeners) {
+			try {
+				cb(rt);
+			} catch (err) {
+				log?.(`omp-agy-swarm: onCreated listener error: ${(err as Error).message}`);
+			}
+		}
+	}
+
+	#notifyDropped(rt: SwarmRuntime, log?: (line: string) => void): void {
+		for (const cb of this.#droppedListeners) {
+			try {
+				cb(rt);
+			} catch (err) {
+				log?.(`omp-agy-swarm: onDropped listener error: ${(err as Error).message}`);
+			}
+		}
+	}
+
 	#open(
 		binding: CoordinatorPort,
 		deps: RuntimeDeps,
@@ -66,20 +95,21 @@ export class SwarmRegistry {
 		baseDir: string,
 		openOpts?: { skipBaseLease?: boolean; register?: boolean },
 	): SwarmRuntime | { error: string } {
+		let rt: SwarmRuntime;
 		try {
-			const rt = SwarmRuntime.open(binding, deps, dir, ephemeral, generation, baseDir, openOpts);
-			if (openOpts?.register !== false) {
-				this.#runtimes.set(binding.sessionId, rt);
-				this.#refusals.delete(binding.sessionId);
-				if (ephemeral) deps.log(`omp-agy-swarm: swarm directory ${dir}`);
-				for (const cb of this.#createdListeners) cb(rt);
-			}
-			return rt;
+			rt = SwarmRuntime.open(binding, deps, dir, ephemeral, generation, baseDir, openOpts);
 		} catch (err) {
 			const msg = err instanceof LeaseError || err instanceof CorruptBoardError ? err.message : `cannot open the swarm: ${(err as Error).message}`;
 			this.#refusals.set(binding.sessionId, msg);
 			return { error: msg };
 		}
+		if (openOpts?.register !== false) {
+			this.#runtimes.set(binding.sessionId, rt);
+			this.#refusals.delete(binding.sessionId);
+			if (ephemeral) deps.log(`omp-agy-swarm: swarm directory ${dir}`);
+			this.#notifyCreated(rt, deps.log);
+		}
+		return rt;
 	}
 
 	/** At session_start: attach only when the session's active swarm directory already holds a roster. */
@@ -90,9 +120,17 @@ export class SwarmRegistry {
 			existing.rebind(binding);
 			return existing;
 		}
-		const envDir = deps.env.dir;
-		const artifacts = binding.artifactsDir();
-		const baseCandidate = envDir ?? (artifacts ? join(artifacts, "swarm") : undefined);
+		const ownBase = resolveOwnSwarmBase({
+			envDir: deps.env.dir,
+			artifactsDir: binding.artifactsDir(),
+			sid,
+			sessionFile: binding.sessionFile(),
+		});
+		if ("error" in ownBase) {
+			this.#refusals.set(sid, ownBase.error);
+			return undefined;
+		}
+		const baseCandidate = ownBase.baseDir;
 		if (!baseCandidate) return undefined;
 		let active: { dir: string; generation: number };
 		try {
@@ -105,7 +143,7 @@ export class SwarmRegistry {
 		if (!hasRoster(active.dir)) return undefined;
 		let choice: ReturnType<typeof resolveSwarmDir>;
 		try {
-			choice = resolveSwarmDir(envDir, artifacts, sid);
+			choice = resolveSwarmDir(baseCandidate, null, sid);
 		} catch (err) {
 			const msg = err instanceof LeaseError || err instanceof CorruptBoardError ? err.message : `cannot open the swarm: ${(err as Error).message}`;
 			this.#refusals.set(sid, msg);
@@ -116,14 +154,101 @@ export class SwarmRegistry {
 	}
 	/** Lazily creates the session's swarm (first add, title, channel create). */
 	ensure(binding: CoordinatorPort, deps: RuntimeDeps): SwarmRuntime | { error: string } {
-		const existing = this.#runtimes.get(binding.sessionId);
+		const sid = binding.sessionId;
+		const existing = this.#runtimes.get(sid);
 		if (existing) return existing;
+		const envDir = deps.env.dir;
+		const artifacts = binding.artifactsDir();
+		const ownBase = resolveOwnSwarmBase({
+			envDir,
+			artifactsDir: artifacts,
+			sid,
+			sessionFile: binding.sessionFile(),
+		});
+		if ("error" in ownBase) {
+			this.#refusals.set(sid, ownBase.error);
+			return { error: ownBase.error };
+		}
+		const rawBase = ownBase.baseDir;
+		if (rawBase) {
+			// When opening a brand-new persisted swarm in a rolled-over or forked session whose `parentSession`
+			// ancestors already ran swarms (g1..gK), start monotonically at g(K+1) under `swarms/<K+1>`
+			// so generation numbers stay globally unique across `/autobio roll` and `/fork` boundaries.
+			const ancMax = highestAncestorGeneration(binding.sessionFile(), rawBase);
+			if (ancMax > 0) {
+				let hasExisting = false;
+				try {
+					if (existsSync(rawBase)) {
+						const baseCheck = realpathSync(rawBase);
+						hasExisting = readCurrentPointer(baseCheck, sid) !== null || hasRoster(baseCheck);
+					}
+				} catch (err) {
+					const msg = err instanceof LeaseError || err instanceof CorruptBoardError ? err.message : `cannot open the swarm: ${(err as Error).message}`;
+					this.#refusals.set(sid, msg);
+					return { error: msg };
+				}
+				if (!hasExisting) {
+					let baseLease: Lease | undefined;
+					let prepared: ReturnType<typeof prepareInitialGenerationDir> | undefined;
+					let opened: SwarmRuntime | undefined;
+					let committed = false;
+					try {
+						mkdirSync(rawBase, { recursive: true, mode: 0o700 });
+						const baseReal = realpathSync(rawBase);
+						baseLease = acquireLease(baseReal, sid);
+						if (readCurrentPointer(baseReal, sid) === null && !hasRoster(baseReal)) {
+							prepared = prepareInitialGenerationDir(baseReal, sid, ancMax + 1);
+							const res = this.#open(binding, deps, prepared.dir, false, prepared.generation, prepared.baseReal, {
+								skipBaseLease: true,
+								register: false,
+							});
+							if ("error" in res) {
+								baseLease.release();
+								try {
+									rmSync(prepared.dir, { recursive: true, force: true });
+								} catch {}
+								return res;
+							}
+							opened = res;
+							opened.flushStructuralStrict();
+							commitCurrentPointer(prepared);
+							committed = true;
+							baseLease.commitOwner();
+							opened.store.adoptBaseLease(baseLease);
+							baseLease = undefined;
+							this.#runtimes.set(sid, opened);
+							this.#refusals.delete(sid);
+						} else {
+							baseLease.release();
+							baseLease = undefined;
+						}
+					} catch (err) {
+						if (!committed) {
+							opened?.store.close();
+							baseLease?.release();
+							if (prepared) {
+								try {
+									rmSync(prepared.dir, { recursive: true, force: true });
+								} catch {}
+							}
+							const msg = err instanceof LeaseError || err instanceof CorruptBoardError ? err.message : `cannot create the swarm directory: ${(err as Error).message}`;
+							this.#refusals.set(sid, msg);
+							return { error: msg };
+						}
+					}
+					if (committed && opened) {
+						this.#notifyCreated(opened, deps.log);
+						return opened;
+					}
+				}
+			}
+		}
 		let choice: ReturnType<typeof resolveSwarmDir>;
 		try {
-			choice = resolveSwarmDir(deps.env.dir, binding.artifactsDir(), binding.sessionId);
+			choice = rawBase ? resolveSwarmDir(rawBase, null, sid) : resolveSwarmDir(undefined, null, sid);
 		} catch (err) {
 			const msg = err instanceof LeaseError || err instanceof CorruptBoardError ? err.message : `cannot create the swarm directory: ${(err as Error).message}`;
-			this.#refusals.set(binding.sessionId, msg);
+			this.#refusals.set(sid, msg);
 			return { error: msg };
 		}
 		return this.#open(binding, deps, choice.dir, choice.ephemeral, choice.generation, choice.baseDir ?? choice.dir);
@@ -183,9 +308,7 @@ export class SwarmRegistry {
 			const carriedSwitch = existing.coordinatorSwitch;
 			const prevGen = existing.generation;
 			const wasEphemeral = existing.ephemeral;
-			const envDir = deps.env.dir;
-			const artifacts = binding.artifactsDir();
-			const baseDir = wasEphemeral ? undefined : (envDir ?? (artifacts ? join(artifacts, "swarm") : undefined));
+			const baseDir = wasEphemeral ? undefined : existing.baseDir;
 			if (!baseDir) {
 				// Ephemeral swarm: shut down old ephemeral runtime and open a fresh mkdtemp directory.
 				await this.drop(sid);
@@ -239,9 +362,9 @@ export class SwarmRegistry {
 			if (carriedSwitch && !next.coordinatorSwitch) next.coordinatorSwitch = carriedSwitch;
 			this.#runtimes.set(sid, next);
 			this.#refusals.delete(sid);
-			for (const cb of this.#droppedListeners) cb(existing);
+			this.#notifyDropped(existing, deps.log);
 			await existing.shutdown();
-			for (const cb of this.#createdListeners) cb(next);
+			this.#notifyCreated(next, deps.log);
 			return {
 				rt: next,
 				generation: next.generation,
@@ -259,7 +382,7 @@ export class SwarmRegistry {
 		const rt = this.#runtimes.get(sid);
 		if (!rt) return;
 		this.#runtimes.delete(sid);
-		for (const cb of this.#droppedListeners) cb(rt);
+		this.#notifyDropped(rt);
 		await rt.shutdown();
 	}
 }

@@ -3,6 +3,13 @@
 
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
+import {
+	discoverArchivedGenerations,
+	parseCrossGenForkSpec,
+	resolveOwnSwarmBase,
+	shortSessionId,
+	stageArchivedForkSource,
+} from "../board/archive.ts";
 import { channelMentions, effectiveChannels, MAIN } from "../board/channels.ts";
 import type { BoardMessage, Role, WorkspaceMode } from "../board/types.ts";
 import {
@@ -293,8 +300,59 @@ export async function swarmOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResu
 
 const SCOUT_EFFORT_POLICY = `Worker scout effort: explicit swarm effort, then configured selector suffix or custom scout profile effort, then ${DEFAULT_SCOUT_EFFORT} (including model-only overrides without an explicit effort). Native per-call model pins are limited by the lower of task.maxEffort and the swarm effort (default ${DEFAULT_SCOUT_EFFORT}); swarm effort off disables worker model pins.`;
 
+function currentSwarmBaseDir(ctx: OpsContext): { baseDir: string | undefined } | { error: string } {
+	if (ctx.rt) return { baseDir: ctx.rt.ephemeral ? undefined : ctx.rt.baseDir };
+	const own = resolveOwnSwarmBase({
+		envDir: ctx.env.dir,
+		artifactsDir: ctx.binding.artifactsDir(),
+		sid: ctx.binding.sessionId,
+		sessionFile: ctx.binding.sessionFile(),
+	});
+	return "error" in own ? own : { baseDir: own.baseDir };
+}
+
+function archivedGenerationsView(ctx: OpsContext): Array<Record<string, unknown>> | undefined {
+	if (ctx.isWorker || (ctx.caller && ctx.caller.role !== "coordinator")) return undefined;
+	const ownBase = currentSwarmBaseDir(ctx);
+	const gens = discoverArchivedGenerations({
+		currentBaseDir: "error" in ownBase ? undefined : ownBase.baseDir,
+		currentSid: ctx.binding.sessionId,
+		sessionFile: ctx.binding.sessionFile(),
+		ephemeral: ctx.rt?.ephemeral === true,
+	});
+	if (gens.length === 0) return undefined;
+	const genCounts = new Map<number, number>();
+	for (const g of gens) genCounts.set(g.generation, (genCounts.get(g.generation) ?? 0) + 1);
+	if (ctx.rt) genCounts.set(ctx.rt.generation, (genCounts.get(ctx.rt.generation) ?? 0) + 1);
+	const extraSids = [ctx.binding.sessionId];
+	return gens.map(g =>
+		prune({
+			generation: g.generation,
+			session_id: g.sessionId,
+			selector:
+				(genCounts.get(g.generation) ?? 0) > 1
+					? `${shortSessionId(g.sessionId, gens, extraSids)}:g${g.generation}`
+					: `g${g.generation}`,
+			title: g.title || undefined,
+			head: g.head,
+			source: g.source,
+			archived_at: g.archivedAt,
+			locked: g.locked ? true : undefined,
+			members: g.members.map(m =>
+				prune({
+					name: m.name,
+					role: m.role,
+					autobio: m.autobio ? true : undefined,
+					forkable: m.hasTranscript && !g.locked && !g.missingLock ? true : false,
+				}),
+			),
+		}),
+	);
+}
+
 function statusOp(ctx: OpsContext): ToolResult {
 	const rt = ctx.rt;
+	const archivedGenerations = archivedGenerationsView(ctx);
 	if (!rt || !ctx.caller)
 		return ok({
 			swarm: null,
@@ -302,6 +360,7 @@ function statusOp(ctx: OpsContext): ToolResult {
 			autobio_active: ctx.binding.autobioActive?.() ?? false,
 			scout_default_effort: DEFAULT_SCOUT_EFFORT,
 			scout_effort_policy: SCOUT_EFFORT_POLICY,
+			archived_generations: archivedGenerations,
 			hint: 'add a worker with swarm{action:"add", …}',
 		});
 	const c = rt.coordinator;
@@ -323,6 +382,7 @@ function statusOp(ctx: OpsContext): ToolResult {
 		scout_default_effort: DEFAULT_SCOUT_EFFORT,
 		scout_effort_policy: SCOUT_EFFORT_POLICY,
 		members: [...rt.members.values()].filter(m => m.role !== "coordinator").map(m => rt.memberStatus(m)),
+		archived_generations: archivedGenerations,
 		attention: rt.attention(),
 		reminder: reminders.length ? reminders.join(" ") : undefined,
 		hint: rt.binding.headless ? HEADLESS_HINT : undefined,
@@ -497,6 +557,7 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 			if (!channels.includes(c)) channels.push(c);
 		}
 	}
+	const crossGen = p.fork !== undefined && p.fork !== "coordinator" ? parseCrossGenForkSpec(p.fork) : null;
 	let fork: AddGroup["fork"];
 	if (p.fork !== undefined) {
 		if (p.fork === "coordinator") {
@@ -504,6 +565,9 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 			const file = ctx.binding.sessionFile();
 			if (!file || !existsSync(file)) return fail("the coordinator has no saved transcript yet");
 			fork = { source: "coordinator", file };
+		} else if (crossGen) {
+			if (callerRole !== "coordinator") return fail("only the coordinator can fork from an archived swarm generation");
+			if (crossGen.kind === "invalid") return fail(crossGen.reason);
 		} else {
 			const src = rt0?.members.get(p.fork);
 			if (!rt0 || !src || src.role === "coordinator") return fail(`unknown fork source ${p.fork}`);
@@ -524,38 +588,71 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 		const transportErr = ctx.binding.autobioTransportError(me.model);
 		if (transportErr) return fail(transportErr);
 	}
-	const rtOrErr = rt0 ?? ctx.ensure();
-	if ("error" in rtOrErr) return fail(rtOrErr.error);
-	const rt = rtOrErr;
-	const caller = ctx.caller ?? rt.coordinator;
-	// A swarm opened just now (an interrupted earlier open of this session) may already hold names.
-	if (!rt0) for (const s of specs) if (rt.members.has(s.name)) return fail(`${s.name} is already used (names are never reused, killed members included)`);
-	const group: AddGroup = { role, brief, model: me.model, effort: me.effort, workspace: ws, channels, fork, autobio: p.autobio === true };
-	if (caller.role === "coordinator") rt.gate.refusals = 0;
-	const reserved = rt.reserve(caller, specs, group);
-	const out = await rt.startReserved(caller, reserved, group);
-	return ok({
-		added: out.added.map(m =>
-			prune({
-				name: m.name,
-				agent_id: m.agentId,
-				role: m.role,
-				model: m.model,
-				effort: m.effort,
-				autobio: m.autobio ? true : undefined,
-				workspace: prune({ mode: m.workspace.mode, path: m.workspace.path, branch: m.workspace.branch, base: m.workspace.base?.slice(0, 9) }),
-				channels: rt.channelsView(m),
-				brief_seq: m.briefSeq,
-			}),
-		),
-		notes: [...me.notes, ...out.notes].length ? [...me.notes, ...out.notes] : undefined,
-		errors: out.errors.length ? out.errors : undefined,
-		head: rt.board.head,
-		mode: modeOf(rt.binding),
-		hint: rt.binding.headless ? HEADLESS_HINT : undefined,
-		swarm_dir: rt.dir,
-		open_board: openBoard(rt),
-	});
+	let cleanupStagedFork: (() => void) | undefined;
+	if (crossGen && crossGen.kind !== "invalid") {
+		const ownBase = currentSwarmBaseDir(ctx);
+		if ("error" in ownBase) return fail(ownBase.error);
+		const staged = stageArchivedForkSource(crossGen, {
+			currentBaseDir: ownBase.baseDir,
+			currentSid: ctx.binding.sessionId,
+			sessionFile: ctx.binding.sessionFile(),
+			ephemeral: rt0?.ephemeral === true,
+			currentGeneration: rt0?.generation,
+		});
+		if ("error" in staged) return fail(staged.error);
+		cleanupStagedFork = staged.cleanup;
+		fork = {
+			source: staged.source,
+			file: staged.stagedFile,
+			canonicalFile: staged.canonicalFile,
+			archived: {
+				generation: staged.archived.generation,
+				dir: staged.archived.dir,
+				memberName: staged.archived.memberName,
+				autobio: staged.archived.autobio,
+				inheritedPrefix: staged.archived.inheritedPrefix,
+				conversationId: staged.archived.conversationId,
+				forkPinEntryId: staged.archived.forkPinEntryId,
+				snapshotPath: staged.stagedSnapshotPath,
+			},
+		};
+	}
+	try {
+		const rtOrErr = rt0 ?? ctx.ensure();
+		if ("error" in rtOrErr) return fail(rtOrErr.error);
+		const rt = rtOrErr;
+		const caller = ctx.caller ?? rt.coordinator;
+		// A swarm opened just now (an interrupted earlier open of this session) may already hold names.
+		if (!rt0) for (const s of specs) if (rt.members.has(s.name)) return fail(`${s.name} is already used (names are never reused, killed members included)`);
+		const group: AddGroup = { role, brief, model: me.model, effort: me.effort, workspace: ws, channels, fork, autobio: p.autobio === true };
+		if (caller.role === "coordinator") rt.gate.refusals = 0;
+		const reserved = rt.reserve(caller, specs, group);
+		const out = await rt.startReserved(caller, reserved, group);
+		return ok({
+			added: out.added.map(m =>
+				prune({
+					name: m.name,
+					agent_id: m.agentId,
+					role: m.role,
+					model: m.model,
+					effort: m.effort,
+					autobio: m.autobio ? true : undefined,
+					workspace: prune({ mode: m.workspace.mode, path: m.workspace.path, branch: m.workspace.branch, base: m.workspace.base?.slice(0, 9) }),
+					channels: rt.channelsView(m),
+					brief_seq: m.briefSeq,
+				}),
+			),
+			notes: [...me.notes, ...out.notes].length ? [...me.notes, ...out.notes] : undefined,
+			errors: out.errors.length ? out.errors : undefined,
+			head: rt.board.head,
+			mode: modeOf(rt.binding),
+			hint: rt.binding.headless ? HEADLESS_HINT : undefined,
+			swarm_dir: rt.dir,
+			open_board: openBoard(rt),
+		});
+	} finally {
+		cleanupStagedFork?.();
+	}
 }
 
 async function modelOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {

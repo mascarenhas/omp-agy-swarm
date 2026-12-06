@@ -10,10 +10,11 @@
 // closed: the session has no swarm. PURE: node builtins and bun:ffi only.
 
 import { dlopen, FFIType } from "bun:ffi";
-import { closeSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
+const LOCK_SH = 1;
 const LOCK_EX = 2;
 const LOCK_NB = 4;
 const LOCK_UN = 8;
@@ -57,6 +58,17 @@ export interface Lease {
 	 */
 	commitOwner(): void;
 	release(): void;
+}
+
+export interface SharedLease {
+	readonly dir: string;
+	readonly fd: number;
+	release(): void;
+}
+export interface SharedLeaseError {
+	error: string;
+	reason: "locked" | "missing" | "invalid" | "unavailable";
+	owner: OwnerInfo | null;
 }
 
 /** owner.json is a few hundred bytes; anything past 4 KB is not ours and is ignored (bounded read). */
@@ -139,4 +151,130 @@ export function acquireLease(dir: string, sid: string): Lease {
 /** Who `owner.json` says holds the lease (metadata, for messages and tests). */
 export function leaseOwner(dir: string): OwnerInfo | null {
 	return readOwner(dir);
+}
+
+/**
+ * Non-intrusive read-only check whether a live process currently holds the exclusive flock on `dir`.
+ * Never creates `owner.lock`. Reports `missingLock: true` when `owner.lock` is absent so callers
+ * do not advertise an unlockable archive as forkable. Fails closed (`held: true`) if `owner.lock`
+ * is a symlink/unreadable or flock is unavailable while `owner.lock` exists.
+ */
+export function isLeaseHeld(dir: string): { held: boolean; owner: OwnerInfo | null; missingLock: boolean } {
+	const lockPath = join(dir, "owner.lock");
+	let st: ReturnType<typeof lstatSync>;
+	try {
+		st = lstatSync(lockPath);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { held: false, owner: null, missingLock: true };
+		return { held: true, owner: readOwner(dir), missingLock: false };
+	}
+	if (st.isSymbolicLink() || !st.isFile()) return { held: true, owner: null, missingLock: false };
+	const flock = loadFlock();
+	if (!flock) return { held: true, owner: readOwner(dir), missingLock: false };
+	let fd: number;
+	try {
+		fd = openSync(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+	} catch {
+		return { held: true, owner: readOwner(dir), missingLock: false };
+	}
+	try {
+		if (flock(fd, LOCK_SH | LOCK_NB) !== 0) {
+			return { held: true, owner: readOwner(dir), missingLock: false };
+		}
+		try {
+			flock(fd, LOCK_UN);
+		} catch {}
+		return { held: false, owner: null, missingLock: false };
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {}
+	}
+}
+
+/**
+ * Acquires a fail-closed, strictly read-only shared OS flock (`LOCK_SH | LOCK_NB`) on an existing
+ * `<dir>/owner.lock` and holds it until `release()`. NEVER creates `owner.lock` (`O_CREAT` is not
+ * used): a missing, symlinked, or non-regular lock file fails explicitly without modifying `dir`.
+ * Blocks concurrent `acquireLease` (`LOCK_EX`) calls while held.
+ */
+export function acquireSharedLease(dir: string): SharedLease | SharedLeaseError {
+	const flock = loadFlock();
+	if (!flock) {
+		return {
+			error: `cannot take a shared lock on ${dir}: flock is unavailable on this platform`,
+			reason: "unavailable",
+			owner: readOwner(dir),
+		};
+	}
+	const lockPath = join(dir, "owner.lock");
+	const noFollow = constants.O_NOFOLLOW ?? 0;
+	try {
+		const st = lstatSync(lockPath);
+		if (st.isSymbolicLink() || !st.isFile()) {
+			return {
+				error: `cannot take a shared lock on ${dir}: owner.lock must be a regular file`,
+				reason: "invalid",
+				owner: null,
+			};
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return {
+				error: `cannot take a shared lock on ${dir}: owner.lock is missing`,
+				reason: "missing",
+				owner: readOwner(dir),
+			};
+		}
+		return {
+			error: `cannot inspect ${lockPath}: ${(err as Error).message}`,
+			reason: "invalid",
+			owner: readOwner(dir),
+		};
+	}
+	let fd: number;
+	try {
+		fd = openSync(lockPath, constants.O_RDONLY | noFollow);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return {
+				error: `cannot take a shared lock on ${dir}: owner.lock is missing`,
+				reason: "missing",
+				owner: readOwner(dir),
+			};
+		}
+		return {
+			error: `cannot open ${lockPath}: ${(err as Error).message}`,
+			reason: "invalid",
+			owner: readOwner(dir),
+		};
+	}
+	if (flock(fd, LOCK_SH | LOCK_NB) !== 0) {
+		try {
+			closeSync(fd);
+		} catch {}
+		const owner = readOwner(dir);
+		return {
+			error: owner
+				? `swarm directory ${dir} is in use by pid ${owner.pid} (session ${owner.session_id})`
+				: `swarm directory ${dir} is in use by another process`,
+			reason: "locked",
+			owner,
+		};
+	}
+	let released = false;
+	return {
+		dir,
+		fd,
+		release() {
+			if (released) return;
+			released = true;
+			try {
+				flock(fd, LOCK_UN);
+			} catch {}
+			try {
+				closeSync(fd);
+			} catch {}
+		},
+	};
 }

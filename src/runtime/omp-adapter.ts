@@ -2,7 +2,7 @@
 // Every import is static: the compiled omp binary resolves @oh-my-pi/* only through static
 // imports (H1). Restricted workers register in the host's process-global registry with CAS.
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
@@ -39,6 +39,7 @@ import { parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { type ImageContent, type Model, type Tool, toolWireSchema, validateToolArguments } from "@oh-my-pi/pi-ai";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { DEFAULT_SCOUT_EFFORT, EFFORTS, isEffort, MEMBER_TOOL_NAMES, raceTimeout, TIMING } from "../env.ts";
+import { readBoundedSessionHeaderMeta } from "../board/archive.ts";
 import { HubBridge } from "./hub-bridge.ts";
 import { preferredAgentId } from "./member.ts";
 import type { CoordinatorBinding } from "./coordinator.ts";
@@ -306,6 +307,183 @@ export function readForkSnapshot(snapshotPath: string): ForkPrefixSnapshot {
 		throw new WorkerAutobioError(`autobio fork snapshot invalid (${snapshotPath}): bad inheritedProfile`);
 	}
 	return parsed as ForkPrefixSnapshot;
+}
+
+/**
+ * Verifies that an Option A `ForkPrefixSnapshot` is cryptographically/structurally bound to the
+ * exact forked transcript being opened: `forkPinEntryId` must match the roster's recorded pin ID
+ * (when available), exist as an `autobio-pin` entry after the last `reset_boundary`, belong to the
+ * expected source member, carry `inheritedPrefix: true`, and agree on `forkSource`.
+ * An unbound snapshot must NEVER confer exact wire cache context or inherited profile metadata.
+ */
+export function isColdForkSnapshotBoundToTranscript(
+	snapshot: ForkPrefixSnapshot,
+	entries: readonly { id?: string; type?: string; customType?: string; details?: unknown }[],
+	expected: { workerName?: string; expectedPinEntryId?: string } = {},
+): boolean {
+	const pinId = snapshot.forkPinEntryId.trim();
+	if (!pinId) return false;
+	if (expected.expectedPinEntryId && pinId !== expected.expectedPinEntryId) return false;
+	let resetIndex = -1;
+	for (let i = 0; i < entries.length; i++) {
+		if (entries[i]?.type === "reset_boundary") resetIndex = i;
+	}
+	const pinEntry = entries
+		.slice(resetIndex + 1)
+		.find(e => e.type === "custom_message" && e.customType === AUTOBIO_PIN_CUSTOM_TYPE && e.id === pinId);
+	if (!pinEntry) return false;
+	const details =
+		pinEntry.details && typeof pinEntry.details === "object" && !Array.isArray(pinEntry.details)
+			? (pinEntry.details as Record<string, unknown>)
+			: undefined;
+	if (!details) return false;
+	if (expected.workerName && details.worker !== expected.workerName) return false;
+	if (details.inheritedPrefix !== true) return false;
+	if (snapshot.forkSource && typeof details.forkSource === "string" && details.forkSource !== snapshot.forkSource) {
+		return false;
+	}
+	return true;
+}
+
+function writeAllSync(fd: number, buf: Buffer, offset: number, length: number): void {
+	let off = offset;
+	const end = offset + length;
+	while (off < end) {
+		const n = writeSync(fd, buf, off, end - off);
+		if (!(n > 0)) throw new Error("short write updating fork parentSession");
+		off += n;
+	}
+}
+
+/**
+ * Atomically updates ONLY the `"session"` header line's `parentSession` field to the verified
+ * canonical `.jsonl` path of the fork parent using bounded O(1)-memory streaming I/O (never
+ * materializing the full journal in memory), preserving any leading `"title"` slot line and
+ * copying all remaining bytes verbatim. Binds cross-directory autobio worker transcripts
+ * (e.g. `swarms/2/sessions/...` -> `sessions/...` -> `<coordinator>.jsonl`) into `omp-autobio`
+ * v0.3.0's non-recursive `resolveTrustedArchiveLineage` chain.
+ */
+export function rewriteForkHeaderParentSession(forkedFile: string, canonicalParentPath: string): void {
+	const CHUNK_BYTES = 64 * 1024;
+	const MAX_HEADER_BYTES = 256 * 1024;
+	let inFd: number | undefined;
+	let outFd: number | undefined;
+	let tmpPath: string | undefined;
+	try {
+		inFd = openSync(forkedFile, "r");
+		const chunks: Buffer[] = [];
+		let prefixLen = 0;
+		let eof = false;
+		let sessionLineStart = -1;
+		let sessionLineContentEnd = -1;
+		let newHeaderBytes: Buffer | undefined;
+		let alreadyCanonical = false;
+
+		while (true) {
+			const prefix = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, prefixLen);
+			let cursor = 0;
+			let lineCount = 0;
+			let needMore = false;
+			while (lineCount < 4) {
+				if (cursor >= prefixLen) {
+					if (!eof) needMore = true;
+					break;
+				}
+				const nl = prefix.indexOf(0x0a, cursor);
+				if (nl === -1 && !eof) {
+					needMore = true;
+					break;
+				}
+				const rawEnd = nl === -1 ? prefixLen : nl;
+				const contentEnd = rawEnd > cursor && prefix[rawEnd - 1] === 0x0d ? rawEnd - 1 : rawEnd;
+				const lineText = prefix.subarray(cursor, contentEnd).toString("utf8").trim();
+				lineCount++;
+				if (!lineText) {
+					cursor = nl === -1 ? prefixLen : nl + 1;
+					continue;
+				}
+				const parsed = JSON.parse(lineText) as Record<string, unknown>;
+				if (parsed.type === "title") {
+					cursor = nl === -1 ? prefixLen : nl + 1;
+					continue;
+				}
+				if (parsed.type === "session" && typeof parsed.id === "string") {
+					if (parsed.parentSession === canonicalParentPath) {
+						alreadyCanonical = true;
+						break;
+					}
+					parsed.parentSession = canonicalParentPath;
+					sessionLineStart = cursor;
+					sessionLineContentEnd = contentEnd;
+					newHeaderBytes = Buffer.from(JSON.stringify(parsed), "utf8");
+					break;
+				}
+				throw new Error(`cannot update parentSession: "${forkedFile}" has no valid session header`);
+			}
+			if (alreadyCanonical || newHeaderBytes) break;
+			if (!needMore || eof) {
+				throw new Error(`cannot update parentSession: "${forkedFile}" has no valid session header`);
+			}
+			if (prefixLen >= MAX_HEADER_BYTES) {
+				throw new Error(`cannot update parentSession: "${forkedFile}" header exceeds ${MAX_HEADER_BYTES} bytes`);
+			}
+			const step = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, MAX_HEADER_BYTES - prefixLen));
+			const n = readSync(inFd, step, 0, step.length, null);
+			if (n === 0) {
+				eof = true;
+			} else {
+				chunks.push(step.subarray(0, n));
+				prefixLen += n;
+			}
+		}
+
+		if (alreadyCanonical) {
+			closeSync(inFd);
+			inFd = undefined;
+			return;
+		}
+		const prefix = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, prefixLen);
+		const candidateTmp = `${forkedFile}.parent.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+		outFd = openSync(candidateTmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+		tmpPath = candidateTmp;
+		if (sessionLineStart > 0) writeAllSync(outFd, prefix, 0, sessionLineStart);
+		writeAllSync(outFd, newHeaderBytes!, 0, newHeaderBytes!.length);
+		if (sessionLineContentEnd < prefixLen) {
+			writeAllSync(outFd, prefix, sessionLineContentEnd, prefixLen - sessionLineContentEnd);
+		}
+		if (!eof) {
+			const copyBuf = Buffer.allocUnsafe(CHUNK_BYTES);
+			while (true) {
+				const n = readSync(inFd, copyBuf, 0, copyBuf.length, null);
+				if (n === 0) break;
+				writeAllSync(outFd, copyBuf, 0, n);
+			}
+		}
+		fsyncSync(outFd);
+		closeSync(outFd);
+		outFd = undefined;
+		closeSync(inFd);
+		inFd = undefined;
+		renameSync(tmpPath, forkedFile);
+		tmpPath = undefined;
+	} catch (err) {
+		if (outFd !== undefined) {
+			try {
+				closeSync(outFd);
+			} catch {}
+		}
+		if (inFd !== undefined) {
+			try {
+				closeSync(inFd);
+			} catch {}
+		}
+		if (tmpPath) {
+			try {
+				rmSync(tmpPath, { force: true });
+			} catch {}
+		}
+		throw err;
+	}
 }
 
 /**
@@ -854,18 +1032,26 @@ export function appendColdPrefixFence(sessionManager: SessionManager): void {
 		sessionManager.getBranch() as readonly { type?: string; customType?: string; data?: unknown }[],
 	);
 	const prevGen = typeof prev?.prefixGeneration === "number" ? prev.prefixGeneration : 0;
+	const leafId = sessionManager.getLeafId();
+	// Preserve the validated v1 state (including v0.3.0 `archiveChain`, `inheritedCompactionSummary`,
+	// `lastRolloverNote`, etc.), overriding ONLY fields intentionally invalidated by a new wire prefix.
 	sessionManager.appendCustomEntry(AUTOBIO_STATE_ENTRY_TYPE, {
+		...(prev ? structuredClone(prev) : {}),
 		version: 1,
 		headEndEntryId: prev?.headEndEntryId ?? null,
-		segments: Array.isArray(prev?.segments) ? prev.segments : [],
+		segments: Array.isArray(prev?.segments) ? structuredClone(prev.segments) : [],
 		nextSeq: typeof prev?.nextSeq === "number" ? prev.nextSeq : 1,
 		commitLeafEntryId: prev?.commitLeafEntryId ?? null,
-		prefixCommitLeafEntryId: sessionManager.getLeafId(),
+		prefixCommitLeafEntryId: leafId,
+		anchorFenceEntryId: leafId,
 		lastSystemPromptDigest: null,
 		lastHeadTokens: null,
 		lastHeadModelKey: null,
 		prefixGeneration: prevGen + 1,
-		stats: prev?.stats ?? { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
+		stats:
+			prev?.stats && typeof prev.stats === "object" && !Array.isArray(prev.stats)
+				? structuredClone(prev.stats)
+				: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
 	});
 }
 
@@ -1972,12 +2158,56 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				if (!sameRealPath(sessionManager.getCwd(), o.cwd))
 					throw new Error(`the transcript's cwd ${sessionManager.getCwd()} does not match the workspace ${o.cwd}`);
 			} else if (o.mode.kind === "fork") {
+				if (o.mode.expectedSourceConversationId) {
+					const srcMeta = readBoundedSessionHeaderMeta(o.mode.sourceFile);
+					if (!srcMeta || srcMeta.id !== o.mode.expectedSourceConversationId) {
+						throw new WorkerAutobioError(
+							`fork source transcript header id "${srcMeta?.id ?? "invalid"}" does not match expected conversation "${o.mode.expectedSourceConversationId}"`,
+						);
+					}
+				}
+				let canonicalParentFile = o.mode.canonicalSourceFile;
+				if (!canonicalParentFile && isAbsolute(o.mode.sourceFile) && o.mode.sourceFile.endsWith(".jsonl")) {
+					try {
+						const st = lstatSync(o.mode.sourceFile);
+						if (!st.isSymbolicLink() && st.isFile()) {
+							canonicalParentFile = realpathSync(o.mode.sourceFile);
+						}
+					} catch {}
+				}
 				sessionManager = await SessionManager.forkFrom(o.mode.sourceFile, o.cwd, sessionsDir, undefined, {
 					repairInterruptedTail: true,
 					resetInheritedCost: true,
 					suppressBreadcrumb: true,
 					copyArtifacts: false,
 				});
+				const forkedFile = sessionManager.getSessionFile();
+				// Rewrite `parentSession` to the verified canonical `.jsonl` path ONLY when `omp-autobio`
+				// is enabled AND the parent lives in a different directory (e.g. coordinator session dir or
+				// an archived generation dir) where host bare-ID sibling lookup would not find it.
+				const needsCanonicalParent =
+					!!o.autobio &&
+					!!forkedFile &&
+					!!canonicalParentFile &&
+					isAbsolute(canonicalParentFile) &&
+					canonicalParentFile.endsWith(".jsonl") &&
+					!sameRealPath(dirname(forkedFile), dirname(canonicalParentFile));
+				if (needsCanonicalParent) {
+					try {
+						await sessionManager.close();
+						rewriteForkHeaderParentSession(forkedFile!, canonicalParentFile!);
+						sessionManager = await SessionManager.open(forkedFile!, undefined, undefined, {
+							throwIfMissing: true,
+							initialCwd: o.cwd,
+							suppressBreadcrumb: true,
+						});
+					} catch (err) {
+						try {
+							rmSync(forkedFile!, { force: true });
+						} catch {}
+						throw err;
+					}
+				}
 			} else {
 				// Like native Task, never replace Main's terminal breadcrumb. The
 				// fresh persisted factory has no suppression option;
@@ -2108,24 +2338,32 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 								throw err;
 							}
 						}
+						const boundSnap =
+							srcSnap &&
+							isColdForkSnapshotBoundToTranscript(srcSnap, rawBranch, {
+								workerName: o.autobio.forkSourceMemberName,
+								expectedPinEntryId: o.autobio.forkSourcePinEntryId,
+							})
+								? srcSnap
+								: undefined;
 						const inheritedProfile =
 							parentCfg?.agentProfile !== undefined
 								? parentCfg.agentProfile
-								: (srcSnap?.inheritedProfile ?? null);
+								: (boundSnap?.inheritedProfile ?? null);
 						const snapshotValid =
-							!!srcSnap &&
+							!!boundSnap &&
 							!!actualParentModelKey &&
-							srcSnap.modelKey === actualParentModelKey &&
+							boundSnap.modelKey === actualParentModelKey &&
 							actualParentModelKey === targetModelKey &&
-							srcSnap.systemPrompt.length > 0 &&
-							srcSnap.ownerTools.length > 0 &&
-							sameProfileRef(inheritedProfile, srcSnap.inheritedProfile);
+							boundSnap.systemPrompt.length > 0 &&
+							boundSnap.ownerTools.length > 0 &&
+							sameProfileRef(inheritedProfile, boundSnap.inheritedProfile);
 						inheritedPlan = {
-							systemPrompt: snapshotValid ? srcSnap!.systemPrompt : [],
-							ownerTools: snapshotValid ? srcSnap!.ownerTools : [],
+							systemPrompt: snapshotValid ? boundSnap!.systemPrompt : [],
+							ownerTools: snapshotValid ? boundSnap!.ownerTools : [],
 							parentModelKey: actualParentModelKey,
-							promptCacheKey: snapshotValid ? srcSnap!.promptCacheKey : undefined,
-							taskPromptCacheKey: snapshotValid ? srcSnap!.taskPromptCacheKey : undefined,
+							promptCacheKey: snapshotValid ? boundSnap!.promptCacheKey : undefined,
+							taskPromptCacheKey: snapshotValid ? boundSnap!.taskPromptCacheKey : undefined,
 							inheritedProfile,
 							parentOverrides: parentCfg?.overrides,
 							exactWireCache: snapshotValid,

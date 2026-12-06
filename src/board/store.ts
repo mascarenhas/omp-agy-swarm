@@ -53,6 +53,8 @@ export interface LoadResult {
 const LEASE_FILES = /^(?:owner\.lock|owner\.json(?:\.\d+\.\d+\.tmp)?)$/;
 /** What a crash of this session can leave behind before members.json is first written. */
 const OWN_PRE_ROSTER_FILES = /^(?:board\.jsonl(?:\.corrupt-\d+)?|members\.json\.\d+\.\d+\.tmp)$/;
+/** Uncommitted current.json atomic-write residue left if a prior attempt crashed before rename. */
+const POINTER_TMP_FILES = /^current\.json\.\d+\.\d+\.tmp$/;
 
 function foreignEntries(dir: string): string[] {
 	return readdirSync(dir).filter(n => !LEASE_FILES.test(n));
@@ -152,6 +154,15 @@ function assertNoSymlinkPathInsideBase(baseReal: string, rel: string, createMiss
 		throw new CorruptBoardError(`swarm active path "${rel}" escapes base directory ${baseReal}`);
 	}
 	return resolved;
+}
+
+/**
+ * Resolves a validated generation path inside `baseReal`, allowing `"."` (archived generation 1)
+ * as well as `swarms/<N>` while rejecting symlinks and path escapes.
+ */
+export function resolveGenerationDirInsideBase(baseReal: string, rel: string): string {
+	if (rel === ".") return baseReal;
+	return assertNoSymlinkPathInsideBase(baseReal, rel, false);
 }
 
 /** Reads `<baseDir>/current.json` when present; returns null if absent. Throws CorruptBoardError/LeaseError if invalid. */
@@ -284,6 +295,50 @@ export function prepareRotationDir(
 	return { baseReal, dir, generation: nextGen, pointer };
 }
 
+/**
+ * Allocates an initial generation `>= 2` directory under `baseDir/swarms/<N>` (used when a
+ * rolled-over session continues monotonic generation numbering from `parentSession` ancestors)
+ * without publishing `current.json` until the new generation's roster is durable on disk.
+ */
+export function prepareInitialGenerationDir(baseReal: string, sid: string, startGen: number): PreparedRotation {
+	const entries = foreignEntries(baseReal);
+	const foreign = entries.filter(n => n !== "swarms" && !POINTER_TMP_FILES.test(n));
+	if (foreign.length > 0) throw notOurs(baseReal);
+	for (const name of entries) {
+		if (!POINTER_TMP_FILES.test(name)) continue;
+		const tmpPath = join(baseReal, name);
+		const st = lstatSync(tmpPath);
+		if (st.isSymbolicLink() || !st.isFile()) throw notOurs(baseReal);
+		unlinkSync(tmpPath);
+	}
+	const swarmsRoot = join(baseReal, "swarms");
+	if (existsSync(swarmsRoot)) {
+		const st = lstatSync(swarmsRoot);
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			throw new CorruptBoardError(`swarms directory under ${baseReal} must be a regular directory`);
+		}
+	} else {
+		mkdirSync(swarmsRoot, { mode: 0o700 });
+	}
+	let gen = Math.max(Math.trunc(startGen), 2);
+	let rel = `swarms/${gen}`;
+	let nextDir = resolve(baseReal, rel);
+	while (existsSync(nextDir)) {
+		gen++;
+		rel = `swarms/${gen}`;
+		nextDir = resolve(baseReal, rel);
+	}
+	const dir = assertNoSymlinkPathInsideBase(baseReal, rel, true);
+	const pointer: SwarmCurrentPointer = {
+		version: 1,
+		session_id: sid,
+		generation: gen,
+		active: rel,
+		archived: [],
+	};
+	return { baseReal, dir, generation: gen, pointer };
+}
+
 /** Atomically publishes `<baseReal>/current.json` via unique temp file, fsync, and rename. */
 export function commitCurrentPointer(prepared: PreparedRotation): void {
 	const tmp = join(prepared.baseReal, `${CURRENT_POINTER_FILE}.${process.pid}.${++tmpCounter}.tmp`);
@@ -322,7 +377,7 @@ export function rotateSwarmDir(
 export function hasRoster(dir: string): boolean {
 	return existsSync(join(dir, "members.json"));
 }
-function parseRoster(text: string): RosterFile {
+export function parseRosterFile(text: string): RosterFile {
 	const v = JSON.parse(text) as Partial<RosterFile>;
 	if (!v || typeof v !== "object" || v.version !== 1 || typeof v.id !== "string" || !v.members || typeof v.members !== "object")
 		throw new CorruptBoardError("members.json is not a version 1 roster");
@@ -397,7 +452,7 @@ export class SwarmStore {
 				const { buf, tooLarge } = readBounded(rosterPath, LIMITS.rosterFile);
 				if (tooLarge) throw new CorruptBoardError("members.json is too large");
 				try {
-					roster = parseRoster(buf.toString("utf8"));
+					roster = parseRosterFile(buf.toString("utf8"));
 				} catch (err) {
 					if (err instanceof CorruptBoardError) throw err;
 					throw new CorruptBoardError(`members.json does not parse: ${(err as Error).message}`);
