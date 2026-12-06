@@ -77,6 +77,8 @@ export interface Delivery {
 	carriesPosts: boolean;
 	/** The delivery carried the startup brief. */
 	carriesBrief: boolean;
+	/** Some post on the page addressed this member (`@name`, group prefix, `@all`, or subscribed `@#channel`). */
+	addressed: boolean;
 	direct: boolean;
 	cause: CycleCause;
 	runIdAtDispatch: number;
@@ -101,7 +103,7 @@ export interface Notice {
 	at: number;
 }
 
-export type ReminderKey = "compacted" | "resume" | "restored" | "switched";
+export type ReminderKey = "compacted" | "resume" | "restored" | "switched" | "fold";
 
 export interface LiveStats extends Omit<MemberStats, "scout_tokens" | "scout_cost"> {
 	scoutTokens: number;
@@ -191,8 +193,22 @@ export class Member {
 	/** The session's cost-cap refusal when the current run started (a newer one ends the run as a cost failure). */
 	costRefusalSeen: unknown;
 	nudgePending = false;
+	/** Monotonic assignment/instruction epoch: advances on brief, addressed board posts, notices, and direct user steers. */
+	workEpoch = 0;
+	/** The run in which omp-autobio delivered a mid-loop `autobio-nudge` pause aside (`-1` when none/consumed). */
+	autobioNudgeRunId = -1;
+	/** `stats.posts` at the moment `autobio-nudge` arrived in `autobioNudgeRunId`. */
+	postsAtAutobioNudge = 0;
+	/** The run whose awaiting pause handed off a fold-resume boundary (`-1` when none). */
+	foldPauseRunId = -1;
+	/** Run and work epoch of the worker's latest terminal board report (`[done]` / `[blocked]`). */
+	terminalReportRunId = -1;
+	terminalReportEpoch = -1;
 	/** The run whose untimed swarm_wait already answered woke:"end_turn"; a second wait in that run parks. */
 	endTurnRun = -1;
+	/** Run and work epoch of the worker's latest `woke:"end_turn"` standby choice. */
+	standbyRunId = -1;
+	standbyEpoch = -1;
 	stuckNotified = false;
 	/** Direct user steers currently in flight (before run start / queue admission settles). */
 	pendingSteers = 0;

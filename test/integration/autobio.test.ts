@@ -21,12 +21,14 @@ import {
 	resolveModelForToolCheck,
 	revivalNeedsColdPrefixFence,
 	supportsAutobioForkFeatures,
+	supportsAutobioPauseNudge,
 	validateAutobioProfileFile,
 	validateRevivedAutobioBinding,
 	wrapAutobioExtension,
 	wrapToolWithOwnerWireSchema,
 } from "../../src/runtime/omp-adapter.ts";
 import { type ModelInfo, WorkerAutobioError, WorkerStartupUnstopped } from "../../src/runtime/ports.ts";
+import { isTerminalWorkerReport } from "../../src/runtime/settle.ts";
 import { workspaceScope } from "../../src/runtime/workspace.ts";
 import { swarmApproval } from "../../src/tools/main-tools.ts";
 import { fastTimers, Harness, until } from "../helpers/harness.ts";
@@ -1242,4 +1244,559 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 	expect(revivalNeedsColdPrefixFence({ hadExactWireCache: true, actualBranchModel: "anthropic/sonnet" }, true, "anthropic/sonnet")).toBe(false);
 	expect(revivalNeedsColdPrefixFence({ hadExactWireCache: false, actualBranchModel: "anthropic/sonnet" }, false, "anthropic/sonnet")).toBe(false);
 	expect(revivalNeedsColdPrefixFence({ hadExactWireCache: false, actualBranchModel: "anthropic/sonnet" }, false, "openai/gpt-5")).toBe(true);
+});
+
+test("v0.4.1: supportsAutobioPauseNudge version gate and backward-compatible revival validation", () => {
+	expect(supportsAutobioPauseNudge(undefined)).toBe(false);
+	expect(supportsAutobioPauseNudge("0.1.2")).toBe(false);
+	expect(supportsAutobioPauseNudge("0.2.0")).toBe(false);
+	expect(supportsAutobioPauseNudge("0.2.2")).toBe(false);
+	expect(supportsAutobioPauseNudge("0.2.3")).toBe(true);
+	expect(supportsAutobioPauseNudge("0.2.3-fixture")).toBe(true);
+	expect(supportsAutobioPauseNudge("0.3.0")).toBe(true);
+	expect(supportsAutobioPauseNudge("1.0.0")).toBe(true);
+
+	const root = mkdtempSync(join(tmpdir(), "swarm-autobio-v041-"));
+	try {
+		const pkgDir = join(root, "pkg");
+		mkdirSync(pkgDir, { recursive: true });
+		writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "omp-autobio", version: "0.2.3" }));
+		const entry = join(pkgDir, "index.ts");
+		writeFileSync(entry, "");
+		const matched = matchAutobioExtension(
+			[{ path: entry, resolvedPath: entry, error: null, factory: () => {} } as never],
+			[{ extensionPath: entry, definition: { name: "autobio_fold" } }],
+			true,
+		);
+		expect(matched?.supportsForkFeatures).toBe(true);
+		expect(matched?.supportsPauseNudge).toBe(true);
+
+		writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "omp-autobio", version: "0.2.2" }));
+		const older = matchAutobioExtension(
+			[{ path: entry, resolvedPath: entry, error: null, factory: () => {} } as never],
+			[{ extensionPath: entry, definition: { name: "autobio_fold" } }],
+			true,
+		);
+		expect(older?.supportsForkFeatures).toBe(true);
+		expect(older?.supportsPauseNudge).toBe(false);
+
+		// Legacy pre-0.4.1 worker config lacking pauseNudgeMode still passes revival validation.
+		const profilePath = join(root, "legacy.md");
+		writeFileSync(profilePath, '---\nname: "legacy"\ndescription: "Legacy worker"\n---\n\nBrief.\n', { mode: 0o600 });
+		expect(() =>
+			validateRevivedAutobioBinding(
+				[
+					{
+						type: "custom",
+						customType: "omp-autobio:config",
+						data: {
+							version: 1,
+							enabled: true,
+							agentProfile: { name: "legacy", path: profilePath },
+							overrides: { enableInSubagents: true, headConversationTokens: 0 },
+						},
+					},
+				],
+				{ workerName: "legacy", profileName: "legacy", profilePath, inheritedPrefix: false },
+			),
+		).not.toThrow();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("v0.4.1: worker obeying autobio-nudge suppresses silent-finish nudge, stays live across pause, resumes automatically, and preserves unposted cycle across incidental chatter", async () => {
+	harness(true);
+	const inputs: string[] = [];
+	let turn = 0;
+	let sawStartingDuringSettle = false;
+	let finishRefusedDuringResume = false;
+
+	h.factory.brains.set("longrun", async t => {
+		turn++;
+		inputs.push(t.input);
+		if (turn === 1) {
+			// Simulate omp-autobio delivering a mid-loop hard-threshold pause aside.
+			const nudgeMsg = {
+				role: "custom" as const,
+				customType: "autobio-nudge",
+				content: "[autobio] Context reached 520000 of 600000 tokens. End your turn now.",
+				display: false,
+				attribution: "agent" as const,
+			};
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			// Obey the pause aside: end turn cleanly with NO post_message.
+			return;
+		}
+		if (turn === 2) {
+			// Check that unaddressed peer chatter can arrive before turn 2 finishes, then deliberately
+			// end turn 2 WITHOUT posting and WITHOUT a new autobio-nudge: preserved brief cycle MUST
+			// still catch the silent finish!
+			return;
+		}
+		// Turn 3 (silent-finish nudge): now post [done].
+		await t.call("post_message", { text: "@coordinator [done] finished after fold pause and nudge" });
+	});
+
+	// Add a quiet peer so we can inject unaddressed chatter before longrun's turn 2 wake arrives.
+	h.factory.brains.set("peer", async () => {});
+	await h.swarm({ action: "add", name: "peer", brief: "peer helper", model: "mock/worker-a" });
+	await until(() => h.member("peer").phase === "idle", 2000, "peer idle");
+
+	// Watch synchronously right when turn 1 transitions into fold-resume delivery.
+	const off = h.rt.onChange(() => {
+		const m = h.rt.members.get("longrun");
+		if (m && turn === 1 && m.settledRun >= 1 && m.phase === "starting" && m.delivery) {
+			sawStartingDuringSettle = true;
+			// Post unaddressed chatter from peer while fold-resume delivery is queued for the microtask.
+			if (!h.rt.board.messages.some(p => p.text.includes("unaddressed peer update"))) {
+				h.rt.commitPost(h.member("peer"), "@coordinator unaddressed peer update");
+			}
+		}
+	});
+	await h.swarm({ action: "add", name: "longrun", brief: "own long task", model: "mock/worker-a", autobio: true });
+
+	// Wait until turn 1 has run and turn 2 (fold-resume) + turn 3 (silent-finish nudge) complete.
+	await until(() => turn === 3 && h.member("longrun").phase === "idle", 3000, "longrun completed 3 turns");
+	off();
+
+	expect(sawStartingDuringSettle).toBe(true);
+	// Turn 2 was a clean fold-resume wake (NOT a silent-finish scold).
+	expect(inputs[1]).toContain("Your staged memory fold published; continue your task");
+	expect(inputs[1]).not.toContain("You were asked something and have not posted");
+	// Unaddressed peer chatter rode along on turn 2, yet preserved brief cycle still triggered silent-finish nudge on turn 3!
+	expect(inputs[1]).toContain("unaddressed peer update");
+	expect(inputs[2]).toContain("You were asked something and have not posted");
+	expect(h.member("longrun").stats.nudges).toBe(1);
+	expect(h.rt.board.messages.some(m => m.agent === "longrun" && m.text.includes("finished after fold pause and nudge"))).toBe(true);
+
+	// Also verify finish() refuses while a worker is transitioning through fold-resume (no false quiescence).
+	let turnB = 0;
+	const holdResume = Promise.withResolvers<void>();
+	h.factory.brains.set("busy", async t => {
+		turnB++;
+		if (turnB === 1) {
+			const nudgeMsg = {
+				role: "custom" as const,
+				customType: "autobio-nudge",
+				content: "[autobio] End your turn now.",
+				display: false,
+				attribution: "agent" as const,
+			};
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			return;
+		}
+		await holdResume.promise;
+		await t.call("post_message", { text: "@coordinator [done] busy done" });
+	});
+	await h.swarm({ action: "add", name: "busy", brief: "busy work", model: "mock/worker-a", autobio: true });
+	await until(() => turnB === 2, 2000, "busy entered resumed turn 2");
+	const refusedFinish = await h.swarm({ action: "finish", summary: "too early" });
+	finishRefusedDuringResume = refusedFinish.isError === true;
+	expect(finishRefusedDuringResume).toBe(true);
+	holdResume.resolve();
+	await until(() => h.member("busy").phase === "idle", 2000, "busy idle after [done]");
+});
+
+test("v0.4.1: posting or calling swarm_wait after autobio-nudge settles normally without spurious fold-resume wake", async () => {
+	harness(true);
+	let postRuns = 0;
+	h.factory.brains.set("poster", async t => {
+		postRuns++;
+		const nudgeMsg = { role: "custom" as const, customType: "autobio-nudge", content: "[autobio] End your turn now.", display: false, attribution: "agent" as const };
+		t.session.emit({ type: "message_start", message: nudgeMsg });
+		t.session.emit({ type: "message_end", message: nudgeMsg });
+		// Decides to finish and post [done] anyway after the nudge.
+		await t.call("post_message", { text: "@coordinator [done] already finished" });
+	});
+	await h.swarm({ action: "add", name: "poster", brief: "post after nudge", model: "mock/worker-a", autobio: true });
+	await until(() => h.member("poster").phase === "idle", 2000, "poster idle");
+	await new Promise(r => setTimeout(r, 40));
+	expect(postRuns).toBe(1);
+	expect(h.member("poster").reminders.fold).toBeUndefined();
+
+	// Worker that already posted earlier, receives autobio-nudge, then explicitly calls swarm_wait{} -> end_turn standby.
+	let waitRuns = 0;
+	h.factory.brains.set("standby", async t => {
+		waitRuns++;
+		await t.call("post_message", { text: "@coordinator progress update" });
+		const nudgeMsg = { role: "custom" as const, customType: "autobio-nudge", content: "[autobio] End your turn now.", display: false, attribution: "agent" as const };
+		t.session.emit({ type: "message_start", message: nudgeMsg });
+		t.session.emit({ type: "message_end", message: nudgeMsg });
+		const w = await t.call("swarm_wait", {});
+		expect(w.details.woke).toBe("end_turn");
+	});
+	await h.swarm({ action: "add", name: "standby", brief: "standby after nudge", model: "mock/worker-a", autobio: true });
+	await until(() => h.member("standby").phase === "idle", 2000, "standby idle");
+	await new Promise(r => setTimeout(r, 40));
+	expect(waitRuns).toBe(1);
+	expect(h.member("standby").reminders.fold).toBeUndefined();
+});
+
+test("v0.4.1: autobio-nudge handles agent_pause (background job), pendingSwitch, spendExceeded, and merge guard cleanly", async () => {
+	harness(true);
+	// 1. Background job running (agent_pause{awaiting:true}) + autobio-nudge resumes once with background-job wording
+	//    and clears autobioNudgeRunId so later endRun() does not double-resume.
+	const jobInputs: string[] = [];
+	let jobTurn = 0;
+	h.factory.brains.set("bgworker", async t => {
+		jobTurn++;
+		jobInputs.push(t.input);
+		if (jobTurn === 1) {
+			t.session.wakeSources = { jobs: ["build-1"], agents: [], queued: false };
+			const nudgeMsg = { role: "custom" as const, customType: "autobio-nudge", content: "[autobio] End your turn now.", display: false, attribution: "agent" as const };
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			return;
+		}
+		t.session.wakeSources = undefined;
+		await t.call("post_message", { text: "@coordinator [done] bg resumed cleanly" });
+	});
+	await h.swarm({ action: "add", name: "bgworker", brief: "bg work", model: "mock/worker-a", autobio: true });
+	await until(() => jobTurn === 2 && h.member("bgworker").phase === "idle", 2000, "bgworker resumed and finished");
+	expect(jobInputs[1]).toContain("continue your task while background work runs");
+
+	// 2. pendingSwitch queued during autobio-nudge pause: boundary switch wakes once with no duplicate fold-resume wake.
+	const swInputs: string[] = [];
+	let swTurn = 0;
+	h.factory.brains.set("switcher", async t => {
+		swTurn++;
+		swInputs.push(t.input);
+		if (swTurn === 1) {
+			const nudgeMsg = { role: "custom" as const, customType: "autobio-nudge", content: "[autobio] End your turn now.", display: false, attribution: "agent" as const };
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			await t.call("swarm", { action: "model", model: "mock/worker-b" });
+			return;
+		}
+		await t.call("post_message", { text: "@coordinator [done] switched after nudge" });
+	});
+	await h.swarm({ action: "add", name: "switcher", brief: "switch work", model: "mock/worker-a", autobio: true });
+	await until(() => swTurn === 2 && h.member("switcher").phase === "idle", 2000, "switcher resumed on new model");
+	expect(h.member("switcher").model).toBe("mock/worker-b");
+	expect(swInputs).toHaveLength(2);
+	expect(swInputs[1]).toContain("Your model is now mock/worker-b");
+
+	// 3. merge() refuses when reminders.resume or reconcileTimer is pending.
+	const idleM = h.member("bgworker");
+	idleM.reminders.fold = "pending fold resume";
+	const mergeRefused = await h.swarm({ action: "merge", name: "bgworker" });
+	expect(mergeRefused.isError).toBe(true);
+	expect(String(mergeRefused.details.error)).toContain("still working");
+	// Simulate a direct steer or background job starting a run before fold-resume dispatched: clears stale fold reminder.
+	let steerRuns = 0;
+	h.factory.brains.set("bgworker", async t => {
+		steerRuns++;
+		await t.call("post_message", { text: "@coordinator [done] steered onto folded context" });
+	});
+	const steered = await h.rt.steerMember("bgworker", "continue from direct steer");
+	expect(steered.ok).toBe(true);
+	await until(() => steerRuns === 1 && idleM.phase === "idle", 2000, "bgworker settled after steer");
+	await new Promise(r => setTimeout(r, 40));
+	expect(steerRuns).toBe(1);
+	expect(idleM.reminders.fold).toBeUndefined();
+
+	// 4. spendExceeded blocks fold-resume wake AND does not mark nudgePending.
+	h.rt.env.maxCostUsd = 0.5;
+	h.factory.usage.set("capped", { totalTokens: 100, cost: { total: 1 } });
+	let cappedRuns = 0;
+	h.factory.brains.set("capped", async t => {
+		cappedRuns++;
+		const nudgeMsg = { role: "custom" as const, customType: "autobio-nudge", content: "[autobio] End your turn now.", display: false, attribution: "agent" as const };
+		t.session.emit({ type: "message_start", message: nudgeMsg });
+		t.session.emit({ type: "message_end", message: nudgeMsg });
+	});
+	await h.swarm({ action: "add", name: "capped", brief: "capped work", model: "mock/worker-a", autobio: true });
+	await until(() => cappedRuns === 1 && h.member("capped").phase === "idle", 2000, "capped idle");
+	await new Promise(r => setTimeout(r, 40));
+	expect(cappedRuns).toBe(1);
+	expect(h.member("capped").nudgePending).toBe(false);
+	expect(h.member("capped").reminders.fold).toBeUndefined();
+});
+
+test("v0.4.1: agent_pause(awaiting) -> wake source disappears -> terminal agent_end before resume retains fold handoff and cycle", async () => {
+	harness(true);
+	const nudgeMsg = {
+		role: "custom" as const,
+		customType: "autobio-nudge",
+		content: "[autobio] End your turn now.",
+		display: false,
+		attribution: "agent" as const,
+	};
+
+	// Subcase A: delivery is in `notBefore` backoff when `agent_pause(awaiting)` fires, then the last
+	// background job disappears and `agent_end` settles the SAME runId BEFORE backoff expires.
+	const backoffInputs: string[] = [];
+	let backoffTurn = 0;
+	let backoffSnap:
+		| {
+				preDelivery: unknown;
+				preHasTimer: boolean;
+				nudgePending: boolean;
+				cycleCause: string | undefined;
+				cyclePosted: boolean | undefined;
+				foldReminder: string | undefined;
+		  }
+		| undefined;
+	const offBackoff = h.rt.onChange(() => {
+		const m = h.rt.members.get("backoff");
+		if (m && !backoffSnap && backoffTurn === 1 && m.awaiting && m.reminders.fold !== undefined) {
+			const preDelivery = m.delivery;
+			const preHasTimer = m.reconcileTimer !== undefined;
+			// Last wake source disappears without waking the worker -> host emits terminal agent_end on the SAME runId.
+			const s = m.session as { wakeSources?: unknown; endRun?: () => void } | undefined;
+			if (s) {
+				s.wakeSources = undefined;
+				s.endRun?.();
+			}
+			backoffSnap = {
+				preDelivery,
+				preHasTimer,
+				nudgePending: m.nudgePending,
+				cycleCause: m.cycle?.cause,
+				cyclePosted: m.cycle?.posted,
+				foldReminder: m.reminders.fold,
+			};
+		}
+	});
+	h.factory.brains.set("backoff", async t => {
+		backoffTurn++;
+		backoffInputs.push(t.input);
+		if (backoffTurn === 1) {
+			t.session.wakeSources = { jobs: ["build-1"], agents: [], queued: false };
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			// Put delivery in backoff right before pausing.
+			h.member("backoff").notBefore = Date.now() + 80;
+			return;
+		}
+		if (backoffTurn === 2) {
+			// Deliberately end turn 2 silently without posting or a new nudge -> preserved brief cycle must still catch it!
+			return;
+		}
+		await t.call("post_message", { text: "@coordinator [done] backoff recovered cleanly" });
+	});
+	await h.swarm({ action: "add", name: "backoff", brief: "backoff pause work", model: "mock/worker-a", autobio: true });
+	await until(() => backoffTurn === 3 && h.member("backoff").phase === "idle", 3000, "backoff completed 3 turns");
+	offBackoff();
+	expect(backoffSnap).toBeDefined();
+	expect(backoffSnap!.preDelivery).toBeUndefined();
+	expect(backoffSnap!.preHasTimer).toBe(true);
+	expect(backoffSnap!.nudgePending).toBe(false);
+	expect(backoffSnap!.cycleCause).toBe("brief");
+	expect(backoffSnap!.cyclePosted).toBe(false);
+	expect(backoffSnap!.foldReminder).toContain("then post your result on the board");
+	expect(backoffInputs[1]).toContain("Your staged memory fold published; continue your task, then post your result");
+	expect(backoffInputs[1]).not.toContain("You were asked something and have not posted");
+	expect(backoffInputs[2]).toContain("You were asked something and have not posted");
+	expect(h.member("backoff").stats.nudges).toBe(1);
+
+	// Subcase B: fold-resume delivery is ALREADY admitted (phase === "starting", pre-microtask) when
+	// the last background job disappears and `agent_end` fires for the SAME runId -> keep delivery intact!
+	const admittedInputs: string[] = [];
+	let admittedTurn = 0;
+	let admittedSnap:
+		| {
+				preDeliveryId: string | undefined;
+				postDeliveryId: string | undefined;
+				postDeliveryStatus: string | undefined;
+				phase: string;
+				redeliveryAttempts: number;
+				nudgePending: boolean;
+				cycleCause: string | undefined;
+				foldReminder: string | undefined;
+		  }
+		| undefined;
+	const offAdmitted = h.rt.onChange(() => {
+		const m = h.rt.members.get("admitted");
+		if (m && !admittedSnap && admittedTurn === 1 && m.awaiting && m.phase === "starting" && m.delivery?.status === "admitted") {
+			const preDeliveryId = m.delivery.id;
+			const s = m.session as { wakeSources?: unknown; endRun?: () => void } | undefined;
+			if (s) {
+				s.wakeSources = undefined;
+				s.endRun?.();
+			}
+			admittedSnap = {
+				preDeliveryId,
+				postDeliveryId: m.delivery?.id,
+				postDeliveryStatus: m.delivery?.status,
+				phase: m.phase,
+				redeliveryAttempts: m.redeliveryAttempts,
+				nudgePending: m.nudgePending,
+				cycleCause: m.cycle?.cause,
+				foldReminder: m.reminders.fold,
+			};
+		}
+	});
+	h.factory.brains.set("admitted", async t => {
+		admittedTurn++;
+		admittedInputs.push(t.input);
+		if (admittedTurn === 1) {
+			t.session.wakeSources = { jobs: ["build-2"], agents: [], queued: false };
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			return;
+		}
+		await t.call("post_message", { text: "@coordinator [done] admitted wake kept intact" });
+	});
+	await h.swarm({ action: "add", name: "admitted", brief: "admitted pause work", model: "mock/worker-a", autobio: true });
+	await until(() => admittedTurn === 2 && h.member("admitted").phase === "idle", 2000, "admitted completed 2 turns");
+	offAdmitted();
+	expect(admittedSnap).toBeDefined();
+	expect(admittedSnap!.postDeliveryId).toBe(admittedSnap!.preDeliveryId);
+	expect(admittedSnap!.postDeliveryStatus).toBe("admitted");
+	expect(admittedSnap!.phase).toBe("starting");
+	expect(admittedSnap!.redeliveryAttempts).toBe(0);
+	expect(admittedSnap!.nudgePending).toBe(false);
+	expect(admittedSnap!.cycleCause).toBe("brief");
+	expect(admittedSnap!.foldReminder).toContain("then post your result on the board");
+	expect(admittedInputs[1]).toContain("Your staged memory fold published; continue your task, then post your result");
+	expect(admittedInputs[1]).not.toContain("You were asked something and have not posted");
+});
+
+test("v0.4.1: terminal post -> nudge -> stop does not re-wake, progress post -> nudge DOES resume, and new addressed work supersedes terminal report & stale standby", async () => {
+	expect(isTerminalWorkerReport("@coordinator [done] finished")).toBe(true);
+	expect(isTerminalWorkerReport("@coordinator [done]")).toBe(true);
+	expect(isTerminalWorkerReport("@coordinator: [done] summary")).toBe(true);
+	expect(isTerminalWorkerReport("@coordinator, [blocked] need decision")).toBe(true);
+	expect(isTerminalWorkerReport("@lead @verifier [DONE] verified")).toBe(true);
+	expect(isTerminalWorkerReport("[done] standalone")).toBe(true);
+	expect(isTerminalWorkerReport("@coordinator progress 1/3")).toBe(false);
+	expect(isTerminalWorkerReport("@coordinator working; will post [done] when ready")).toBe(false);
+
+	harness(true);
+	const nudgeMsg = {
+		role: "custom" as const,
+		customType: "autobio-nudge",
+		content: "[autobio] End your turn now.",
+		display: false,
+		attribution: "agent" as const,
+	};
+
+	// 1. Terminal [done] post BEFORE autobio-nudge (e.g. post_message's own turn_end fires nudge) -> NO spurious wake.
+	let doneThenNudgeRuns = 0;
+	h.factory.brains.set("donefirst", async t => {
+		doneThenNudgeRuns++;
+		await t.call("post_message", { text: "@coordinator [done] all finished before nudge" });
+		t.session.emit({ type: "message_start", message: nudgeMsg });
+		t.session.emit({ type: "message_end", message: nudgeMsg });
+	});
+	await h.swarm({ action: "add", name: "donefirst", brief: "finish and report", model: "mock/worker-a", autobio: true });
+	await until(() => h.member("donefirst").phase === "idle", 2000, "donefirst idle");
+	await new Promise(r => setTimeout(r, 40));
+	expect(doneThenNudgeRuns).toBe(1);
+	expect(h.member("donefirst").reminders.fold).toBeUndefined();
+
+	// 2. Terminal [blocked] post BEFORE autobio-nudge -> NO spurious wake.
+	let blockedRuns = 0;
+	h.factory.brains.set("blockedfirst", async t => {
+		blockedRuns++;
+		await t.call("post_message", { text: "@coordinator [blocked] need schema decision" });
+		t.session.emit({ type: "message_start", message: nudgeMsg });
+		t.session.emit({ type: "message_end", message: nudgeMsg });
+	});
+	await h.swarm({ action: "add", name: "blockedfirst", brief: "check schema", model: "mock/worker-a", autobio: true });
+	await until(() => h.member("blockedfirst").phase === "idle", 2000, "blockedfirst idle");
+	await new Promise(r => setTimeout(r, 40));
+	expect(blockedRuns).toBe(1);
+	expect(h.member("blockedfirst").reminders.fold).toBeUndefined();
+
+	// 3. Earlier PROGRESS post -> more work -> autobio-nudge -> clean pause -> DOES resume automatically!
+	const progInputs: string[] = [];
+	let progTurn = 0;
+	h.factory.brains.set("progressor", async t => {
+		progTurn++;
+		progInputs.push(t.input);
+		if (progTurn === 1) {
+			await t.call("post_message", { text: "@coordinator progress 1/3; will post [done] when finished" });
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			return;
+		}
+		await t.call("post_message", { text: "@coordinator [done] finished after progress pause" });
+	});
+	await h.swarm({ action: "add", name: "progressor", brief: "multi-step task", model: "mock/worker-a", autobio: true });
+	await until(() => progTurn === 2 && h.member("progressor").phase === "idle", 2000, "progressor resumed and finished");
+	expect(progInputs[1]).toContain("Your staged memory fold published; continue your task");
+
+	// 4. Terminal [done] post -> mid-turn addressed aside supersedes completion -> autobio-nudge -> clean pause -> DOES resume!
+	const supInputs: string[] = [];
+	let supStep = 0;
+	h.factory.brains.set("supersede", async t => {
+		supStep++;
+		supInputs.push(t.input);
+		if (supStep === 1) {
+			await t.call("post_message", { text: "@coordinator [done] part 1 complete" });
+			// Coordinator sends follow-up work while worker is still in the same run (queued as mid-turn aside).
+			await h.post("@supersede also handle part 2");
+			// Wait one microtask so the mid-turn aside dispatches into ScriptedSession.#asides before this step finishes.
+			await new Promise(r => setTimeout(r, 10));
+			return;
+		}
+		if (supStep === 2) {
+			// Same run (step 2 driven by mid-turn aside, NO new agent_start): now obey autobio-nudge!
+			expect(t.input).toContain("also handle part 2");
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			return;
+		}
+		await t.call("post_message", { text: "@coordinator [done] part 2 complete after fold" });
+	});
+	await h.swarm({ action: "add", name: "supersede", brief: "do part 1", model: "mock/worker-a", autobio: true });
+	await until(() => supStep === 3 && h.member("supersede").phase === "idle", 2500, "supersede resumed for part 2");
+	expect(supInputs[2]).toContain("Your staged memory fold published; continue your task");
+	expect(h.rt.board.messages.some(m => m.agent === "supersede" && m.text.includes("part 2 complete after fold"))).toBe(true);
+
+	// 5. Stale end_turn standby superseded by mid-turn addressed aside (same run, NO agent_start, cycle already posted)
+	//    -> obeys fresh autobio-nudge -> DOES resume automatically, while keeping endTurnRun latch for swarm_wait!
+	const staleInputs: string[] = [];
+	let staleStep = 0;
+	let endTurnRunDuringStep2 = -1;
+	let runIdDuringStep2 = -1;
+	h.factory.brains.set("stalestandby", async t => {
+		staleStep++;
+		staleInputs.push(t.input);
+		if (staleStep === 1) {
+			await t.call("post_message", { text: "@coordinator phase 1 progress" });
+			const w = await t.call("swarm_wait", {});
+			expect(w.details.woke).toBe("end_turn");
+			// Before this step closes, coordinator sends new addressed work -> delivered as mid-turn aside!
+			await h.post("@stalestandby take urgent follow-up B");
+			await new Promise(r => setTimeout(r, 10));
+			return;
+		}
+		if (staleStep === 2) {
+			expect(t.input).toContain("take urgent follow-up B");
+			// Same runId as step 1, and once-per-run endTurnRun latch is STILL preserved for swarm_wait!
+			endTurnRunDuringStep2 = h.member("stalestandby").endTurnRun;
+			runIdDuringStep2 = h.member("stalestandby").runId;
+			t.session.emit({ type: "message_start", message: nudgeMsg });
+			t.session.emit({ type: "message_end", message: nudgeMsg });
+			return;
+		}
+		await t.call("post_message", { text: "@coordinator [done] follow-up B finished after fold" });
+	});
+	await h.swarm({ action: "add", name: "stalestandby", brief: "do phase 1", model: "mock/worker-a", autobio: true });
+	await until(() => staleStep === 3 && h.member("stalestandby").phase === "idle", 2500, "stalestandby resumed for follow-up B");
+	expect(endTurnRunDuringStep2).toBe(runIdDuringStep2);
+	expect(staleInputs[2]).toContain("Your staged memory fold published; continue your task");
+	expect(h.rt.board.messages.some(m => m.agent === "stalestandby" && m.text.includes("follow-up B finished after fold"))).toBe(true);
+
+	// 6. Conversely, standby (woke: end_turn) followed directly by autobio-nudge with NO new work -> NO spurious wake.
+	let quietStandbyRuns = 0;
+	h.factory.brains.set("quietstandby", async t => {
+		quietStandbyRuns++;
+		await t.call("post_message", { text: "@coordinator status update" });
+		const w = await t.call("swarm_wait", {});
+		expect(w.details.woke).toBe("end_turn");
+		t.session.emit({ type: "message_start", message: nudgeMsg });
+		t.session.emit({ type: "message_end", message: nudgeMsg });
+	});
+	await h.swarm({ action: "add", name: "quietstandby", brief: "report status and stand by", model: "mock/worker-a", autobio: true });
+	await until(() => h.member("quietstandby").phase === "idle", 2000, "quietstandby idle");
+	await new Promise(r => setTimeout(r, 40));
+	expect(quietStandbyRuns).toBe(1);
+	expect(h.member("quietstandby").reminders.fold).toBeUndefined();
 });

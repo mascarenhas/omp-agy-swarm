@@ -14,7 +14,7 @@ interface ConfigEntry {
 	version?: number;
 	enabled?: boolean;
 	agentProfile?: { name?: string; path?: string } | null;
-	overrides?: { enableInSubagents?: boolean; headConversationTokens?: number; profileReadOnly?: boolean };
+	overrides?: { enableInSubagents?: boolean; headConversationTokens?: number; profileReadOnly?: boolean; pauseNudgeMode?: string };
 }
 
 function readConfig(ctx: ExtensionContext): ConfigEntry | undefined {
@@ -51,8 +51,10 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 	let profileName: string | undefined;
 	let profilePath: string | undefined;
 	let profileReadOnly = false;
+	let pauseNudgeMode: string | undefined;
+	let stagedFold = false;
+	let nudgedOnce = false;
 	let lastCtx: ExtensionContext | undefined;
-
 	pi.registerTool({
 		name: "autobio_fold",
 		label: "autobio_fold",
@@ -76,10 +78,10 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text",
-						text: `FAKE-FOLD-OK sid=${sid} hasBrief=${hasBrief} readOnly=${profileReadOnly} models=${modelCount} model=${modelId}`,
+						text: `FAKE-FOLD-OK sid=${sid} hasBrief=${hasBrief} readOnly=${profileReadOnly} pauseNudgeMode=${pauseNudgeMode ?? "none"} models=${modelCount} model=${modelId}`,
 					},
 				],
-				details: { status: "folded", sid, hasBrief, profileReadOnly, modelCount, modelId },
+				details: { status: "folded", sid, hasBrief, profileReadOnly, pauseNudgeMode, modelCount, modelId },
 			};
 		},
 	});
@@ -93,16 +95,19 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 			profileName = cfg.agentProfile?.name;
 			profilePath = cfg.agentProfile?.path;
 			profileReadOnly = cfg.overrides?.profileReadOnly === true;
+			pauseNudgeMode = cfg.overrides?.pauseNudgeMode;
 		} else if (mainEnvProfile && existsSync(mainEnvProfile)) {
 			active = true;
 			profileName = "main-persona";
 			profilePath = mainEnvProfile;
 			profileReadOnly = false;
+			pauseNudgeMode = undefined;
 		} else {
 			active = false;
 			profileName = undefined;
 			profilePath = undefined;
 			profileReadOnly = false;
+			pauseNudgeMode = undefined;
 		}
 		if (active) {
 			const tools = pi.getActiveTools();
@@ -174,9 +179,69 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 		return { systemPrompt: [...event.systemPrompt, headBlock] };
 	});
 
+	pi.on("turn_end", (event, ctx) => {
+		lastCtx = ctx;
+		if (!active || nudgedOnce) return;
+		if (process.env.FAKE_AUTOBIO_NUDGE_ON_TOOL !== "1") return;
+		if (pauseNudgeMode !== "nudge-only") return;
+		const toolResults = (event as { toolResults?: unknown[] }).toolResults;
+		if (!Array.isArray(toolResults) || toolResults.length === 0) return;
+		nudgedOnce = true;
+		stagedFold = true;
+		pi.sendMessage(
+			{
+				customType: "autobio-nudge",
+				content:
+					"[autobio] Context reached 520000 of 600000 tokens (hard threshold 510000) with a staged fold ready (L1-001), which cannot publish mid tool loop on this model. End your turn now with a brief status line and no tool calls so the staged fold can publish before work resumes on the folded context.",
+				display: false,
+				attribution: "agent",
+			},
+			{ deliverAs: "aside" },
+		);
+	});
+
 	pi.on("agent_end", (_e, ctx) => {
 		lastCtx = ctx;
 		if (!active) return;
+		if (stagedFold) {
+			stagedFold = false;
+			const branch = ctx.sessionManager.getBranch();
+			const msgEntries = branch.filter(e => e.type === "message" || e.type === "custom_message");
+			const first = msgEntries[0];
+			const last = msgEntries.at(-1);
+			const now = Date.now();
+			if (first && last) {
+				pi.appendEntry("omp-autobio:state", {
+					version: 1,
+					headEndEntryId: null,
+					segments: [
+						{
+							id: "L1-001",
+							level: 1,
+							startTurn: 1,
+							endTurn: 1,
+							startEntryId: first.id,
+							endEntryId: last.id,
+							startTimestamp: now - 1000,
+							endTimestamp: now,
+							rawTokens: 5000,
+							summaryTokens: 180,
+							toolsUsed: ["read"],
+							authoredByModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "mock/worker-a",
+							summary: "I read the autobio skill and paused for the staged fold.",
+							createdAt: now,
+						},
+					],
+					nextSeq: 2,
+					commitLeafEntryId: last.id,
+					prefixCommitLeafEntryId: last.id,
+					lastSystemPromptDigest: "nudge-digest",
+					prefixGeneration: 1,
+					stats: { foldCount: 1, halvingCount: 0, lastFoldAt: now, lastFoldTokensBefore: 5000, lastFoldTokensAfter: 180 },
+				});
+			}
+			return;
+		}
 		// Once two distinct turns have completed on the parent branch, commit a 100% upstream-valid
 		// v1 state with a non-null headEndEntryId (Turn 1 end) and a segment covering Turn 2 so
 		// fork tests prove compiled segment & Head preservation on autobio->autobio forks.

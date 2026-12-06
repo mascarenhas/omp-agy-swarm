@@ -7,7 +7,7 @@ import { type CycleCause, type Member, roleDefaultMode } from "./member.ts";
 import { startBoundarySwitch } from "./models.ts";
 import type { HostMessage, WorkerEvent } from "./ports.ts";
 import { modelKey } from "./ports.ts";
-import { failureNotice } from "./prompts.ts";
+import { failureNotice, foldResumeReminder } from "./prompts.ts";
 import type { SwarmRuntime } from "./runtime.ts";
 
 export function startCycle(m: Member, cause: CycleCause, direct: boolean): void {
@@ -16,6 +16,26 @@ export function startCycle(m: Member, cause: CycleCause, direct: boolean): void 
 
 export function closeCycle(m: Member): void {
 	m.cycle = undefined;
+}
+
+const TERMINAL_WORKER_REPORT_RE = /^(?:@(?:[a-z][a-z0-9_-]{0,31}|#[a-z0-9_-]+)[,:]?\s+)*\[(?:done|blocked)\](?=$|[\s:.,;-])/i;
+
+/** Whether a worker board post is a terminal completion/blocker report (`@… [done]` or `@… [blocked]`). */
+export function isTerminalWorkerReport(text: string): boolean {
+	return TERMINAL_WORKER_REPORT_RE.test(text.trimStart());
+}
+
+/** Whether an autobio worker stopped cleanly to obey a mid-loop `autobio-nudge` pause aside. */
+function isFoldPauseEligible(m: Member, runId: number, stop: string | undefined, nudged: boolean): boolean {
+	return (
+		nudged &&
+		m.autobio &&
+		m.role === "worker" &&
+		stop === "stop" &&
+		m.stats.posts === m.postsAtAutobioNudge &&
+		!(m.terminalReportRunId === runId && m.terminalReportEpoch === m.workEpoch) &&
+		!(m.standbyRunId === runId && m.standbyEpoch === m.workEpoch)
+	);
 }
 
 /** §6.7 silent-finish nudge eligibility. */
@@ -48,12 +68,26 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 		// Inbound board messages are not worker activity (including a stale receipt).
 		return;
 	}
+	if (msg?.role === "custom" && msg.customType === "autobio-nudge") {
+		if (ev.type === "message_end" && m.autobio && m.role === "worker") {
+			m.autobioNudgeRunId = m.runId;
+			m.postsAtAutobioNudge = m.stats.posts;
+		}
+		// System-injected fold-pause aside is not worker activity.
+		return;
+	}
 	m.tracker.touch();
 	m.stuckNotified = false;
 	switch (ev.type) {
 		case "agent_start":
 			m.awaiting = false;
+			m.foldPauseRunId = -1;
 			m.postsAtLoopStart = m.stats.posts;
+			// If another wake (background job result, direct user steer, etc.) started this run on the
+			// folded context before our fold-resume delivery dispatched, drop the superseded fold reminder.
+			if (m.reminders.fold !== undefined && !(m.delivery?.status === "dispatched" && m.delivery.reminderKeys.includes("fold"))) {
+				delete m.reminders.fold;
+			}
 			// A run's first loop records the cost-cap refusal it starts with (19.0.1 emits agent_start
 			// per model loop; later loops of the same run keep the first record).
 			if (m.runId === m.settledRun) {
@@ -96,17 +130,23 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 			m.stats.steps++;
 			rt.changedActivity();
 			return;
-		case "agent_pause":
+		case "agent_pause": {
 			if (!("awaiting" in ev) || !ev.awaiting || m.awaiting || m.session?.isStreaming) return;
 			m.awaiting = true;
 			m.nudgePending = false;
 			m.tracker.onRunEnd();
 			const stop = m.session?.getLastAssistantMessage()?.stopReason;
 			const refusal = m.session?.costCapRefusal;
-			if (stop !== "error" && stop !== "aborted" && (!refusal || refusal === m.costRefusalSeen)) {
+			const cleanPause = stop !== "error" && stop !== "aborted" && (!refusal || refusal === m.costRefusalSeen);
+			if (cleanPause) {
 				m.failure = null;
 				m.retryToken = false;
 			}
+			const nudgedThisRun = m.autobioNudgeRunId === m.runId;
+			if (nudgedThisRun) m.autobioNudgeRunId = -1;
+			const pausedForFold = cleanPause && isFoldPauseEligible(m, m.runId, stop, nudgedThisRun);
+			const foldPause = pausedForFold && !rt.finishing && !rt.spendExceeded();
+			if (pausedForFold && m.op?.kind !== "switch" && !m.waiter) m.foldPauseRunId = m.runId;
 			// A paused run can still own an aside queued by the host.
 			if (m.delivery && !m.delivery.addressedSeqs) release(rt, m, "the loop paused before the wake was received");
 			if (m.op?.kind !== "switch" && !m.waiter) {
@@ -114,13 +154,18 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 				m.wakeMode = roleDefaultMode(m.role);
 				m.waitSince = m.lastReadSeq;
 			}
-			rt.changed();
 			if (m.pendingSwitch && !m.op && m.phase === "idle") {
+				rt.changed();
 				startBoundarySwitch(rt, m);
 				return;
 			}
+			if (foldPause && m.op?.kind !== "switch" && !m.waiter) {
+				m.reminders.fold = foldResumeReminder(true);
+			}
 			reconcile(rt, m);
+			rt.changed();
 			return;
+		}
 		case "agent_end":
 			if (m.session?.isStreaming) return;
 			if (m.awaiting) {
@@ -184,18 +229,47 @@ export function settleRun(rt: SwarmRuntime, m: Member, error?: string): void {
 	if (rt.closing || m.killed) return;
 	m.tracker.onRunEnd();
 	const queuedAside = m.delivery?.addressedSeqs !== undefined;
-	if (m.delivery) release(rt, m, "the run ended before the wake was received");
+	const handedOffFold = m.foldPauseRunId === runId;
+	if (handedOffFold) m.foldPauseRunId = -1;
+	const nudgedThisRun = m.autobioNudgeRunId === runId;
+	if (nudgedThisRun) m.autobioNudgeRunId = -1;
+	const refusal = m.session?.costCapRefusal;
+	const costFailure = !error && !!refusal && refusal !== m.costRefusalSeen;
+	const last = m.session?.getLastAssistantMessage();
+	const cleanStop = !error && !costFailure && last?.stopReason === "stop";
+	// When an awaiting pause already handed off a fold-resume wake (admitted or dispatched) for this
+	// same run and the last background wake source disappeared before the next `agent_start`, keep that
+	// wake and the preserved cycle intact instead of releasing it and raising a silent-finish scold.
+	const keepFoldDelivery =
+		handedOffFold &&
+		cleanStop &&
+		m.op?.kind !== "switch" &&
+		!rt.finishing &&
+		!rt.spendExceeded() &&
+		!m.pendingSwitch &&
+		!!m.delivery &&
+		!m.delivery.addressedSeqs;
+	if (m.delivery && !keepFoldDelivery) release(rt, m, "the run ended before the wake was received");
 	if (m.op?.kind === "switch") return;
 	if (m.role === "worker") rt.progress();
+	if (keepFoldDelivery) {
+		m.failure = null;
+		m.retryToken = false;
+		if (m.delivery?.status === "admitted" && m.reminders.fold !== undefined) {
+			m.reminders.fold = foldResumeReminder(false);
+		}
+		rt.writeMetrics();
+		rt.changed();
+		return;
+	}
 	// The host's cost gate refused a request of this run: a cost failure whatever the stop reason.
-	const refusal = m.session?.costCapRefusal;
-	if (!error && refusal && refusal !== m.costRefusalSeen) {
+	if (costFailure && refusal) {
 		m.costRefusalSeen = refusal;
 		failurePath(rt, m, refusal.message, "cost");
 		return;
 	}
-	const last = m.session?.getLastAssistantMessage();
 	if (!error && last?.stopReason === "aborted") {
+		delete m.reminders.fold;
 		closeCycle(m);
 		m.phase = "idle";
 		m.wakeMode = roleDefaultMode(m.role);
@@ -213,16 +287,26 @@ export function settleRun(rt: SwarmRuntime, m: Member, error?: string): void {
 	}
 	m.failure = null;
 	m.retryToken = false;
-	const due = nudgeDue(rt, m);
-	if (due && m.cycle) m.cycle.nudged = true;
-	closeCycle(m);
-	if (due) m.nudgePending = true;
+	const pausedForFold =
+		handedOffFold || isFoldPauseEligible(m, runId, last?.stopReason, nudgedThisRun);
+	const resumeFoldPause = pausedForFold && !rt.finishing && !rt.spendExceeded();
+	if (!resumeFoldPause) {
+		delete m.reminders.fold;
+		const due = !pausedForFold && nudgeDue(rt, m);
+		if (due && m.cycle) m.cycle.nudged = true;
+		closeCycle(m);
+		if (due) m.nudgePending = true;
+	}
 	m.phase = "idle";
 	m.wakeMode = roleDefaultMode(m.role);
 	m.waitSince = m.lastReadSeq;
 	if (m.pendingSwitch) {
+		delete m.reminders.fold;
 		startBoundarySwitch(rt, m);
 		return;
+	}
+	if (resumeFoldPause && (!handedOffFold || m.reminders.fold !== undefined)) {
+		m.reminders.fold = foldResumeReminder(false);
 	}
 	rt.writeMetrics();
 	rt.changed();
@@ -250,6 +334,8 @@ export function failurePath(rt: SwarmRuntime, m: Member, rawText: string, kindHi
 	m.retryToken = kind !== "cost" && count < 2 && (newer || briefOwed);
 	closeCycle(m);
 	m.nudgePending = false;
+	m.foldPauseRunId = -1;
+	delete m.reminders.fold;
 	m.phase = "idle";
 	m.wakeMode = roleDefaultMode(m.role);
 	m.waitSince = m.lastReadSeq;

@@ -188,6 +188,7 @@ function reserveGate(rt: SwarmRuntime): string {
 		text,
 		carriesPosts: page.messages.length > 0,
 		carriesBrief: false,
+		addressed: false,
 		direct: false,
 		cause: "post",
 		runIdAtDispatch: c.runId,

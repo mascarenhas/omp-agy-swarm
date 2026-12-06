@@ -42,7 +42,7 @@ import {
 	WorkerAutobioError,
 	WorkerStartupUnstopped,
 } from "./ports.ts";
-import { compactedReminder, deliveryIdOf, onWorkerEvent } from "./settle.ts";
+import { compactedReminder, deliveryIdOf, isTerminalWorkerReport, onWorkerEvent } from "./settle.ts";
 import { claim, standsByAtTurnEnd, turnEndModel } from "./waits.ts";
 import { addWorktree, cwdInside, type DisposeResult, discardFreshWorktree, disposeWorkspace, type GitRunner, type PreparedGroup, prepareGroup, verifyWorktree, workspaceScope } from "./workspace.ts";
 import { autobioProfileMarkdown, autobioProfileName, directMessageText, forkPinMarker, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
@@ -731,6 +731,10 @@ export class SwarmRuntime {
 		if (!posted.control) {
 			author.stats.posts++;
 			if (author.cycle) author.cycle.posted = true;
+			if (author.role === "worker" && isTerminalWorkerReport(text)) {
+				author.terminalReportRunId = author.runId;
+				author.terminalReportEpoch = author.workEpoch;
+			}
 			if (!author.isRoleWorker) this.progress();
 		}
 		const { woke, stopped } = posted.control ? { woke: [], stopped: [] } : this.#wakeEngine(posted);
@@ -855,7 +859,10 @@ export class SwarmRuntime {
 				messageText(ev.message).trim() === expected
 			) {
 				m.claimedSteerReceipts.add(ev.message);
-				confirmed = true;
+				if (!confirmed) {
+					confirmed = true;
+					m.workEpoch++;
+				}
 				releasePending();
 				finish({ ok: true, mode: wasStreaming ? "steered" : "started" });
 			}
@@ -885,7 +892,10 @@ export class SwarmRuntime {
 					finish({ ok: false, error: errMsg });
 					return;
 				}
-				confirmed = true;
+				if (!confirmed) {
+					confirmed = true;
+					m.workEpoch++;
+				}
 				releasePending();
 				finish({ ok: true, mode: wasStreaming ? "steered" : "started" });
 			},
@@ -1358,6 +1368,15 @@ export class SwarmRuntime {
 		m.delivery = undefined;
 		m.pendingSwitch = undefined;
 		m.nudgePending = false;
+		m.autobioNudgeRunId = -1;
+		m.postsAtAutobioNudge = 0;
+		m.foldPauseRunId = -1;
+		m.terminalReportRunId = -1;
+		m.terminalReportEpoch = -1;
+		m.standbyRunId = -1;
+		m.standbyEpoch = -1;
+		delete m.reminders.resume;
+		delete m.reminders.fold;
 		clearTimeout(m.reconcileTimer);
 		m.reconcileTimer = undefined;
 		if (m.waiter) claim(this, m, m.waiter.id, reason);
@@ -1578,6 +1597,9 @@ export class SwarmRuntime {
 		if (m.op) return { error: `${m.name} is busy (${m.op.kind}); wait until it is idle before merging` };
 		if (
 			m.delivery ||
+			m.reconcileTimer !== undefined ||
+			m.reminders.resume !== undefined ||
+			m.reminders.fold !== undefined ||
 			m.pendingSteers > 0 ||
 			(m.phase !== "idle" && m.phase !== "parked") ||
 			m.hostWorking ||
@@ -1690,7 +1712,7 @@ export class SwarmRuntime {
 				else if (m.phase === "stopped") was = "stopped";
 				else if (m.phase === "parked") was = m.waiter?.deadline !== undefined ? "waiting with a timeout" : asyncWork ? "in swarm_wait with background work" : pendingSteer ? "pending direct message" : "";
 				else if (asyncWork) was = m.hostWorking || m.phase === "working" ? "working with pending background work" : "waiting on background work";
-				else if (m.phase === "idle") was = pendingSteer ? "pending direct message" : m.delivery || m.reconcileTimer ? "about to be woken" : m.nudgePending ? "owed a nudge" : "";
+				else if (m.phase === "idle") was = pendingSteer ? "pending direct message" : m.delivery || m.reconcileTimer || m.reminders.resume !== undefined || m.reminders.fold !== undefined ? "about to be woken" : m.nudgePending ? "owed a nudge" : "";
 				else was = "working";
 				if (!was && unread.length === 0 && notices === 0) continue;
 				const item: AbandonedItem = { name: m.name, was: was || "waiting", ...(unread.length ? { unread } : {}), ...(notices ? { notices } : {}) };
@@ -1721,6 +1743,10 @@ export class SwarmRuntime {
 				clearTimeout(m.reconcileTimer);
 				m.reconcileTimer = undefined;
 				m.nudgePending = false;
+				m.autobioNudgeRunId = -1;
+				m.foldPauseRunId = -1;
+				delete m.reminders.resume;
+				delete m.reminders.fold;
 				m.notices = [];
 				if (m.waiter && m.waiter.deadline !== undefined) claim(this, m, m.waiter.id, "aborted");
 				const running = m.phase === "working" || m.phase === "resuming" || m.phase === "starting" || m.phase === "switching";

@@ -23,6 +23,11 @@ function namesDirectly(rt: SwarmRuntime, m: Member, posts: readonly BoardMessage
 	return posts.some(p => p.agent !== m.name && rt.board.addressees(p, [m.name]).mentions.includes(m.name));
 }
 
+/** Whether some post on the page addressed this member (`@name`, group prefix, `@all`, or subscribed `@#channel`). */
+function hasAddressedPost(m: Member, posts: readonly BoardMessage[]): boolean {
+	return posts.some(p => p.agent !== m.name && p.ring.mentions.has(m.name));
+}
+
 /** Where a member's next page starts: its cursor, or above posts it abandoned. */
 export function pageFloor(m: Member): number {
 	return Math.max(m.lastReadSeq, m.wakeFloor);
@@ -73,6 +78,7 @@ export function presentToolResult(
 		toolCallId,
 		carriesPosts: page.messages.length > 0,
 		carriesBrief: false,
+		addressed: hasAddressedPost(m, page.messages),
 		direct: namesDirectly(rt, m, page.messages),
 		cause,
 		runIdAtDispatch: m.runId,
@@ -94,7 +100,7 @@ export function presentToolResult(
 }
 
 /** Registers a plain own-view read as a `tool` delivery (cursor moves on its receipt). */
-export function registerReadDelivery(rt: SwarmRuntime, m: Member, toolCallId: string, page: Page): void {
+export function registerReadDelivery(rt: SwarmRuntime, m: Member, toolCallId: string, page: Page, addressed = false): void {
 	const aside = m.delivery;
 	if (aside && (!aside.addressedSeqs || aside.status !== "dispatched" || aside.duringAsideRead)) return;
 	const read: Delivery = {
@@ -110,6 +116,7 @@ export function registerReadDelivery(rt: SwarmRuntime, m: Member, toolCallId: st
 		readSeqs: aside?.addressedSeqs?.length ? page.messages.map(p => p.seq) : undefined,
 		carriesPosts: false,
 		carriesBrief: false,
+		addressed,
 		direct: false,
 		cause: "post",
 		runIdAtDispatch: m.runId,
@@ -156,8 +163,15 @@ export function acknowledge(rt: SwarmRuntime, m: Member, d: Delivery): void {
 	}
 	for (const k of d.reminderKeys) delete m.reminders[k];
 	if (d.carriesBrief) m.briefPresented = true;
+	if (d.carriesBrief || d.addressed || d.noticeIds.length > 0) m.workEpoch++;
 	if (d.carriesBrief) startCycle(m, "brief", true);
-	else if (d.carriesPosts && !d.addressedSeqs) startCycle(m, d.cause, d.direct);
+	else if (
+		d.carriesPosts &&
+		!d.addressedSeqs &&
+		(d.direct || !m.cycle || m.cycle.posted || (m.cycle.cause !== "brief" && !m.cycle.direct))
+	) {
+		startCycle(m, d.cause, d.direct);
+	}
 	if (d.carriesPosts || d.carriesBrief || d.noticeIds.length) m.stats.wakes++;
 	m.delivery = d.duringAsideRead;
 	m.redeliveryAttempts = 0;
@@ -185,6 +199,7 @@ export function settleToolDelivery(rt: SwarmRuntime, m: Member, toolCallId: stri
 	d.duringAsideRead = undefined;
 	if (!isError) {
 		acknowledgePosts(rt, m, read);
+		if (read.addressed) m.workEpoch++;
 		rt.scheduleFlush();
 		rt.changed();
 	}
@@ -256,7 +271,12 @@ export function reconcile(rt: SwarmRuntime, m: Member): void {
 	if (midTurn ? needsBrief(m) : m.phase !== "idle" || m.hostWorking || isStreaming(rt, m)) return;
 	const need =
 		m.notices.length > 0 ||
-		(!midTurn && (needsBrief(m) || hasBriefBacklog(m) || m.nudgePending || m.reminders.resume !== undefined)) ||
+		(!midTurn &&
+			(needsBrief(m) ||
+				hasBriefBacklog(m) ||
+				m.nudgePending ||
+				m.reminders.resume !== undefined ||
+				m.reminders.fold !== undefined)) ||
 		wakePendingFor(rt, m, midTurn ? "mentions" : roleDefaultMode(m.role), 1).length > 0;
 	if (!need) return;
 	const now = Date.now();
@@ -288,6 +308,7 @@ export function admitDelivery(rt: SwarmRuntime, m: Member): boolean {
 		reminderKeys: [],
 		carriesPosts: false,
 		carriesBrief: false,
+		addressed: false,
 		direct: false,
 		cause: "post",
 		runIdAtDispatch: m.runId,
@@ -354,6 +375,7 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 		});
 		d.carriesBrief = true;
 		d.carriesPosts = early.length > 0;
+		d.addressed = true;
 		d.through = truncated ? page.next_since : Math.max(floor, m.briefSeq);
 		d.cause = "brief";
 		d.direct = true;
@@ -392,10 +414,11 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 		d.through = page.next_since;
 		if (d.addressedSeqs) for (const p of page.messages) d.addressedSeqs.push(p.seq);
 		d.carriesPosts = page.messages.length > 0;
+		d.addressed = hasAddressedPost(m, page.messages);
 		d.direct = namesDirectly(rt, m, page.messages);
 		d.noticeIds = notices.map(n => n.id);
 		d.reminderKeys = reminderEntries.map(([k]) => k);
-		d.cause = d.carriesPosts ? "post" : notices.length ? "notice" : m.reminders.resume ? "resume" : "nudge";
+		d.cause = d.carriesPosts ? "post" : notices.length ? "notice" : (m.reminders.resume || m.reminders.fold) ? "resume" : "nudge";
 	}
 	d.text = text;
 	d.status = "dispatched";

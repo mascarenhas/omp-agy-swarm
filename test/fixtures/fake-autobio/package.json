@@ -1,6 +1,6 @@
 {
   "name": "omp-autobio",
-  "version": "0.2.0-fixture",
+  "version": "0.2.3-fixture",
   "private": true,
   "type": "module",
   "omp": { "extensions": ["./index.ts"] }
