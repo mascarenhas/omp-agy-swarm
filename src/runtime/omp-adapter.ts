@@ -117,6 +117,17 @@ export function supportsAutobioForkFeatures(version: string | undefined): boolea
 	return major > 0 || (major === 0 && minor >= 2);
 }
 
+/** Whether an `omp-autobio` package version supports v0.2.3+ `pauseNudgeMode` (`"nudge-only"` for orchestrated workers). */
+export function supportsAutobioPauseNudge(version: string | undefined): boolean {
+	if (!version) return false;
+	const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+	if (!m) return false;
+	const major = Number(m[1]);
+	const minor = Number(m[2]);
+	const patch = Number(m[3]);
+	return major > 0 || minor > 2 || (minor === 2 && patch >= 3);
+}
+
 function findPackageInfo(entryPath: string, expectedName: string): PackageInfo | undefined {
 	if (!entryPath || entryPath.startsWith("<")) return undefined;
 	const candidates = [entryPath];
@@ -151,6 +162,8 @@ export interface AutobioHostExtension {
 	version?: string;
 	/** True when `omp-autobio >= 0.2.0` is loaded and exposes `profileReadOnly` / pinned barriers / range summarization. */
 	supportsForkFeatures: boolean;
+	/** True when `omp-autobio >= 0.2.3` is loaded and accepts `pauseNudgeMode: "nudge-only"`. */
+	supportsPauseNudge: boolean;
 }
 
 export interface RegisteredToolRef {
@@ -180,7 +193,8 @@ export function matchAutobioExtension(
 		if (ownsTool) {
 			const supportsForkFeatures =
 				supportsAutobioForkFeatures(pkg.version) && (hasSummarizeRangeListener ?? true);
-			return { prepared, packageRoot: pkg.root, version: pkg.version, supportsForkFeatures };
+			const supportsPauseNudge = supportsAutobioPauseNudge(pkg.version);
+			return { prepared, packageRoot: pkg.root, version: pkg.version, supportsForkFeatures, supportsPauseNudge };
 		}
 	}
 	return undefined;
@@ -2334,18 +2348,39 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					if (o.mode.kind === "revive" && o.autobio?.inheritedPrefix && revivalNeedsColdPrefixFence(inheritedPlan, exactWireCache, targetModelKey)) {
 						appendColdPrefixFence(sessionManager);
 					}
+					if (o.autobio && o.mode.kind === "revive" && autobioHost?.supportsPauseNudge && !autobioSeeded) {
+						autobioSeeded = true;
+						const existingCfg = effectiveAutobioConfig(
+							sessionManager.getBranch() as readonly { type?: string; customType?: string; data?: unknown }[],
+						);
+						if (existingCfg && existingCfg.overrides?.pauseNudgeMode !== "nudge-only") {
+							sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
+								version: 1,
+								enabled: existingCfg.enabled ?? true,
+								...(existingCfg.agentProfile !== undefined ? { agentProfile: existingCfg.agentProfile } : {}),
+								overrides: {
+									...(existingCfg.overrides ?? {}),
+									pauseNudgeMode: "nudge-only",
+								},
+							});
+						}
+					}
 					if (o.autobio && o.mode.kind !== "revive" && !autobioSeeded) {
 						autobioSeeded = true;
+						const pauseOverride = autobioHost?.supportsPauseNudge ? { pauseNudgeMode: "nudge-only" } : {};
 						if (o.mode.kind === "fork" && o.autobio.inheritedPrefix && inheritedPlan) {
+							const parentOverrides = { ...(inheritedPlan.parentOverrides ?? {}) };
+							if (!autobioHost?.supportsPauseNudge) delete parentOverrides.pauseNudgeMode;
 							sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
 								version: 1,
 								enabled: true,
 								agentProfile: inheritedPlan.inheritedProfile,
 								overrides: {
-									...(inheritedPlan.parentOverrides ?? {}),
+									...parentOverrides,
 									enableInSubagents: true,
 									profileReadOnly: true,
 									personaName: o.name,
+									...pauseOverride,
 								},
 							});
 							if (!exactWireCache) {
@@ -2365,6 +2400,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 									enableInSubagents: true,
 									headConversationTokens: 0,
 									personaName: o.name,
+									...pauseOverride,
 								},
 							});
 							if (o.mode.kind === "fork") {

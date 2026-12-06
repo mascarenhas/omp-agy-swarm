@@ -1105,4 +1105,99 @@ const D15: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15];
+const D16: Scenario = {
+	id: "D16",
+	title: "autobio worker seeds pauseNudgeMode: nudge-only, obeys mid-loop autobio-nudge, publishes fold before swarm-wake, and resumes without silent-finish nudge",
+	script: () => ({
+		coord: {
+			rules: [
+				accepted,
+				{ when: '"error":"Cannot finish:', reply: { tools: [tool("swarm_wait", {})] } },
+				{ when: "^tool:", whenAny: "\\[done\\] RESUMED-AFTER-FOLD-OK", reply: finish("worker fold-pause and auto-resume verified") },
+				{
+					when: '^tool:.*"autobio_available":true',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "longtask",
+								model: "mock/worker-a",
+								autobio: true,
+								brief: "## Role\nRun long task.\n\n## Standing instructions\nObey autobio-nudge pauses.\n\n## Initial task\nRead skill://autobio, pause if nudged for fold, then post RESUMED-AFTER-FOLD-OK.",
+							}),
+						],
+					},
+				},
+				waitAgain,
+			],
+			default: { tools: [tool("swarm", { action: "status" })] },
+		},
+		"worker-a": {
+			rules: [
+				{
+					when: "Begin work on your brief.*Core Identity Profile",
+					times: 1,
+					reply: { tools: [tool("read", { path: "skill://autobio" })] },
+				},
+				{
+					when: "hard threshold.*End your turn now",
+					times: 1,
+					reply: { text: "Pausing briefly for staged fold." },
+				},
+				{
+					when: "Your staged memory fold published; continue your task",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] RESUMED-AFTER-FOLD-OK" })] },
+				},
+				{
+					when: '^tool: \\{"seq":',
+					whenAny: "RESUMED-AFTER-FOLD-OK",
+					reply: { text: "All done after fold resume." },
+				},
+			],
+		},
+	}),
+	runs: [
+		{
+			prompt: "verify worker autobio-nudge pause and resume",
+			pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO],
+			env: { FAKE_AUTOBIO_NUDGE_ON_TOOL: "1" },
+		},
+	],
+	check: (c, k) => {
+		k.eq(metrics(c)?.outcome?.value, "complete", "outcome");
+		k.ok(board(c).some(m => m.agent === "longtask" && m.text.includes("RESUMED-AFTER-FOLD-OK")), "worker resumed after fold and posted [done]");
+		const r = roster(c);
+		const workerSessionFile = join(c.swarm, "sessions", readdirSync(join(c.swarm, "sessions")).find(f => f.endsWith(".jsonl") && f.includes(r.longtask?.conversation_id ?? "missing"))!);
+		const rawText = readFileSync(workerSessionFile, "utf8");
+		const entries = rawText
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map(l => JSON.parse(l) as { type?: string; customType?: string; content?: unknown; data?: Record<string, unknown>; message?: { role?: string; content?: unknown } });
+		const cfgEntry = entries.find(e => e.type === "custom" && e.customType === "omp-autobio:config");
+		k.eq((cfgEntry?.data?.overrides as Record<string, unknown> | undefined)?.pauseNudgeMode, "nudge-only", "worker seeded pauseNudgeMode === nudge-only");
+		const nudgeIdx = entries.findIndex(e => e.type === "custom_message" && e.customType === "autobio-nudge");
+		const pauseReplyIdx = entries.findIndex(
+			(e, idx) => idx > nudgeIdx && e.type === "message" && e.message?.role === "assistant" && JSON.stringify(e.message.content).includes("Pausing briefly for staged fold."),
+		);
+		const foldStateIdx = entries.findIndex(
+			(e, idx) => idx > pauseReplyIdx && e.type === "custom" && e.customType === "omp-autobio:state",
+		);
+		const resumeWakeIdx = entries.findIndex(
+			(e, idx) =>
+				idx > nudgeIdx &&
+				e.type === "custom_message" &&
+				e.customType === "swarm-wake" &&
+				String(e.content ?? "").includes("Your staged memory fold published"),
+		);
+		k.ok(nudgeIdx >= 0, "worker received autobio-nudge aside");
+		k.ok(pauseReplyIdx > nudgeIdx, "worker obeyed autobio-nudge and closed turn");
+		k.ok(foldStateIdx > pauseReplyIdx, "omp-autobio published staged fold at agent_end");
+		k.ok(resumeWakeIdx > foldStateIdx, `swarm-wake fold resume (${resumeWakeIdx}) landed AFTER omp-autobio:state (${foldStateIdx})`);
+		k.ok(!rawText.includes("You were asked something and have not posted"), "no silent-finish scolding nudge was delivered");
+	},
+};
+
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16];

@@ -967,7 +967,12 @@ export function readBoardOp(ctx: OpsContext, p: ReadParams): ToolResult {
 		// Before dispatch a current read can take over the slot. After dispatch it can only
 		// acknowledge posts not in the host-owned aside.
 		if (aside?.status === "admitted") caller.delivery = undefined;
-		registerReadDelivery(rt, caller, ctx.toolCallId, page);
+		const newAddressed =
+			!history &&
+			page.messages.some(
+				p => p.seq > cursor && p.agent !== caller.name && p.ring.mentions.has(caller.name) && !caller.addressedRead?.has(p.seq),
+			);
+		registerReadDelivery(rt, caller, ctx.toolCallId, page, newAddressed);
 	}
 	return ok(
 		{
@@ -1066,6 +1071,8 @@ export async function swarmWaitOp(ctx: OpsContext, p: WaitParams): Promise<ToolR
 	// turn instead of parking. Once per run: a model that calls again still parks.
 	if (p.timeout_seconds === undefined && mode === roleDefaultMode(m.role) && m.endTurnRun !== m.runId && standsByAtTurnEnd(rt, m)) {
 		m.endTurnRun = m.runId;
+		m.standbyRunId = m.runId;
+		m.standbyEpoch = m.workEpoch;
 		return ok({ woke: "end_turn", note: endTurnNote(isCoord, mode, !isCoord && !!m.session?.wakeSources) }, true);
 	}
 	closeCycle(m);

@@ -133,8 +133,8 @@ You are not a task subagent: there is no \`yield\` and no parent reading your re
 brief asks for yourself. Your output is your files and your board posts.
 ${c.autobio
 		? c.inheritedPrefix
-			? "Autobiographical context (omp-autobio) is active: you inherited your parent's Foundation Head and compiled memories (read-only profile), and your fork identity marker stays pinned across folds while new turns condense into first-person memory segments. End your turn for standby so completed turns can fold; use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
-			: "Autobiographical context (omp-autobio) is active: your brief is pinned in your Core Identity Profile in the Foundation Head across folds while completed turns condense into first-person memory segments (no part of turn 1 is locked). End your turn for standby so completed turns can fold; use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
+			? "Autobiographical context (omp-autobio) is active: you inherited your parent's Foundation Head and compiled memories (read-only profile), and your fork identity marker stays pinned across folds while new turns condense into first-person memory segments. End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
+			: "Autobiographical context (omp-autobio) is active: your brief is pinned in your Core Identity Profile in the Foundation Head across folds while completed turns condense into first-person memory segments (no part of turn 1 is locked). End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
 		: ""}\
 ${c.backgroundJobs ? `For long or noisy commands, use managed background bash (async:true) rather than blocking. Your jobs share your working copy while you edit. Use read proc:// to list your jobs, read proc://<id> to inspect one, or write proc://<id>/kill with empty content to cancel it. ${whileJobsRun} while work runs; omp delivers results, so do not poll.\n` : ""}\
 ${workspaceParagraph(c.workspace, c.cwd, c.baseDesc)}
@@ -257,6 +257,13 @@ export function nudgeText(addedBy: string, turnEnd = false): string {
 		`post_message (start with @${addedBy || "coordinator"}; "[done]" if finished), or ${turnEnd ? "end your turn" : "call swarm_wait"} if there is ` +
 		"truly nothing to report."
 	);
+}
+
+/** Resume reminder delivered after a worker pauses cleanly on `autobio-nudge` so its staged fold publishes. */
+export function foldResumeReminder(awaitingJobs = false): string {
+	return awaitingJobs
+		? "Your staged memory fold published; continue your task while background work runs (or end your turn if you are only waiting on background work)."
+		: "Your staged memory fold published; continue your task, then post your result on the board and end your turn.";
 }
 
 /** swarm_wait's answer when standby ends the turn (see waits.ts). */

@@ -133,7 +133,11 @@ supported transport — not server-side sessions like `antigravity-cli`).
   returns `woke: "end_turn"`) so each completed cycle closes as a turn boundary
   where staged folds publish and completed turns become foldable while raw
   history stays searchable via `autobio_search`, `autobio_read`, and
-  `autobio_scout`.
+  `autobio_scout`. With `omp-autobio >= 0.2.3`, workers also receive a
+  hard-threshold pause aside (`pauseNudgeMode: "nudge-only"`) during long
+  prefix-bound tool loops; if a worker ends its turn to let a staged fold
+  publish, the swarm keeps it live and automatically resumes it on the folded
+  context.
 4. **Overview, progress updates, and monitor.**
    - **Overview (default):** read `skill://swarm_pane` and write
      `<swarm_dir>/plan.json` once workers are added (`swarm_dir` is in every
