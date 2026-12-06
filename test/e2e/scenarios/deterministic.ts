@@ -1,7 +1,7 @@
 // D0–D14 (§12.3): deterministic scenarios against the real omp binary and the scripted mock.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveOmpBin, stripNodeModulesBins } from "../../../scripts/omp-bin.ts";
 import { paddedAdd, paddedWait } from "../../fixtures/zero-filled.ts";
@@ -1200,4 +1200,568 @@ const D16: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16];
+/**
+ * D17 — Cross-generation Option A forking (`swarm{action:"new"}` + `fork: "prev/specialist"` + `autobio: true`).
+ * Proves on compiled omp/19.4.6 that after archiving Swarm #1, Swarm #2 discovers `archived_generations`
+ * via `status`, forks `prev/specialist` with the same member name, inherits Swarm #1's transcript + Option A
+ * wire prefix byte-for-byte, and records a fresh `autobio-pin` with `forkSource: "g1/specialist"`.
+ */
+const D17: Scenario = {
+	id: "D17",
+	title: "cross-generation Option A fork (prev/<name>) preserves transcript, wire prefix, and pin across swarm new",
+	setup: c => {
+		writeFileSync(
+			join(c.T, "main-persona.md"),
+			"---\nname: orion\ndescription: Primary coordinator persona for D17.\n---\nI am Orion. D17-CROSSGEN-PERSONA.\n",
+		);
+	},
+	script: () => ({
+		coord: {
+			rules: [
+				// Gen 2 forked specialist: verify inherited Gen 1 history is present and post GEN2-CARRIED-99.
+				{
+					when: "pinned in your fork identity marker",
+					whenAny: "GEN1-DISCOVERY-88[\\s\\S]*GEN2-FORK-TASK-99",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] GEN2-CARRIED-99" })] },
+				},
+				{
+					when: '"channel":"main"',
+					whenAny: "GEN2-FORK-TASK-99",
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: "end_turn",
+					whenAny: "GEN2-FORK-TASK-99",
+					reply: { text: "Standing by in gen 2." },
+				},
+				// Gen 1 specialist: post GEN1-DISCOVERY-88 and stand by.
+				{
+					when: "pinned in your fork identity marker",
+					whenAny: "GEN1-TASK-88",
+					whenNot: "GEN2-FORK-TASK-99",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] GEN1-DISCOVERY-88" })] },
+				},
+				{
+					when: '"channel":"main"',
+					whenAny: "GEN1-TASK-88",
+					whenNot: "GEN2-FORK-TASK-99",
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: "end_turn",
+					whenAny: "GEN1-TASK-88",
+					whenNot: "GEN2-FORK-TASK-99",
+					reply: { text: "Standing by in gen 1." },
+				},
+				// Coordinator: after Swarm #1 finishes, rotate to Gen 2.
+				{
+					when: '"completion":"accepted"',
+					whenNot: '"generation":2',
+					times: 1,
+					reply: { tools: [tool("swarm", { action: "new", title: "Gen 2 Cross-Fork" })] },
+				},
+				// Coordinator: after Gen 2 opens, call status to verify archived_generations discovery.
+				{
+					when: '"generation":2',
+					whenNot: '"archived_generations"',
+					times: 1,
+					reply: { tools: [tool("swarm", { action: "status" })] },
+				},
+				// Coordinator: status returned archived_generations -> fork prev/specialist with autobio:true!
+				{
+					when: '"archived_generations"',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "specialist",
+								fork: "prev/specialist",
+								autobio: true,
+								brief: "## Role\nGen 2 continuation.\n\n## Initial task\nGEN2-FORK-TASK-99: verify Gen 1 finding and post GEN2-CARRIED-99.",
+							}),
+						],
+					},
+				},
+				// Coordinator: Gen 2 specialist done -> finish Swarm #2.
+				{
+					when: '"completion":"accepted"',
+					whenAny: '"generation":2',
+					reply: { text: "Swarm 2 complete." },
+				},
+				{
+					when: '"error":"Cannot finish:',
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: "^tool:",
+					whenAny: '"agent":"specialist"[^}]*GEN2-CARRIED-99',
+					whenNot: '"added":|"error":"Cannot finish:',
+					reply: finish("gen 2 cross-fork verified"),
+				},
+				// Coordinator: Gen 1 specialist done -> finish Swarm #1.
+				{
+					when: "^tool:",
+					whenAny: '"agent":"specialist"[^}]*GEN1-DISCOVERY-88',
+					whenNot: '"added":|"generation":2|"error":"Cannot finish:',
+					reply: finish("gen 1 specialist complete"),
+				},
+				// Coordinator: initial status -> fork Gen 1 specialist from coordinator (Option A).
+				{
+					when: '^tool:.*"autobio_active":true',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "specialist",
+								fork: "coordinator",
+								autobio: true,
+								brief: "## Role\nGen 1 specialist.\n\n## Initial task\nGEN1-TASK-88: post GEN1-DISCOVERY-88.",
+							}),
+						],
+					},
+				},
+				waitAgain,
+			],
+			default: { tools: [tool("swarm", { action: "status" })] },
+		},
+	}),
+	runs: [
+		{
+			prompt: "verify cross-generation Option A forking",
+			pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO],
+			env: c => ({ FAKE_AUTOBIO_MAIN_PROFILE: join(c.T, "main-persona.md") }),
+		},
+	],
+	check: (c, k) => {
+		const gen2Dir = join(c.swarm, "swarms", "2");
+		k.ok(existsSync(gen2Dir), "swarms/2 exists");
+		const gen2Metrics = JSON.parse(readFileSync(join(gen2Dir, "metrics.json"), "utf8")) as { outcome?: { value?: string } };
+		k.eq(gen2Metrics.outcome?.value, "complete", "swarm 2 outcome complete");
+		const gen2Board = readFileSync(join(gen2Dir, "board.jsonl"), "utf8");
+		k.ok(gen2Board.includes("GEN2-CARRIED-99"), "gen 2 specialist verified GEN1-DISCOVERY-88 and posted GEN2-CARRIED-99");
+
+		const gen2Roster = (JSON.parse(readFileSync(join(gen2Dir, "members.json"), "utf8")) as { members: Record<string, Record<string, unknown>> }).members;
+		k.eq(gen2Roster.specialist?.autobio, true, "gen 2 specialist.autobio === true");
+		k.eq(gen2Roster.specialist?.inherited_prefix, true, "gen 2 specialist.inherited_prefix === true");
+		k.ok(existsSync(join(gen2Dir, "forks", "specialist.json")), "gen 2 specialist saved forks/specialist.json");
+
+		// Verify Gen 2 specialist transcript contains Gen 1 pin + fresh g1/specialist pin and byte-identical Option A wire prefix!
+		const gen2SessionFile = join(
+			gen2Dir,
+			"sessions",
+			readdirSync(join(gen2Dir, "sessions")).find(f => f.endsWith(".jsonl") && f.includes(String(gen2Roster.specialist?.conversation_id ?? "missing")))!,
+		);
+		const gen2Raw = readFileSync(gen2SessionFile, "utf8");
+		k.ok(gen2Raw.includes("GEN1-DISCOVERY-88"), "gen 2 specialist transcript inherited GEN1-DISCOVERY-88");
+		k.ok(gen2Raw.includes('"forkSource":"g1/specialist"'), "gen 2 specialist stamped fresh autobio-pin with forkSource g1/specialist");
+
+		const coordReqs = requests(c, "coord");
+		const g1CoordReq = coordReqs.find(r => r.last.includes('"autobio_active":true'));
+		const forkTurn1Reqs = coordReqs.filter(r => r.last.includes("pinned in your fork identity marker"));
+		const g2ForkTurn1Req = forkTurn1Reqs.length >= 2 ? forkTurn1Reqs[forkTurn1Reqs.length - 1] : undefined;
+		k.ok(!!g1CoordReq && !!g2ForkTurn1Req, `captured coordinator request and Gen 2 cross-fork turn-1 request (saw ${forkTurn1Reqs.length} fork turn-1 requests)`);
+		if (g1CoordReq && g2ForkTurn1Req) {
+			k.eq(g2ForkTurn1Req.systemDigest, g1CoordReq.systemDigest, "Gen 2 cross-generation Option A fork preserves byte-identical wire systemPrompt");
+			k.eq(g2ForkTurn1Req.toolsDigest, g1CoordReq.toolsDigest, "Gen 2 cross-generation Option A fork preserves byte-identical wire tools");
+		}
+	},
+};
+
+
+/**
+ * D18 — Rolled coordinator -> Gen 1 forked worker -> Gen 2 exact & cold cross-gen forks calling raw `autobio_read`.
+ * Proves on compiled omp/19.4.6 that:
+ * - Nested swarm worker transcripts write canonical `.jsonl` `parentSession` links (`gen2 -> gen1 -> S2 -> S1`)
+ *   so `autobio_read` authorizes `S1` without recursive bucket scanning.
+ * - Cold/cross-model cross-gen forks preserve `archiveChain` AND `inheritedCompactionSummary` across `appendColdPrefixFence`.
+ * - Exact same-model cross-gen forks preserve byte-identical wire `systemPrompt` and `tools[]` AND read `S1` archives.
+ */
+const D18: Scenario = {
+	id: "D18",
+	title: "exact & cold cross-gen forks preserve v0.3.0 archiveChain, inheritedCompactionSummary, and raw autobio_read lineage",
+	noSwarmDirEnv: true,
+	setup: c => {
+		mkdirSync(c.sessions, { recursive: true });
+		const profilePath = join(c.T, "main-persona.md");
+		writeFileSync(
+			profilePath,
+			"---\nname: orion\ndescription: Rolled coordinator persona for D18.\n---\nI am Orion. D18-ROLLED-PERSONA.\n",
+		);
+		// 1. Write archived S1 session containing Turn 1 with secret needle.
+		const s1File = join(c.sessions, "2026-12-06T00-00-00-000Z_d18-s1-archive.jsonl");
+		writeFileSync(
+			s1File,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "d18-s1-archive", timestamp: "2026-12-06T00:00:00.000Z", cwd: c.repo }),
+				JSON.stringify({
+					type: "message",
+					id: "u1",
+					parentId: null,
+					timestamp: "2026-12-06T00:00:01.000Z",
+					message: { role: "user", content: "Archive Turn 1 secret: ARCHIVED-ROLLOVER-NEEDLE-777", timestamp: 1700000001000 },
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "a1",
+					parentId: "u1",
+					timestamp: "2026-12-06T00:00:02.000Z",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "Recorded ARCHIVED-ROLLOVER-NEEDLE-777 in S1." }],
+						api: "openai-completions",
+						provider: "mock",
+						model: "coord",
+						stopReason: "stop",
+						usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						timestamp: 1700000002000,
+					},
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+		const s1Canonical = realpathSync(s1File);
+		// 2. Write rolled coordinator S2 linked to S1 via canonical parentSession + v0.3.0 state!
+		const s2File = join(c.sessions, "2026-12-06T00-05-00-000Z_d18-s2-coord.jsonl");
+		writeFileSync(
+			s2File,
+			[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "d18-s2-coord",
+					timestamp: "2026-12-06T00:05:00.000Z",
+					cwd: c.repo,
+					parentSession: s1Canonical,
+				}),
+				JSON.stringify({
+					type: "model_change",
+					id: "mc1",
+					parentId: null,
+					timestamp: "2026-12-06T00:05:01.000Z",
+					model: "mock/coord",
+					role: "default",
+				}),
+				JSON.stringify({
+					type: "custom",
+					id: "cfg1",
+					parentId: "mc1",
+					timestamp: "2026-12-06T00:05:02.000Z",
+					customType: "omp-autobio:config",
+					data: { version: 1, enabled: true, agentProfile: { name: "orion", path: profilePath }, overrides: {} },
+				}),
+				JSON.stringify({
+					type: "custom",
+					id: "arch1",
+					parentId: "cfg1",
+					timestamp: "2026-12-06T00:05:03.000Z",
+					customType: "omp-autobio:archive-anchor",
+					data: { version: 1, skippedTurns: 1, startTurn: 1, endTurn: 1 },
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "u2",
+					parentId: "arch1",
+					timestamp: "2026-12-06T00:05:04.000Z",
+					message: { role: "user", content: "Tail turn 2 in S2.", timestamp: 1700000304000 },
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "a2",
+					parentId: "u2",
+					timestamp: "2026-12-06T00:05:05.000Z",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "Tail reply 2 in S2." }],
+						api: "openai-completions",
+						provider: "mock",
+						model: "coord",
+						stopReason: "stop",
+						usage: { input: 200, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 220, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						timestamp: 1700000305000,
+					},
+				}),
+				JSON.stringify({
+					type: "custom",
+					id: "st1",
+					parentId: "a2",
+					timestamp: "2026-12-06T00:05:06.000Z",
+					customType: "omp-autobio:state",
+					data: {
+						version: 1,
+						headEndEntryId: null,
+						segments: [
+							{
+								id: "L1-001",
+								level: 1,
+								startEntryId: "u1",
+								endEntryId: "a1",
+								archived: true,
+								anchorEntryId: "arch1",
+								startTurn: 1,
+								endTurn: 1,
+								startTimestamp: 1700000001000,
+								endTimestamp: 1700000002000,
+								rawTokens: 200,
+								summaryTokens: 40,
+								toolsUsed: [],
+								authoredByModel: "mock/coord",
+								summary: "Archived S1 turn 1.",
+								createdAt: 1700000306000,
+							},
+						],
+						nextSeq: 2,
+						commitLeafEntryId: "a2",
+						prefixCommitLeafEntryId: "a2",
+						anchorFenceEntryId: "a2",
+						lastSystemPromptDigest: "s2-digest",
+						prefixGeneration: 1,
+						archiveChain: [
+							{
+								sessionId: "d18-s1-archive",
+								sessionFile: s1Canonical,
+								leafEntryId: "a1",
+								spans: [{ startEntryId: "u1", endEntryId: "a1", startTurn: 1, endTurn: 1 }],
+								rolledAt: 1700000306000,
+							},
+						],
+						inheritedCompactionSummary: {
+							summary: "NATIVE-COMPACT-SUMMARY-888",
+							tokensBefore: 9000,
+							timestamp: 1700000000000,
+						},
+						stats: { foldCount: 1, halvingCount: 0, lastFoldAt: 1700000306000, lastFoldTokensBefore: 200, lastFoldTokensAfter: 40 },
+					},
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+		// Guarantee deterministic --continue ordering (S2 strictly newer than S1).
+		const t1 = new Date("2026-12-06T00:00:10.000Z");
+		const t2 = new Date("2026-12-06T00:05:10.000Z");
+		utimesSync(s1File, t1, t1);
+		utimesSync(s2File, t2, t2);
+	},
+	script: () => ({
+		coord: {
+			rules: [
+				// Gen 2 exact cross-gen fork: call raw autobio_read, verify needle + compaction summary, post done.
+				{
+					when: "pinned in your fork identity marker",
+					whenAny: "D18-EXACT-READ",
+					times: 1,
+					reply: { tools: [tool("autobio_read", { fromTurn: 1, toTurn: 1 })] },
+				},
+				{
+					when: "ARCHIVED-ROLLOVER-NEEDLE-777",
+					whenAny: "D18-EXACT-READ[\\s\\S]*NATIVE-COMPACT-SUMMARY-888",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] EXACT-ARCHIVE-READ-OK" })] },
+				},
+				{
+					when: '"channel":"main"',
+					whenAny: "D18-EXACT-READ",
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: "end_turn",
+					whenAny: "D18-EXACT-READ",
+					reply: { text: "Exact cross-gen fork standing by." },
+				},
+				// Gen 1 specialist: post done and stand by.
+				{
+					when: "pinned in your fork identity marker",
+					whenAny: "D18-GEN1-TASK",
+					whenNot: "D18-EXACT-READ",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] D18-GEN1-DONE" })] },
+				},
+				{
+					when: '"channel":"main"',
+					whenAny: "D18-GEN1-TASK",
+					whenNot: "D18-EXACT-READ",
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: "end_turn",
+					whenAny: "D18-GEN1-TASK",
+					whenNot: "D18-EXACT-READ",
+					reply: { text: "Gen 1 specialist standing by." },
+				},
+				// Coordinator: after Swarm #1 finishes, rotate to Gen 2.
+				{
+					when: '"completion":"accepted"',
+					whenNot: '"generation":2',
+					times: 1,
+					reply: { tools: [tool("swarm", { action: "new", title: "D18 Gen 2" })] },
+				},
+				// Coordinator: after Gen 2 opens, add BOTH exact (mock/coord) and cold (mock/worker-a) cross-gen forks!
+				{
+					when: '"generation":2',
+					whenNot: '"added":',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "exact-spec",
+								fork: "prev/specialist",
+								autobio: true,
+								brief: "## Initial task\nD18-EXACT-READ: call autobio_read and verify archived S1 needle.",
+							}),
+							tool("swarm", {
+								action: "add",
+								name: "cold-spec",
+								fork: "prev/specialist",
+								model: "mock/worker-a",
+								autobio: true,
+								brief: "## Initial task\nD18-COLD-READ: call autobio_read on cold cross-model fork.",
+							}),
+						],
+					},
+				},
+				// Coordinator: finish Swarm #2 once BOTH exact and cold workers posted done!
+				{
+					when: '"completion":"accepted"',
+					whenAny: '"generation":2',
+					reply: { text: "D18 complete." },
+				},
+				{
+					when: '"error":"Cannot finish:',
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: "^tool:",
+					whenAny: "EXACT-ARCHIVE-READ-OK[\\s\\S]*COLD-ARCHIVE-READ-OK|COLD-ARCHIVE-READ-OK[\\s\\S]*EXACT-ARCHIVE-READ-OK",
+					whenNot: '"added":|"error":"Cannot finish:',
+					reply: finish("d18 archive lineage verified"),
+				},
+				// Coordinator: Gen 1 done -> finish Swarm #1.
+				{
+					when: "^tool:",
+					whenAny: '"agent":"specialist"[^}]*D18-GEN1-DONE',
+					whenNot: '"added":|"generation":2|"error":"Cannot finish:',
+					reply: finish("d18 gen 1 complete"),
+				},
+				// Coordinator: initial status -> fork Gen 1 specialist from rolled coordinator.
+				{
+					when: '^tool:.*"autobio_active":true',
+					times: 1,
+					reply: {
+						tools: [
+							tool("swarm", {
+								action: "add",
+								name: "specialist",
+								fork: "coordinator",
+								autobio: true,
+								brief: "## Initial task\nD18-GEN1-TASK: post D18-GEN1-DONE.",
+							}),
+						],
+					},
+				},
+				waitAgain,
+			],
+			default: { tools: [tool("swarm", { action: "status" })] },
+		},
+		"worker-a": {
+			rules: [
+				{
+					when: "pinned in your fork identity marker",
+					whenAny: "D18-COLD-READ",
+					times: 1,
+					reply: { tools: [tool("autobio_read", { fromTurn: 1, toTurn: 1 })] },
+				},
+				{
+					when: "ARCHIVED-ROLLOVER-NEEDLE-777",
+					whenAny: "D18-COLD-READ[\\s\\S]*NATIVE-COMPACT-SUMMARY-888",
+					times: 1,
+					reply: { tools: [tool("post_message", { text: "@coordinator [done] COLD-ARCHIVE-READ-OK" })] },
+				},
+				{
+					when: '"channel":"main"',
+					whenAny: "D18-COLD-READ",
+					reply: { tools: [tool("swarm_wait", {})] },
+				},
+				{
+					when: "end_turn",
+					whenAny: "D18-COLD-READ",
+					reply: { text: "Cold cross-gen fork standing by." },
+				},
+			],
+			default: { text: "Cold worker fallback." },
+		},
+	}),
+	runs: [
+		{
+			prompt: "verify cross-gen exact and cold archive lineage",
+			pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO],
+			args: ["--continue"],
+		},
+	],
+	check: (c, k) => {
+		const s2Base = join(c.sessions, "2026-12-06T00-05-00-000Z_d18-s2-coord", "swarm");
+		const gen2Dir = join(s2Base, "swarms", "2");
+		k.ok(existsSync(gen2Dir), "swarms/2 exists under S2 artifacts");
+		const board2 = readFileSync(join(gen2Dir, "board.jsonl"), "utf8");
+		k.ok(board2.includes("EXACT-ARCHIVE-READ-OK"), "exact cross-gen fork read S1 archive needle + compaction summary");
+		k.ok(board2.includes("COLD-ARCHIVE-READ-OK"), "cold cross-gen fork read S1 archive needle + compaction summary");
+
+		const g1Roster = (JSON.parse(readFileSync(join(s2Base, "members.json"), "utf8")) as { members: Record<string, Record<string, unknown>> }).members;
+		const g2Roster = (JSON.parse(readFileSync(join(gen2Dir, "members.json"), "utf8")) as { members: Record<string, Record<string, unknown>> }).members;
+		const g1File = join(
+			s2Base,
+			"sessions",
+			readdirSync(join(s2Base, "sessions")).find(f => f.endsWith(".jsonl") && f.includes(String(g1Roster.specialist?.conversation_id ?? "missing")))!,
+		);
+		const exactFile = join(
+			gen2Dir,
+			"sessions",
+			readdirSync(join(gen2Dir, "sessions")).find(f => f.endsWith(".jsonl") && f.includes(String(g2Roster["exact-spec"]?.conversation_id ?? "missing")))!,
+		);
+		const coldFile = join(
+			gen2Dir,
+			"sessions",
+			readdirSync(join(gen2Dir, "sessions")).find(f => f.endsWith(".jsonl") && f.includes(String(g2Roster["cold-spec"]?.conversation_id ?? "missing")))!,
+		);
+		const s2Canonical = realpathSync(join(c.sessions, "2026-12-06T00-05-00-000Z_d18-s2-coord.jsonl"));
+		const g1Canonical = realpathSync(g1File);
+		const readParent = (f: string): string | undefined => {
+			for (const l of readFileSync(f, "utf8").split("\n").slice(0, 4)) {
+				const j = JSON.parse(l) as Record<string, unknown>;
+				if (j.type === "session") return typeof j.parentSession === "string" ? j.parentSession : undefined;
+			}
+			return undefined;
+		};
+		k.eq(readParent(g1File), s2Canonical, "gen 1 specialist parentSession is canonical S2 path");
+		k.eq(readParent(exactFile), g1Canonical, "gen 2 exact-spec parentSession is canonical gen 1 specialist path");
+		k.eq(readParent(coldFile), g1Canonical, "gen 2 cold-spec parentSession is canonical gen 1 specialist path");
+
+		const coldLines = readFileSync(coldFile, "utf8").trim().split("\n").map(l => JSON.parse(l) as Record<string, unknown>);
+		const coldStates = coldLines.filter(e => e.type === "custom" && e.customType === "omp-autobio:state");
+		k.ok(coldStates.length >= 2, `cold-spec appended cold-prefix-fence state (count=${coldStates.length})`);
+		const lastColdState = coldStates.at(-1)?.data as Record<string, unknown> | undefined;
+		k.ok(Array.isArray(lastColdState?.archiveChain) && lastColdState.archiveChain.length === 1, "cold-spec state preserved archiveChain");
+		k.eq(
+			(lastColdState?.inheritedCompactionSummary as { summary?: string } | undefined)?.summary,
+			"NATIVE-COMPACT-SUMMARY-888",
+			"cold-spec state preserved inheritedCompactionSummary",
+		);
+		k.eq(lastColdState?.prefixGeneration, 2, "cold-spec advanced prefixGeneration");
+
+		const coordReqs = requests(c, "coord");
+		const g1CoordReq = coordReqs.find(r => r.last.includes('"autobio_active":true'));
+		const forkTurn1Reqs = coordReqs.filter(r => r.last.includes("pinned in your fork identity marker"));
+		const exactTurn1 = forkTurn1Reqs.length >= 2 ? forkTurn1Reqs[forkTurn1Reqs.length - 1] : undefined;
+		k.ok(!!g1CoordReq && !!exactTurn1, "captured rolled coordinator and exact-spec turn-1 wire requests");
+		if (g1CoordReq && exactTurn1) {
+			k.eq(exactTurn1.systemDigest, g1CoordReq.systemDigest, "exact-spec preserved byte-identical wire systemPrompt");
+			k.eq(exactTurn1.toolsDigest, g1CoordReq.toolsDigest, "exact-spec preserved byte-identical wire tools");
+		}
+	},
+};
+
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18];
+

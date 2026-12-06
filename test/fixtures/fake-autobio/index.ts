@@ -4,7 +4,8 @@
 // read-only range summarization (`omp-autobio:summarize-range`), AND asserts the real
 // ExtensionContext calling convention `(toolCallId, params, signal, onUpdate, ctx)`.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 const HEAD_MARKER = "# Autobiographical Context (omp-autobio)";
@@ -25,6 +26,72 @@ function readConfig(ctx: ExtensionContext): ConfigEntry | undefined {
 		}
 	}
 	return latest;
+}
+
+function readLatestState(ctx: ExtensionContext): Record<string, unknown> | undefined {
+	let latest: Record<string, unknown> | undefined;
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (entry.type === "custom" && entry.customType === "omp-autobio:state" && entry.data && typeof entry.data === "object") {
+			latest = entry.data as Record<string, unknown>;
+		}
+	}
+	return latest;
+}
+
+function readHeaderMeta(filePath: string): { id: string; parentSession?: string } | null {
+	if (!isAbsolute(filePath) || !filePath.endsWith(".jsonl") || !existsSync(filePath)) return null;
+	const st = lstatSync(filePath);
+	if (st.isSymbolicLink() || !st.isFile()) return null;
+	const lines = readFileSync(filePath, "utf8").split("\n").slice(0, 4);
+	for (const raw of lines) {
+		const line = raw.trim();
+		if (!line) continue;
+		const parsed = JSON.parse(line) as Record<string, unknown>;
+		if (parsed.type === "title") continue;
+		if (parsed.type === "session" && typeof parsed.id === "string") {
+			return {
+				id: parsed.id,
+				...(typeof parsed.parentSession === "string" && parsed.parentSession.trim()
+					? { parentSession: parsed.parentSession.trim() }
+					: {}),
+			};
+		}
+		break;
+	}
+	return null;
+}
+
+// Mirrors omp-autobio v0.3.0's non-recursive resolveTrustedArchiveLineage: accepts canonical
+// `.jsonl` parentSession paths OR sibling-dir IDs (never recursively searches nested swarm trees).
+function resolveFakeTrustedLineage(liveSessionFile: string | undefined): Map<string, string> {
+	const authorized = new Map<string, string>();
+	if (!liveSessionFile || !isAbsolute(liveSessionFile) || !liveSessionFile.endsWith(".jsonl")) return authorized;
+	let cur: string | undefined = liveSessionFile;
+	const seen = new Set<string>();
+	for (let depth = 0; depth <= 32 && cur; depth++) {
+		if (!existsSync(cur)) break;
+		const st = lstatSync(cur);
+		if (st.isSymbolicLink() || !st.isFile()) break;
+		const canonical = realpathSync(cur);
+		if (seen.has(canonical)) break;
+		seen.add(canonical);
+		const meta = readHeaderMeta(canonical);
+		if (!meta) break;
+		if (depth > 0) authorized.set(canonical, meta.id);
+		const p = meta.parentSession;
+		if (!p) break;
+		if (isAbsolute(p) && p.endsWith(".jsonl")) {
+			cur = p;
+		} else if (/^[\w-]+$/.test(p)) {
+			// Non-recursive sibling lookup only (mirrors omp-autobio v0.3.0 when outside top-level session dir).
+			const dir = dirname(canonical);
+			const hit = readdirSync(dir).find(f => f === `${p}.jsonl` || f.endsWith(`_${p}.jsonl`));
+			cur = hit ? join(dir, hit) : undefined;
+		} else {
+			break;
+		}
+	}
+	return authorized;
 }
 
 function entryText(entry: Record<string, unknown>): string {
@@ -85,6 +152,52 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 			};
 		},
 	});
+	pi.registerTool({
+		name: "autobio_read",
+		label: "autobio_read",
+		description: "Fixture raw archive reader enforcing v0.3.0 trusted parentSession lineage",
+		parameters: pi.zod.object({
+			fromTurn: pi.zod.number().optional(),
+			toTurn: pi.zod.number().optional(),
+		}),
+		loadMode: "essential",
+		defaultInactive: true,
+		execute: async (_toolCallId, _params, _signal, _onUpdate, ctx) => {
+			const state = readLatestState(ctx);
+			const archiveChain = Array.isArray(state?.archiveChain) ? (state.archiveChain as Array<Record<string, unknown>>) : [];
+			const comp = state?.inheritedCompactionSummary as { summary?: string } | undefined;
+			const liveFile = ctx.sessionManager.getSessionFile();
+			const authorized = resolveFakeTrustedLineage(liveFile);
+			const excerpts: string[] = [];
+			const missing: string[] = [];
+			for (const entry of archiveChain) {
+				const sf = typeof entry.sessionFile === "string" ? entry.sessionFile : "";
+				const sid = typeof entry.sessionId === "string" ? entry.sessionId : "";
+				if (!sf || !existsSync(sf)) {
+					missing.push(`missing:${sid}`);
+					continue;
+				}
+				const canonical = realpathSync(sf);
+				if (authorized.get(canonical) !== sid) {
+					missing.push(`unauthorized:${sid}`);
+					continue;
+				}
+				const lines = readFileSync(canonical, "utf8").split("\n").filter(Boolean);
+				for (const l of lines) {
+					const rec = JSON.parse(l) as Record<string, unknown>;
+					if (rec.type === "message") {
+						const t = entryText(rec);
+						if (t) excerpts.push(t);
+					}
+				}
+			}
+			const text = `FAKE-READ ok=${missing.length === 0} missing=[${missing.join(",")}] comp=${comp?.summary ?? "none"} archives=${archiveChain.length} text=${excerpts.join(" | ").slice(0, 600)}`;
+			return {
+				content: [{ type: "text", text }],
+				details: { ok: missing.length === 0, missing, hasCompactionSummary: !!comp?.summary, archives: archiveChain.length },
+			};
+		},
+	});
 
 	pi.on("session_start", async (_e, ctx) => {
 		lastCtx = ctx;
@@ -111,7 +224,8 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 		}
 		if (active) {
 			const tools = pi.getActiveTools();
-			if (!tools.includes("autobio_fold")) await pi.setActiveTools([...tools, "autobio_fold"]);
+			const needed = ["autobio_fold", "autobio_read"].filter(t => !tools.includes(t));
+			if (needed.length) await pi.setActiveTools([...tools, ...needed]);
 		}
 	});
 
