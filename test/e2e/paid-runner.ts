@@ -188,9 +188,9 @@ export async function runPaidCase(s: PaidScenario, options: CaseOptions): Promis
 			`disabledProviders: ${JSON.stringify(disabled)}`,
 			...(s.pty ? ["statusLine:\n  preset: default\n  separator: ascii\n  segmentOptions:\n    pi:\n      showProfile: false"] : []),
 			...(loopback && loopbackSymbolPreset ? [`symbolPreset: ${loopbackSymbolPreset}`] : []),
-			// Explicit async:true still works; the coordinator's fixture barriers stay foreground.
-			...(s.id === "R10" || s.id === "R12" ? ["bash:\n  autoBackground:\n    enabled: false"] : []),
-			...(s.id === "R10" ? ["async:\n  enabled: true\n  printWake: false"] : []),
+			// Headless R10 exercises Main's print-wake lease when async.printWake starts false.
+			...(s.id === "R10" ? ["async:\n  printWake: false"] : []),
+			...(loopback && s.id === "R10" ? ["task:\n  agentModelOverrides:\n    task: mock/worker-b"] : []),
 			...(s.id === "R11" ? ["task:\n  batch: true\n  maxConcurrency: 2"] : []),
 			...(loopback && s.id === "R11" ? ["eval:\n  autoProvision: false", "modelRoles:\n  smol: mock/plain"] : []),
 		].join("\n") + "\n");

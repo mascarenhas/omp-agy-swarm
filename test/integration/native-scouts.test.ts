@@ -126,8 +126,6 @@ modelRoles:
   judge: mock/plain
 eval:
   autoProvision: false
-  autoBackground:
-    enabled: false
 `;
 const threadedConfig = concurrentConfig.replace("  maxConcurrency: 2\n", "  maxConcurrency: 10\n  workerThreads: 1\n") + "async:\n  maxJobs: 16\n";
 

@@ -82,15 +82,25 @@ export default function jobsProbe(pi: ExtensionAPI): void {
 				const { worker, raw, manager, bash } = parked;
 				observe("worker-parked");
 				const evalJob = manager?.getRecentJobs(undefined, { ownerId: worker.id }).find(job => job.type === "eval");
+				const evalMsg = raw.messages.findLast(
+					(m): m is Extract<typeof m, { role: "toolResult" }> => m.role === "toolResult" && m.toolName === "eval",
+				);
+				const evalMsgText = evalMsg?.content
+					.filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+					.map(b => b.text)
+					.join("\n");
 				observe("eval-policy", {
-					status: evalJob?.status, output: evalJob?.resultText, childRefs,
+					status: evalJob?.status ?? (evalMsg ? (evalMsg.isError ? "failed" : "completed") : undefined),
+					output: evalJob?.resultText ?? evalMsgText,
+					childRefs,
 					taskJobs: manager?.getAllJobs({ ownerId: worker.id }).filter(job => job.type === "task").map(job => job.id),
 				});
 				raw.subscribe(event => {
 					if (event.type === "message_end" && event.message.role === "custom" && event.message.customType === "async-result") {
-						// Native bash only records a nonzero exit code in latestDetails.
+						// Native bash only records a nonzero exit code in latestDetails; shell jobs (`cmd &`) place output in resultTail.
 						const exitCode = bash.latestDetails?.exitCode ?? (bash.status === "completed" ? 0 : undefined);
-						observe("worker-result", { status: bash.status, exitCode, output: bash.resultText });
+						const output = bash.resultTail?.lines?.join("\n") || bash.resultText || (typeof event.message.content === "string" ? event.message.content : "");
+						observe("worker-result", { status: bash.status, exitCode, output });
 					}
 					if (event.type === "tool_execution_end" && event.toolName === "swarm_wait" && JSON.stringify(event.result).includes('"woke":"job"'))
 						observe("worker-woke-job");

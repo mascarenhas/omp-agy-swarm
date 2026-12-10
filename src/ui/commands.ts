@@ -25,6 +25,7 @@ export interface UiHost {
 
 export interface CommandsHandle {
 	onRuntime(rt: SwarmRuntime): void;
+	onSessionSwitch(rt: SwarmRuntime): void;
 	onShutdown(rt: SwarmRuntime): void;
 }
 
@@ -95,9 +96,9 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 		return link;
 	};
 
-	const installWidget = (rt: SwarmRuntime): void => {
+	const installWidget = (rt: SwarmRuntime, force = false): void => {
 		const b = rt.binding as CoordinatorBinding;
-		if (b.mode !== "tui" || widgets.has(rt.sid)) return;
+		if (b.mode !== "tui" || (!force && widgets.has(rt.sid))) return;
 		const ctx = b.ctx;
 		const link = createWidgetLink(boards.get(rt.sid)?.link());
 		widgets.set(rt.sid, link);
@@ -206,6 +207,12 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 				if (r.board) announce(b, r.board);
 				else if (r.error) b.notify(r.error, "warning");
 			}
+		},
+		onSessionSwitch(rt: SwarmRuntime): void {
+			const b = rt.binding as CoordinatorBinding;
+			if (b.pi !== pi) return;
+			// omp 19.4.10 clears extension widgets on conversation switch (including same-id /resume).
+			installWidget(rt, true);
 		},
 		onShutdown(rt: SwarmRuntime): void {
 			boards.get(rt.sid)?.stop();

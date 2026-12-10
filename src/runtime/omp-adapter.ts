@@ -2100,7 +2100,10 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			}
 
 			const jobs = o.role === "worker"
-				? (manager ??= new AsyncJobManager({ maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(base)) }))
+				? (manager ??= new AsyncJobManager({
+					backgroundLifecycle: "interactive",
+					maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(base)),
+				}))
 				: undefined;
 			const scoped = sameRealPath(o.cwd, base.getCwd()) ? base : await base.cloneForCwd(o.cwd);
 			const requestedScout = o.role === "worker" && o.toolNames.includes("task");
@@ -2109,8 +2112,8 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			const operatorCap = requestedScout && cfgTaskMaxEffort.get(scoped);
 			const pinCap = operatorCap && (EFFORTS.indexOf(effort) < EFFORTS.indexOf(operatorCap) ? effort : operatorCap);
 			// ALWAYS enforce the worker's full runtime policy (scout pin effort cap, "off" prohibition,
-			// task.enableEffort: false, async.enabled). Option A exact wire cache separates advertised
-			// wire schemas from execution policy instead of weakening runtime settings.
+			// task.enableEffort: false). Option A exact wire cache separates advertised wire schemas
+			// from execution policy instead of weakening runtime settings.
 			const settings = createSubagentSettings(scoped, {
 				...subagentLspWritethroughSettings(scoped),
 				// Worker sessions disable IRC; don't advertise cross-instance agents either.
@@ -2121,13 +2124,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				// omp applies maxEffort to worker-supplied model pins, not native
 				// configured selectors. Its ceiling cannot express "off".
 				...(pinCap === "off" ? { "task.perCallModel": "off" } : pinCap ? { "task.maxEffort": pinCap } : {}),
-				...(jobs
-					? { "async.enabled": true, "task.enableEffort": false }
-					: {
-							"async.enabled": false,
-							"bash.autoBackground.enabled": false,
-							"eval.autoBackground.enabled": false,
-						}),
+				...(jobs ? { "task.enableEffort": false } : {}),
 			});
 			mkdirSync(o.sessionsDir, { recursive: true, mode: 0o700 });
 			// leases, so restore Main's spelling (e.g. /home vs /var/home) whenever
@@ -2499,6 +2496,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						modelRegistry: binding.ctx.modelRegistry,
 						settings,
 						asyncJobManager: jobs,
+						...(jobs ? { backgroundLifecycle: "interactive" as const } : { timedPromotion: false }),
 						sessionManager,
 						costGate,
 						model: exactWireCache ? dispatchModel : model,
