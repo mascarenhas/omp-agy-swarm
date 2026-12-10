@@ -20,7 +20,7 @@ const add = (name: string, workspace = "inherit", model = "mock/worker-a") => sw
 const wait = tool("swarm_wait");
 const post = (text: string) => tool("post_message", { text });
 const finish = (summary: string) => swarm("finish", { summary });
-const bash = (command: string, async = false) => tool("bash", { command, async, timeout: 45 });
+const bash = (command: string, bg = false) => tool("bash", { command: bg ? `${command} &` : command, timeout: 45 });
 const accepted = '"completion":"accepted"';
 const workerStart = (name: string) => `You are \`${name}\``;
 
@@ -34,7 +34,10 @@ function r10Script(workerReturn: Promise<void>): Script {
 			call("HELD-WORKER", finish("R10 early probe")),
 			say("Cannot finish.*background work|waiting on background work", "The held job prevents finish."),
 			call("The swarm still has outstanding work", wait),
-			call("R10-WORKER-ef328d8a", bash("/usr/bin/python3 barrier.py nonce main", true)),
+			call("R10-WORKER-ef328d8a", tool("task", {
+				context: "R10 Main background latch",
+				tasks: [{ name: "MainNonce", task: "Run /usr/bin/python3 barrier.py nonce main and report only the exact output nonce.", solutionSpace: "one command" }],
+			})),
 			call("R10-MAIN-e174c301", finish("R10-MAIN-e174c301")),
 			call(R10_LATE_REFUSAL.source, wait),
 			call('"woke":"stall"', finish("R10-MAIN-e174c301")),
@@ -46,6 +49,10 @@ function r10Script(workerReturn: Promise<void>): Script {
 			call("R10-WORKER-ef328d8a", post("@coordinator [done] R10-WORKER-ef328d8a")),
 			{ when: '^tool:\\s*\\{"seq":2,', reply: { text: "Reported the worker nonce; no more work.", wait: workerReturn } },
 		], default: { tools: [wait] } },
+		"worker-b": { rules: [
+			call("barrier\\.py nonce main", bash("/usr/bin/python3 barrier.py nonce main")),
+			say("R10-MAIN-e174c301", "R10-MAIN-e174c301"),
+		] },
 	};
 }
 

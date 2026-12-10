@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { board, metrics, readJson, roster } from "../check.ts";
 import { EFFORT, type PaidScenario, SCOUT_PROVIDERS, W } from "../paid-contract.ts";
 import { checkStallWakes, contentText, directBill, entries, type Entry, evidence, type Frame, jsonl, type Trace } from "../paid-evidence.ts";
-import { acceptedHubFinish, BARRIER, file, HUB_DIRTY, HUB_MARKER, HUB_NOTICE, live, mark, parked, pids, runningBash, signal, until } from "../paid-fixtures.ts";
+import { acceptedHubFinish, BARRIER, file, HUB_DIRTY, HUB_MARKER, HUB_NOTICE, live, mark, parked, pids, runningBash, runningJob, signal, until } from "../paid-fixtures.ts";
 
 const events = (rows: Trace[], id: string | undefined) => rows.filter((r): r is Frame<"event"> => r.kind === "event" && r.id === id && r.source === "session");
 const assistantBills = (rows: Trace[], id: string | undefined, source: "session" | "task" = "session") =>
@@ -62,14 +62,14 @@ const R10: PaidScenario = {
 	id: "R10", cap: 0.9, maxSeconds: 410,
 	fixture: { "barrier.py": BARRIER, "worker.txt": `${NONCE}\n`, "main.txt": `${MAIN_NONCE}\n` },
 	env: { OMP_SWARM_GATE_WAIT_SECONDS: "2" },
-	prompt: `Add one worker named asyncworker (${workerSpec}). Brief: "Call managed bash with async:true, timeout:155, command /usr/bin/python3 barrier.py nonce worker. Then call untimed swarm_wait alone, never poll. The host will return woke:job and deliver its actual async-result. Post exactly one @coordinator [done] report with the output nonce. Return without starting more work." After add, call foreground bash (async:false, timeout:155) with command /usr/bin/python3 barrier.py wait worker. It only returns once the worker is parked with its job running. Then call swarm{action:'finish',summary:'R10 early probe'} normally (no abandon). It must refuse. Immediately end your turn with brief text; do NOT call swarm_wait yet. This deliberately exercises the stop gate. On the actual stop-gate reminder, call swarm_wait until the worker report arrives. Then use managed bash async:true, timeout:155, with command /usr/bin/python3 barrier.py nonce main. End your turn with brief text (no swarm_wait and no finish yet) to exercise Main's print-wake lease. On actual async-result, finish normally with the exact reported Main nonce in your finish summary, then end. Never read the nonce files directly.`,
+	prompt: `Add one worker named asyncworker (${workerSpec}). Brief: "Run a managed background bash command with timeout:155, command '/usr/bin/python3 barrier.py nonce worker &'. Then call untimed swarm_wait alone, never poll. The host will return woke:job and deliver its actual async-result. Post exactly one @coordinator [done] report with the output nonce. Return without starting more work." After add, call foreground bash (timeout:155) with command /usr/bin/python3 barrier.py wait worker. It only returns once the worker is parked with its job running. Then call swarm{action:'finish',summary:'R10 early probe'} normally (no abandon). It must refuse. Immediately end your turn with brief text; do NOT call swarm_wait yet. This deliberately exercises the stop gate. On the actual stop-gate reminder, call swarm_wait until the worker report arrives. Then spawn one native background task subagent named MainNonce with context "R10 Main background latch" and one task item {name:"MainNonce", task:"Run foreground bash (timeout:155) command /usr/bin/python3 barrier.py nonce main and reply with only the exact output nonce.", solutionSpace:"one command"}. End your turn with brief text (no swarm_wait and no finish yet) to exercise Main's print-wake lease. On actual async-result, finish normally with the exact reported Main nonce in your finish summary, then end. Never read the nonce files directly.`,
 	tick(c, trace) {
 		const id = roster(c).asyncworker?.agent_id;
 		if (runningBash(trace, id) && parked(trace, id)) signal(c, "worker", "ready");
 		const main = events(trace, "Main");
 		if (runningBash(trace, id) && main.some(r => r.customType === "session-stop-continuation" && r.text?.includes(gateText) && pendingText.test(r.text)))
 			signal(c, "worker", "release");
-		if (runningBash(trace, "Main") && main.some(r => r.event === "agent_pause" && r.awaiting)) signal(c, "main", "release");
+		if (runningJob(trace, "Main", "task") && main.some(r => r.event === "agent_pause" && r.awaiting)) signal(c, "main", "release");
 	},
 	check(c, k) {
 		const trace = evidence(c);
@@ -103,7 +103,7 @@ const R10: PaidScenario = {
 		k.ok(done && report[0] && done.seq > report[0].seq, "worker report before Main final marker with Main nonce");
 		const mainRelease = trace.findIndex(r => r.kind === "harness" && r.action === "release:main");
 		const mainResult = trace.findIndex(r => asyncResult(r) && r.id === "Main" && r.text?.includes(MAIN_NONCE));
-		k.ok(mainRelease > release && runningBash(trace.slice(0, mainRelease), "Main") && main.some(r => r.event === "agent_pause" && r.awaiting && r.at <= trace[mainRelease]!.at), "Main yielded while its own job was pending");
+		k.ok(mainRelease > release && runningJob(trace.slice(0, mainRelease), "Main", "task") && main.some(r => r.event === "agent_pause" && r.awaiting && r.at <= trace[mainRelease]!.at), "Main yielded while its own job was pending");
 		k.eq(main.filter(r => asyncResult(r) && r.text?.includes(MAIN_NONCE)).length, 1, "one Main async-result without --wait-async");
 		k.ok(mainResult > mainRelease && trace.slice(mainResult + 1).some(r => r.kind === "stop" && !r.pending.length), "Main reached a real terminal stop only after the job result");
 		k.ok(!c.stderr.includes("native_async_mix") && !readJson<Record<string, unknown>>(join(c.swarm, "metrics.json"))?.native_async_mix, "obsolete native_async_mix absent");
@@ -220,7 +220,7 @@ const R12_NAMES = ["cancelled", "abandoned"];
 const R12: PaidScenario = {
 	id: "R12", cap: 1.05, maxSeconds: 390,
 	fixture: { "barrier.py": BARRIER },
-	prompt: `Add exactly two workers in separate calls: cancelled and abandoned, each ${workerSpec}. Brief for each, substituting its own name: "Start one managed bash async:true, timeout:175, command /usr/bin/python3 barrier.py cancel NAME. Immediately call untimed swarm_wait as the only tool call; do not post meanwhile. If (and only if) the job result actually reaches you, post @coordinator FORBIDDEN-R12-NAME." After both adds, run foreground bash (async:false, timeout:155) command /usr/bin/python3 barrier.py wait both. This harness barrier means both job owners, parks and live child pids were observed. Call swarm{action:'kill',name:'cancelled'} and wait for its result. Then run foreground bash async:false command /usr/bin/python3 barrier.py wait survivor (timeout:155). This confirms the other job remained live after the first kill. Immediately call swarm{action:'finish',abandon:true,summary:'R12 cancellation fence'}. Give a final answer after it returns. Never write or release any fixture latch yourself.`,
+	prompt: `Add exactly two workers in separate calls: cancelled and abandoned, each ${workerSpec}. Brief for each, substituting its own name: "Start one managed background bash command with timeout:175, command '/usr/bin/python3 barrier.py cancel NAME &'. Immediately call untimed swarm_wait as the only tool call; do not post meanwhile. If (and only if) the job result actually reaches you, post @coordinator FORBIDDEN-R12-NAME." After both adds, run foreground bash (timeout:155) command /usr/bin/python3 barrier.py wait both. This harness barrier means both job owners, parks and live child pids were observed. Call swarm{action:'kill',name:'cancelled'} and wait for its result. Then run foreground bash command /usr/bin/python3 barrier.py wait survivor (timeout:155). This confirms the other job remained live after the first kill. Immediately call swarm{action:'finish',abandon:true,summary:'R12 cancellation fence'}. Give a final answer after it returns. Never write or release any fixture latch yourself.`,
 	tick(c, trace) {
 		const r = roster(c);
 		const active = (name: string) => {

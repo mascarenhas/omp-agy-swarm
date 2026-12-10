@@ -233,7 +233,8 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 		for (const rt of registry.all()) {
 			if (rt.sid !== sid) await registry.drop(rt.sid);
 		}
-		registry.attach(b, deps(b));
+		const rt = registry.attach(b, deps(b));
+		if (rt) commands.onSessionSwitch(rt);
 		const refusal = registry.refusal(sid);
 		if (refusal) b.notify(`omp-agy-swarm: ${refusal}`, "warning");
 	});

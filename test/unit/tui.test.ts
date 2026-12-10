@@ -11,6 +11,7 @@ import { bold, inverse, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { CoordinatorBinding } from "../../src/runtime/coordinator.ts";
 import { RuntimeReadModel } from "../../src/runtime/read-model.ts";
+import { registerCommands } from "../../src/ui/commands.ts";
 import { postedFrames, project } from "../../src/ui/model.ts";
 import { renderDirectMessage, renderWebBoardMessage } from "../../src/ui/tui/custom-message.ts";
 import { Keys, printable } from "../../src/ui/tui/keys.ts";
@@ -268,4 +269,43 @@ test("CoordinatorBinding.notify strips ANSI, OSC, and bidi escapes", () => {
 	const binding = new CoordinatorBinding({} as ExtensionAPI, ctx, undefined);
 	binding.notify("DM → @w: \x1b[2J\x1b]0;PWNED\x07ok\u202e\nnext", "info");
 	expect(seen).toEqual([{ text: "DM → @w: ok next", level: "info" }]);
+});
+
+test("registerCommands.onSessionSwitch re-registers the swarm widget after omp 19.4.10 clears widgets on resume", async () => {
+	h = new Harness({ mode: "tui" });
+	const widgetCalls: { key: string; hasFactory: boolean }[] = [];
+	const fakePi = {
+		registerMessageRenderer: () => {},
+		registerCommand: () => {},
+		sendMessage: () => {},
+		getThinkingLevel: () => undefined,
+	} as unknown as ExtensionAPI;
+	const makeCtx = () =>
+		({
+			mode: "tui",
+			ui: {
+				notify: () => {},
+				setWidget: (key: string, factory: unknown) => widgetCalls.push({ key, hasFactory: factory !== undefined }),
+			},
+		}) as unknown as ExtensionContext;
+	const binding = new CoordinatorBinding(fakePi, makeCtx(), undefined);
+	h.rt.rebind(binding);
+	const commands = registerCommands(fakePi, {
+		runtime: () => h.rt,
+		refusal: () => undefined,
+		bind: () => binding,
+		env: h.rt.deps.env,
+		packageDir: h.rt.deps.packageDir,
+	});
+	commands.onRuntime(h.rt);
+	expect(widgetCalls).toEqual([{ key: "swarm", hasFactory: true }]);
+	// Simulate omp 19.4.10 clearing conversation-scoped widgets and firing session_switch on same-id /resume.
+	binding.update(makeCtx(), undefined);
+	commands.onSessionSwitch(h.rt);
+	expect(widgetCalls).toEqual([
+		{ key: "swarm", hasFactory: true },
+		{ key: "swarm", hasFactory: true },
+	]);
+	commands.onShutdown(h.rt);
+	expect(widgetCalls.at(-1)).toEqual({ key: "swarm", hasFactory: false });
 });

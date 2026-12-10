@@ -69,7 +69,7 @@ async function expectBusyWorkerAside(retry: boolean): Promise<void> {
 			{ when: "You are `worker`", times: retry ? 1 : 0, reply: { status: 400, text: "overloaded_error: Overloaded" } },
 			{ when: "You are `worker`", reply: { tools: [tool("bash", {
 				command: "touch mid-turn-busy; i=0; while [ ! -f mid-turn-release ] && [ \"$i\" -lt 600 ]; do sleep .02; i=$((i+1)); done; test -f mid-turn-release && echo MIDTURN-TOOL-DONE",
-				async: false, timeout: 16,
+				timeout: 16,
 			})] } },
 			{ when: question, times: 1, reply: { tools: [tool("post_message", { text: `@coordinator [done] ${reply}` })] } },
 		], default: { text: "End the same run." } },
@@ -99,7 +99,7 @@ test("compiled worker handles a stop-boundary aside in its original loop", async
 			{ when: '"added"', reply: { tools: [tool("jobs_probe", { action: "await_busy" })] } },
 			{ when: "^tool: JOBS-PROBE-await_busy", reply: { tools: [tool("bash", {
 				command: "i=0; while [ ! -f worker-final-request ] && [ \"$i\" -lt 500 ]; do sleep .02; i=$((i+1)); done; test -f worker-final-request && echo WORKER-READY-TO-END",
-				async: false, timeout: 12,
+				timeout: 12,
 			})] } },
 			{ when: "WORKER-READY-TO-END", reply: { tools: [tool("post_message", { text: `@worker ${question}` })] } },
 			{ when: '^tool:\\s*\\{"seq":2,', times: 1, reply: { tools: [tool("jobs_probe", { action: "release_busy" })] } },
@@ -108,7 +108,7 @@ test("compiled worker handles a stop-boundary aside in its original loop", async
 			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
 		] },
 		"worker-a": { rules: [
-			{ when: "You are `worker`", reply: { tools: [tool("bash", { command: "touch mid-turn-busy; echo WORKER-WORK-DONE", async: false })] } },
+			{ when: "You are `worker`", reply: { tools: [tool("bash", { command: "touch mid-turn-busy; echo WORKER-WORK-DONE" })] } },
 			{ when: "WORKER-WORK-DONE", times: 1, reply: { text: "I am done with my work.", wait: final.promise } },
 			{ when: question, times: 1, reply: { tools: [tool("post_message", { text: `@coordinator [done] ${reply}` })] } },
 		], default: { text: "Now I am done." } },
@@ -138,7 +138,7 @@ test("compiled swarm kill fences the native aside before abort can restart the w
 			{ when: "^tool:", reply: { tools: [finish] } },
 		] },
 		"worker-a": { rules: [
-			{ when: "You are `worker`", reply: { tools: [tool("bash", { command: "touch mid-turn-busy; sleep 15", async: false, timeout: 18 })] } },
+			{ when: "You are `worker`", reply: { tools: [tool("bash", { command: "touch mid-turn-busy; sleep 15", timeout: 18 })] } },
 		], default: { text: "This unexpected turn must never run." } },
 	}, { env: { OMP_SWARM_WORKER_TOOLS: "read,bash" } });
 	expect(rows.find(r => r.stage === "busy-tool-running"), diagnostic).toBeDefined();
@@ -232,7 +232,7 @@ test("compiled print restores its lease when the active swarm exits without fini
 	expect(outcome).toBe("quiescent_no_done");
 }, 60_000);
 
-test.skipIf(!existsSync("/usr/bin/python3"))("compiled workers without task refuse even scouts through eval; background eval and bash still deliver", async () => {
+test.skipIf(!existsSync("/usr/bin/python3"))("compiled workers without task refuse even scouts through eval; background bash still delivers", async () => {
 	const code = `
 try {
   await agent("PHASEA_CHILD_AGENT_SENTINEL", { agent: "task", label: "phasea-agent" });
@@ -258,7 +258,7 @@ try {
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [tool("eval", { language: "js", title: "Try disabled delegation", code })] } },
-			{ when: "Cannot spawn 'task'.*Cannot spawn 'scout'", times: 1, reply: { tools: [tool("bash", { command: "/usr/bin/python3 result.py", async: true })] } },
+			{ when: "Cannot spawn 'task'.*Cannot spawn 'scout'", times: 1, reply: { tools: [tool("bash", { command: "/usr/bin/python3 result.py &", timeout: 30 })] } },
 			{ when: "LATCH-RELEASED-WORKER-NONCE-f43d2b", reply: { tools: [tool("post_message", { text: "@coordinator WORKER-JOB-POST" })] } },
 			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
 		] },
@@ -275,9 +275,6 @@ sys.exit(0)
 `);
 	}, `eval:
   autoProvision: false
-  autoBackground:
-    enabled: true
-    thresholdMs: 0
 task:
   agentModelOverrides:
     task: mock/worker-b
@@ -299,7 +296,7 @@ task:
 async function checkProcessOwnership(source: "swarm kill" | "native tombstone"): Promise<void> {
 	const stop = source === "native tombstone" ? tool("jobs_probe", { action: "native_stop" }) : tool("swarm", { action: "kill", name: "alpha" });
 	const worker = (name: string): Script[string] => ({
-		rules: [{ when: `You are \`${name}\``, reply: { tools: [tool("bash", { command: `/usr/bin/python3 hold.py ${name}`, async: true })] } }],
+		rules: [{ when: `You are \`${name}\``, reply: { tools: [tool("bash", { command: `/usr/bin/python3 hold.py ${name} &`, timeout: 30 })] } }],
 		default: { tools: [tool("swarm_wait")] },
 	});
 	const { rows, outcome, diagnostic, roster: members } = await probe({

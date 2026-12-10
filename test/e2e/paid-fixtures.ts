@@ -164,8 +164,12 @@ export function latestJobs(trace: Trace[], id: string | undefined): Job[] {
 	return row?.kind === "jobs" ? row.jobs : [];
 }
 
+export function runningJob(trace: Trace[], id: string | undefined, type?: string): boolean {
+	return latestJobs(trace, id).some(j => j.status === "running" && j.ownerId === id && (!type || j.type === type));
+}
+
 export function runningBash(trace: Trace[], id: string | undefined): boolean {
-	return latestJobs(trace, id).some(j => j.status === "running" && j.type === "bash" && j.ownerId === id);
+	return runningJob(trace, id, "bash");
 }
 
 export function parked(trace: Trace[], id: string | undefined): boolean {

@@ -297,7 +297,7 @@ test("compiled TUI coordinator receives a worker mention at its next foreground 
 			{ when: "^user:.*tui-midturn-start$", reply: { tools: [{ name: "swarm", args: { action: "add", name: "worker", model: "mock/worker-a", brief: "Ask me the question." } }] } },
 			{ when: '"added"', reply: { tools: [{ name: "bash", args: {
 				command: "touch coordinator-busy; i=0; while [ ! -f coordinator-release ] && [ \"$i\" -lt 600 ]; do sleep .02; i=$((i+1)); done; test -f coordinator-release && echo COORDINATOR-TOOL-COMPLETE",
-				async: false, timeout: 16,
+				timeout: 16,
 			} }] } },
 			{ when: question, reply: { text: response } },
 		], default: { text: "Missing mid-turn question." } },
