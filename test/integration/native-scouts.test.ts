@@ -45,6 +45,7 @@ async function compiled(script: Script, options: {
 	exitCode?: number;
 	captureWorkerLedger?: boolean;
 	highCostModel?: boolean;
+	mockPersistent?: boolean;
 	wideFanout?: boolean;
 	gateWaitSeconds?: number;
 	captureMainLedger?: boolean;
@@ -71,6 +72,7 @@ async function compiled(script: Script, options: {
 				OMP_SWARM_MAX_COST_USD: options.ceiling, OMP_SWARM_WORKER_TOOLS: undefined,
 				SWARM_SCOUT_EARLY_BILL: options.earlyBill ? "1" : undefined,
 				SWARM_SCOUT_HIGH_COST: options.highCostModel ? "1" : undefined,
+				SWARM_MOCK_PERSISTENT: options.mockPersistent ? "1" : undefined,
 				SWARM_SCOUT_REQUEST_MARK: requestMark,
 				XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
 				XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"),
@@ -694,3 +696,96 @@ for (const how of ["kill", "abandon", "shutdown"] as const) {
 		expect(metrics?.outcome.value, diagnostic).toBe(how === "kill" ? "complete" : how === "abandon" ? "complete_with_abandonment" : "aborted");
 	}, 60_000);
 }
+
+for (const mode of ["role-persistent", "shadow-persistent", "literal-persistent"] as const) {
+	test(`compiled worker scout excludes persistent for ${mode} without per-call pins`, async () => {
+		const targetModel = mode === "literal-persistent" ? "literal:persistent" : "scout-persistent";
+		const smolSelector = mode === "role-persistent" ? "mock/scout-persistent:persistent" : `mock/${targetModel}`;
+		const { diagnostic, requests, metrics } = await compiled({
+			coord: { rules: [
+				{ when: "^user:.*start-native-scouts$", reply: { tools: [add("worker", "Run persistent scout guard check.")] } },
+				{ when: "SCOUT-PERS-DONE", reply: { tools: [finish] } },
+				{ when: '"completion":"accepted"', reply: { text: "Verified persistent exclusion." } },
+				{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			] },
+			"worker-a": { rules: [
+				{ when: "You are `worker`", reply: { tools: [batch(scout("Check", "NATIVE-SCOUT-PERS-GUARD"))] } },
+				{ when: "PERS-GUARD-OK", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator SCOUT-PERS-DONE" })] } },
+			], default: { text: "Waiting for scout." } },
+			[targetModel]: { rules: [
+				{ when: "NATIVE-SCOUT-PERS-GUARD", reply: { text: "PERS-GUARD-OK" } },
+			] },
+		}, {
+			mockPersistent: true,
+			config: `defaultThinkingLevel: high
+task:
+  batch: true
+  enableEffort: true
+  perCallModel: "off"
+modelRoles:
+  smol: ${smolSelector}
+  tiny: mock/plain
+eval:
+  autoProvision: false
+`,
+			prep: mode === "shadow-persistent" ? c => {
+				const agents = join(c.repo, ".omp", "agents");
+				mkdirSync(agents, { recursive: true });
+				writeFileSync(join(agents, "scout.md"), "---\nname: scout\ndescription: Local persistent scout\nmodel: mock/scout-persistent\ntools: read\nthinking-level: persistent\n---\nAnswer briefly.\n");
+			} : undefined,
+		});
+		const served = requests.find(r => r.last.includes("NATIVE-SCOUT-PERS-GUARD") && r.rule >= 0);
+		expect(served, diagnostic).toMatchObject({ model: targetModel, reasoning_effort: "high" });
+		expect(metrics?.outcome.value, diagnostic).toBe("complete");
+	}, 60_000);
+}
+
+test("compiled unset caller effort stays unset across fresh add, second-generation add, and fork under global defaultThinkingLevel: auto", async () => {
+	const { diagnostic, requests, roster, metrics } = await compiled({
+		coord: { rules: [
+			// Clear coordinator effort to unset via unsupported persistent on mock/coord.
+			{ when: "^user:.*start-native-scouts$", reply: { tools: [tool("swarm", { action: "model", effort: "persistent" })] } },
+			{ when: "'persistent' → default", times: 1, reply: { tools: [
+				tool("swarm", { action: "add", name: "hi", brief: "Stay high.", model: "mock/worker-a", effort: "high" }),
+				tool("swarm", { action: "add", name: "w1", brief: "Add second-generation worker w2.", model: "mock/worker-a" }),
+			] } },
+			{ when: "HI-READY", times: 1, reply: { tools: [
+				tool("swarm", { action: "add", name: "forked", brief: "Report forked effort.", fork: "hi", model: "mock/worker-b" }),
+			] } },
+			{ whenAny: "(?=.*W2-READY)(?=.*FORK-READY)", times: 1, reply: { tools: [finish] } },
+			{ when: '"completion":"accepted"', reply: { text: "Verified unset effort inheritance." } },
+			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+		] },
+		"worker-a": { rules: [
+			{ when: "You are `hi`", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator HI-READY" })] } },
+			{ when: "You are `w1`", times: 1, reply: { tools: [tool("swarm", { action: "add", name: "w2", brief: "Report gen2 effort.", model: "mock/worker-b" })] } },
+			{ when: '"added"', times: 1, reply: { tools: [tool("post_message", { text: "@coordinator W1-DONE" })] } },
+		], default: { text: "Standing by." } },
+		"worker-b": { rules: [
+			{ when: "You are `w2`", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator W2-READY" })] } },
+			{ when: "You are `forked`", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator FORK-READY" })] } },
+		], default: { text: "Standing by." } },
+	}, {
+		config: `defaultThinkingLevel: auto
+task:
+  batch: true
+modelRoles:
+  smol: mock/plain
+  tiny: mock/plain
+  judge: mock/plain
+eval:
+  autoProvision: false
+`,
+	});
+	expect(metrics?.outcome.value, diagnostic).toBe("complete");
+	expect(roster?.members.hi?.effort, diagnostic).toBe("high");
+	expect(roster?.members.w1?.effort, diagnostic).toBe("");
+	expect(roster?.members.w2?.effort, diagnostic).toBe("");
+	expect(roster?.members.forked?.effort, diagnostic).toBe("");
+	expect(requests.find(r => r.model === "worker-a" && r.last.includes("You are `hi`")), diagnostic).toMatchObject({ reasoning_effort: "high" });
+	for (const [model, marker] of [["worker-a", "You are `w1`"], ["worker-b", "You are `w2`"], ["worker-b", "You are `forked`"]] as const) {
+		const req = requests.find(r => r.model === model && r.last.includes(marker));
+		expect(req, diagnostic).toBeDefined();
+		expect(req?.reasoning_effort, diagnostic).toBeUndefined();
+	}
+}, 60_000);

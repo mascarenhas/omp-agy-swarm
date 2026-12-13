@@ -37,6 +37,8 @@ export const MODELS: ModelInfo[] = [
 	{ provider: "mock", id: "worker-a", reasoning: true },
 	{ provider: "mock", id: "worker-b", reasoning: true },
 	{ provider: "mock", id: "worker-limited", reasoning: true },
+	{ provider: "mock", id: "worker-persistent", reasoning: true },
+	{ provider: "mock", id: "worker-default-high", reasoning: true },
 	{ provider: "mock", id: "plain", reasoning: false },
 	{ provider: "mock", id: "always-429", reasoning: true },
 ];
@@ -46,8 +48,14 @@ const EFFORT_TABLE: Record<string, string[]> = {
 	"worker-a": ["low", "medium", "high"],
 	"worker-b": ["low", "medium", "high"],
 	"worker-limited": ["low", "high"],
+	"worker-persistent": ["low", "medium", "high", "xhigh", "persistent"],
+	"worker-default-high": ["low", "medium", "high"],
 	plain: [],
 	"always-429": ["low"],
+};
+
+const DEFAULT_LEVEL_TABLE: Record<string, string> = {
+	"worker-default-high": "high",
 };
 
 const ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
@@ -58,7 +66,12 @@ export const fakeCaps: ThinkingCaps = {
 		const s = EFFORT_TABLE[m.id] ?? [];
 		if (!s.length) return undefined;
 		if (s.includes(e)) return e;
+		if (e === "persistent") {
+			const def = DEFAULT_LEVEL_TABLE[m.id];
+			return def !== undefined && s.includes(def) ? def : undefined;
+		}
 		const i = ORDER.indexOf(e);
+		if (i === -1) return undefined;
 		for (let k = i - 1; k >= 0; k--) if (s.includes(ORDER[k] as string)) return ORDER[k];
 		for (let k = i + 1; k < ORDER.length; k++) if (s.includes(ORDER[k] as string)) return ORDER[k];
 		return s[0];
@@ -138,7 +151,7 @@ export class FakeBinding implements CoordinatorPort {
 		return this.setModelResult;
 	}
 	setThinkingLevel(effort: string): void {
-		this.effort = effort;
+		this.effort = effort === "inherit" ? undefined : effort;
 	}
 	isStreaming(): boolean {
 		return this.streaming;

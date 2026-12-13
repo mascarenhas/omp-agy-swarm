@@ -91,6 +91,7 @@ export interface AddGroup {
 	brief: string;
 	model: ModelInfo | undefined;
 	effort: string | undefined;
+	unsetEffort?: boolean;
 	workspace: WorkspaceMode;
 	channels: string[] | undefined;
 	fork?: {
@@ -1154,6 +1155,7 @@ export class SwarmRuntime {
 				sessionsDir: join(this.dir, "sessions"),
 				model,
 				effort: group.effort,
+				...(group.unsetEffort ? { unsetEffort: true } : {}),
 				// Scout settings are snapshotted for this generation, not hot-switched.
 				scoutOverride: this.scoutOverride,
 				checkSwarmSpend: this.env.maxCostUsd > 0 ? () => this.spendRefusal() : undefined,

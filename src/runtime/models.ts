@@ -91,6 +91,8 @@ export function resolveSpec(
 
 export interface EffortResult {
 	effort: string | undefined;
+	/** True when an unsupported opt-in mode (`persistent`) falls back to the model's unset default. */
+	unset?: boolean;
 	note?: string;
 }
 
@@ -99,6 +101,15 @@ export function resolveEffort(caps: ThinkingCaps, model: ModelInfo, requested: s
 	const supported = caps.supportedEfforts(model);
 	const key = modelKey(model);
 	if (supported.length === 0) {
+		if (model.reasoning === true) {
+			if (requested === undefined) return { effort: undefined };
+			if (requested === "off") return { effort: "off" };
+			return {
+				effort: undefined,
+				unset: true,
+				note: `${key} has no controllable effort levels; '${requested}' → default`,
+			};
+		}
 		return requested && requested !== "off"
 			? { effort: "off", note: `${key} does not reason; effort '${requested}' → 'off'` }
 			: { effort: requested === "off" ? "off" : undefined };
@@ -106,8 +117,18 @@ export function resolveEffort(caps: ThinkingCaps, model: ModelInfo, requested: s
 	if (requested === undefined) return { effort: undefined };
 	if (requested === "off") return { effort: "off" };
 	if (supported.includes(requested)) return { effort: requested };
-	const eff = caps.clamp(model, requested) ?? supported[0];
-	return { effort: eff, note: `${key} supports ${supported.join(", ")}; '${requested}' → '${eff}'` };
+	const clamped = caps.clamp(model, requested);
+	if (clamped !== undefined) {
+		return { effort: clamped, note: `${key} supports ${supported.join(", ")}; '${requested}' → '${clamped}'` };
+	}
+	if (requested === "persistent") {
+		return { effort: undefined, unset: true, note: `${key} supports ${supported.join(", ")}; 'persistent' → default` };
+	}
+	const fallback = supported.find(e => e !== "persistent");
+	if (fallback !== undefined) {
+		return { effort: fallback, note: `${key} supports ${supported.join(", ")}; '${requested}' → '${fallback}'` };
+	}
+	return { effort: undefined, unset: true, note: `${key} supports ${supported.join(", ")}; '${requested}' → default` };
 }
 
 export function effortsOf(caps: ThinkingCaps, model: ModelInfo): string[] {
@@ -161,6 +182,7 @@ export async function switchMember(
 	target: Member,
 	model: ModelInfo,
 	effort: string | undefined,
+	unsetEffort = false,
 ): Promise<SwitchOutcome> {
 	const previous = { model: target.model, effort: target.effort };
 	const targetKey = modelKey(model);
@@ -178,17 +200,19 @@ export async function switchMember(
 	if (target.role === "coordinator") {
 		if (!modelChange) {
 			if (effort !== undefined) rt.binding.setThinkingLevel(effort);
+			else if (unsetEffort) rt.binding.setThinkingLevel("inherit");
 			target.model = modelKey(rt.binding.model());
 			target.effort = rt.binding.thinkingLevel() ?? "";
 			return { kind: "switched", entry: entry() };
 		}
-		rt.coordinatorSwitch = { model: targetKey, effort };
+		rt.coordinatorSwitch = { model: targetKey, effort, ...(unsetEffort ? { unsetEffort: true } : {}) };
 		return { kind: "scheduled", entry: { ...entry(), note: "Applies at your next turn boundary." } };
 	}
 
 	if (target.phase === "stopped") {
 		target.model = targetKey;
 		if (effort !== undefined) target.effort = effort;
+		else if (unsetEffort) target.effort = "";
 		if (target.failure?.kind === "model_unavailable") target.failure = null;
 		rt.flushStructural();
 		rt.changed();
@@ -197,7 +221,7 @@ export async function switchMember(
 
 	const self = caller === target;
 	if (self && modelChange) {
-		target.pendingSwitch = { model: targetKey, effort };
+		target.pendingSwitch = { model: targetKey, effort, ...(unsetEffort ? { unsetEffort: true } : {}) };
 		rt.changed();
 		return { kind: "scheduled", entry: { ...entry(), note: "Applies when this turn ends; you will be resumed." } };
 	}
@@ -240,7 +264,7 @@ export async function switchMember(
 		if (session.isStreaming || (!prior && target.hostWorking)) throw new Error("the worker resumed while switching; try again when it is waiting");
 		target.expectedModel = targetKey;
 		target.expectedEffort = effort ?? "";
-		await session.setModelTemporary(model, effort);
+		await session.setModelTemporary(model, effort ?? (unsetEffort ? "inherit" : undefined));
 		if (modelKey(session.model) !== targetKey) failure = `the session reports ${modelKey(session.model) || "no model"}`;
 	} catch (err) {
 		failure = err instanceof Error ? err.message : String(err);
@@ -289,7 +313,7 @@ export function startBoundarySwitch(rt: SwarmRuntime, m: Member): void {
 		return;
 	}
 	const gen = m.gen;
-	void switchMember(rt, rt.coordinator, m, model, sw.effort).then(out => {
+	void switchMember(rt, rt.coordinator, m, model, sw.effort, sw.unsetEffort === true).then(out => {
 		if (rt.closing || m.gen !== gen || m.killed) return;
 		if (out.kind === "switched" && !out.entry.resumed && !m.delivery) {
 			m.reminders.resume = `Your model is now ${m.model} (${m.effort || "default"}); continue.`;
@@ -342,10 +366,11 @@ export async function applyCoordinatorSwitch(rt: SwarmRuntime, timeoutMs: number
 		return { state: "pending", text: `[swarm] Your model switch to ${sw.model} is still being applied; continue your work.` };
 	}
 	let effortError: string | undefined;
+	const requestedEffort = sw.effort ?? (sw.unsetEffort ? "inherit" : undefined);
 	if (fence === rt.coordinatorSwitchSeq) {
-		if (res.ok && sw.effort !== undefined) {
+		if (res.ok && requestedEffort !== undefined) {
 			try {
-				binding.setThinkingLevel(sw.effort);
+				binding.setThinkingLevel(requestedEffort);
 			} catch (err) {
 				effortError = err instanceof Error ? err.message : String(err);
 			}
@@ -359,7 +384,7 @@ export async function applyCoordinatorSwitch(rt: SwarmRuntime, timeoutMs: number
 	if (!res.ok)
 		return { state: "failed", text: `[swarm] Your switch to ${sw.model} failed${res.error ? ` (${res.error})` : ""}; you are on ${now}. Continue.` };
 	if (effortError !== undefined)
-		return { state: "failed", text: `[swarm] Your model is now ${now}, but applying effort ${sw.effort} failed${effortError ? ` (${effortError})` : ""}. Continue.` };
+		return { state: "failed", text: `[swarm] Your model is now ${now}, but applying effort ${sw.effort ?? "default"} failed${effortError ? ` (${effortError})` : ""}. Continue.` };
 	return { state: "ok", text: `[swarm] Your model is now ${now}. Continue.` };
 }
 
@@ -381,9 +406,10 @@ export async function applyPreSwarmSwitch(binding: CoordinatorPort, timeoutMs: n
 	const res = await raceTimeout(attempt, timeoutMs, "timeout" as const);
 	if (res === "timeout") return { state: "pending", text: `[swarm] Your model switch to ${sw.model} is still being applied; the effort was left unchanged.` };
 	let effortError: string | undefined;
-	if (res.ok && sw.effort !== undefined) {
+	const requestedEffort = sw.effort ?? (sw.unsetEffort ? "inherit" : undefined);
+	if (res.ok && requestedEffort !== undefined) {
 		try {
-			binding.setThinkingLevel(sw.effort);
+			binding.setThinkingLevel(requestedEffort);
 		} catch (err) {
 			effortError = err instanceof Error ? err.message : String(err);
 		}
@@ -391,7 +417,7 @@ export async function applyPreSwarmSwitch(binding: CoordinatorPort, timeoutMs: n
 	const now = `${modelKey(binding.model())} (${binding.thinkingLevel() || "default"})`;
 	if (!res.ok) return { state: "failed", text: `[swarm] Your switch to ${sw.model} failed${res.error ? ` (${res.error})` : ""}; you are on ${now}. Continue.` };
 	if (effortError !== undefined)
-		return { state: "failed", text: `[swarm] Your model is now ${now}, but applying effort ${sw.effort} failed${effortError ? ` (${effortError})` : ""}. Continue.` };
+		return { state: "failed", text: `[swarm] Your model is now ${now}, but applying effort ${sw.effort ?? "default"} failed${effortError ? ` (${effortError})` : ""}. Continue.` };
 	return { state: "ok", text: `[swarm] Your model is now ${now}. Continue.` };
 }
 

@@ -59,7 +59,7 @@ export function buildSchemas(z: Zod): Schemas {
 			name: text.describe("add: worker name or group prefix; model/kill/revive: member or group prefix; merge: autobio worker name; channel (un)subscribe: member"),
 			brief: text.describe("add: what the worker owns (≤ 6000 characters); optional for role narrator|monitor"),
 			model: text.describe('add, model, scout: "provider/id" | bare id | "@role", optional ":effort" suffix'),
-			effort: choice(EFFORTS).describe(`When omitted, use the model suffix or, for add/model, inherited/current effort; scouts default to ${DEFAULT_SCOUT_EFFORT}. "off" explicitly disables reasoning`),
+			effort: choice(EFFORTS).describe(`When omitted, use the model suffix or, for add/model, inherited/current effort; scouts default to ${DEFAULT_SCOUT_EFFORT} and reject "persistent". "off" explicitly disables reasoning`),
 			tasks: array.describe("add: 1..16 slices, each ≤ 1500 characters → <name>-1..<name>-k; [] omits"),
 			n: count(integer).describe("add: 2..16 homogeneous copies (not with tasks); 0 or null omits"),
 			fork: text.describe('add: member name, "coordinator", "prev/<name>" (previous archived generation), "g<N>/<name>", or "<session_id>:g<N>/<name>" (specific archived generation, across swarm rotations, /autobio roll, and /fork) whose conversation the worker starts from'),

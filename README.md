@@ -1,9 +1,9 @@
 # omp-agy-swarm
 
-An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.5.0**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
+An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.6.0**: parallel worker agents, each in its own isolated conversation, collaborating through one append-only shared message board.
 
 - **In-process workers, zero persistent agent profiles:** workers run as restricted `createAgentSession` instances registered in omp's global `AgentRegistry`—making live workers inspectable via Agent Hub (`/hub` in terminals, `Ctrl+S` in Tern), native transcript focus, and (in tray-capable hosts like Tern) Tray cards and Fleet Tape (`/hub`) without touching `~/.omp/agent/agents/` (worker transcripts stay under `<swarm_dir>/sessions/`).
-- **Full per-worker model and exact reasoning effort control:** inherit the coordinator's model and effort by default, or pin any runnable `provider/id` and exact effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — never `auto`) with live boundary model switching, immediate effort-only switching, and no silent fallback downgrades.
+- **Full per-worker model and exact reasoning effort control:** inherit the coordinator's model and effort by default, or pin any runnable `provider/id` and exact effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent` — never `auto`; `persistent` is excluded from scouts) with live boundary model switching, immediate effort-only switching, and no silent fallback downgrades.
 - **Opt-in worker context folding, cache-preserving forks, autobiographical merge & fresh swarms (`omp-autobio`):** when [`omp-autobio`](https://github.com/mascarenhas/omp-autobio) is loaded, coordinators can pass `autobio: true` on `swarm{action:"add"}` for long-horizon workers (brief pinned in `<swarm_dir>/profiles/<name>.md`), combine `fork` + `autobio: true` on an autobio parent for KV-cache-preserving forks (inheriting Foundation Head, read-only Core Identity Profile, compiled memories, wire tool prefix, and a pinned `autobio-pin` fork identity marker), pull compressed post-fork autobiographical summaries back with `swarm{action:"merge"}` (requires `omp-autobio >= 0.2.0`), and rotate to a clean board and roster in long-lived sessions with `swarm{action:"new"}`.
 - **Native Tern & ANSI TUI (`/swarm`) + opt-in local web board (`/swarm-ui`):** `/swarm` provides four read-only, keyboard-driven views (Overview, Board, Members, Transcript) plus a live status widget under the editor with **zero open network ports**—rendering natively with pointer support on terminals that negotiate TSP (such as Tern) and falling back to ANSI where TSP is not negotiated (plain terminals and ordinary SSH). `/swarm-ui` starts a separate optional read-only loopback web board only when explicitly requested.
 - **First-class headless (`omp -p`) execution:** stop-gate, stall/quiescence detection, spend ceilings, monotonic deadlines, and durable `metrics.json` outcomes.
@@ -13,7 +13,7 @@ An Antigravity-style multi-agent swarm extension for [omp](https://omp.sh) **19.
 
 ## Installation & Loading
 
-Requires **omp `19.5.0`** (`@oh-my-pi/pi-coding-agent: 19.5.0`), **Bun**, and **git** (for `share`/`branch` workspaces).
+Requires **omp `19.6.0`** (`@oh-my-pi/pi-coding-agent: 19.6.0`), **Bun**, and **git** (for `share`/`branch` workspaces).
 
 ```sh
 # 1. Link a local checkout for persistent use in omp
@@ -120,7 +120,7 @@ Omit unused `effort`, `workspace`, `role`, and `op` fields. If a caller must sen
 
 1. Omitting `model` and `effort` on `add` inherits the caller's live model and reasoning effort.
 2. Resolution order for `model`: `@role[:effort]` alias → exact `provider/id` → exact bare `id` (prefers caller's provider if ambiguous) → trailing `:effort` split. Qualified specs never fuzzy-match.
-3. Supported effort values: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (`auto` is rejected). Unsupported efforts for a model are clamped to the nearest supported level (or `off` for non-reasoning models) and reported in `notes`.
+3. Supported effort values: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent` (`auto` is rejected; `persistent` is not supported for scouts). Unsupported depth efforts clamp to the nearest supported depth (or `off` for non-reasoning models); unsupported `persistent` falls back to the model's declared default level when present or leaves effort unset (model default), reported in `notes`.
 4. **Live switching (`swarm{action:"model"}`):** effort-only changes take effect immediately. Model changes apply at a run boundary (other workers must be `waiting` or `stopped`; coordinator self-switch schedules for the next turn boundary). Switching a failed worker clears its failure and resumes it where it left off; host model fallbacks are disabled so workers never silently switch models.
 
 
@@ -323,7 +323,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs the deterministic suites (ty
 
 ## Known Limits & Platform Notes
 
-- **omp `19.5.0` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.5.0`; loading under another host version logs a warning on stderr.
+- **omp `19.6.0` target:** pinned and tested against `@oh-my-pi/pi-coding-agent` `19.6.0`; loading under another host version logs a warning on stderr.
 - **Linux `/proc/self/fd` file containment:** `safeRead` (`src/ui/view-files.ts`) verifies opened regular-file descriptors via `/proc/self/fd/<fd>` after `O_NOFOLLOW` open so symlink swaps cannot escape `<swarm_dir>` or `OMP_SWARM_UI_ROOTS`. On non-Linux platforms this check fails closed (`unverifiable`), so `plan.json`, `view.json`, `view.html`, `/api/frame`, and `/api/file` reads are refused.
 - **Explicit revival after restart:** after a process restart, non-killed members attach in `stopped` state and previous background jobs are not resumed. Board posts never auto-revive unattended agents; the coordinator must invoke `swarm{action:"revive"}` (exec-tier) to restart them and replay owed posts.
 - **Private package & vendored frontend:** `web/vendor/` holds verbatim copies of Antigravity's swarm board frontend (`NOTICE.md`). `test/unit/static.test.ts` enforces both SHA-256 integrity and `"private": true` in `package.json`.

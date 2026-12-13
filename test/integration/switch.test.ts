@@ -1,7 +1,7 @@
 // I7 model/effort switching with the SW-04 corrections (recovery by actual resulting state).
 
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readEnv } from "../../src/env.ts";
@@ -276,5 +276,56 @@ describe("before any swarm exists (M3)", () => {
 		const rt = h.reopen();
 		expect(rt.coordinatorSwitch).toEqual({ model: "mock/worker-b", effort: "low" });
 		expect(h.binding.pendingSelfSwitch).toBeUndefined();
+	});
+
+	test("persistent effort stays persistent on supporting models and clears to default (never low) on unsupported models", async () => {
+		h = new Harness();
+		h.binding.currentModel = MODELS.find(m => m.id === "worker-persistent");
+		h.binding.effort = "persistent";
+
+		// Inherited persistent onto a supporting model keeps persistent.
+		const supportedAdd = await h.swarm({ action: "add", name: "pers", brief: "run persistent" });
+		expect(supportedAdd.isError).toBeUndefined();
+		expect(h.session("pers").opts.effort).toBe("persistent");
+		expect(h.session("pers").opts.unsetEffort).toBeUndefined();
+
+		// Inherited persistent onto an unsupported model without defaultLevel clears to unset default (never supported[0] = low).
+		const unsupportedAdd = await h.swarm({ action: "add", name: "fable", brief: "run default", model: "mock/worker-limited" });
+		expect(unsupportedAdd.isError).toBeUndefined();
+		expect(h.session("fable").opts.effort).toBeUndefined();
+		expect(h.session("fable").opts.unsetEffort).toBe(true);
+		expect(String((unsupportedAdd.details.notes as string[])?.[0] ?? "")).toContain("'persistent' → default");
+
+		// Switching a parked worker from high to persistent on an unsupported model clears effort to default.
+		await parked("w", "mock/worker-limited", "high");
+		const sw = await h.swarm({ action: "model", name: "w", effort: "persistent" });
+		expect(sw.isError).toBeUndefined();
+		expect(h.session("w").thinkingLevel).toBeUndefined();
+		expect(h.member("w").effort).toBe("");
+
+		// Switching a parked worker from mock/worker-persistent:persistent to mock/worker-limited clears effort via inherit.
+		await parked("wp", "mock/worker-persistent", "persistent");
+		const swModel = await h.swarm({ action: "model", name: "wp", model: "mock/worker-limited" });
+		expect(swModel.isError).toBeUndefined();
+		expect(h.session("wp").model?.id).toBe("worker-limited");
+		expect(h.session("wp").thinkingLevel).toBeUndefined();
+		expect(h.member("wp").effort).toBe("");
+
+		// Second-generation add and fork from a differently configured source inherit the caller's unset effort explicitly.
+		await parked("hi", "mock/worker-a", "high");
+		const hiFile = join(h.dir, "sessions", h.member("hi").sessionFile!);
+		mkdirSync(join(h.dir, "sessions"), { recursive: true });
+		writeFileSync(hiFile, `${JSON.stringify({ type: "session", version: 3, id: h.member("hi").conversationId, timestamp: new Date().toISOString(), cwd: h.dir })}\n`);
+		h.binding.currentModel = MODELS.find(m => m.id === "worker-limited");
+		h.binding.effort = undefined;
+		const secondGen = await h.swarm({ action: "add", name: "gen2", brief: "inherit unset from coordinator" });
+		expect(secondGen.isError).toBeUndefined();
+		expect(h.session("gen2").opts.effort).toBeUndefined();
+		expect(h.session("gen2").opts.unsetEffort).toBe(true);
+
+		const forkFromHigh = await h.swarm({ action: "add", name: "forked", brief: "fork high with unset caller", fork: "hi" });
+		expect(forkFromHigh.isError).toBeUndefined();
+		expect(h.session("forked").opts.effort).toBeUndefined();
+		expect(h.session("forked").opts.unsetEffort).toBe(true);
 	});
 });

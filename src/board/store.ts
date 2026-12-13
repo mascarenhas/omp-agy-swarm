@@ -25,7 +25,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { isEffort, LIMITS } from "../env.ts";
+import { isScoutEffort, LIMITS } from "../env.ts";
 import { acquireLease, type Lease, LeaseError } from "./lock.ts";
 import type { BoardRecord, RosterFile } from "./types.ts";
 
@@ -382,7 +382,7 @@ export function parseRosterFile(text: string): RosterFile {
 	if (!v || typeof v !== "object" || v.version !== 1 || typeof v.id !== "string" || !v.members || typeof v.members !== "object")
 		throw new CorruptBoardError("members.json is not a version 1 roster");
 	const model = typeof v.scout?.model === "string" ? v.scout.model.trim() : "";
-	const effort = typeof v.scout?.effort === "string" && isEffort(v.scout.effort) ? v.scout.effort : undefined;
+	const effort = typeof v.scout?.effort === "string" && isScoutEffort(v.scout.effort) ? v.scout.effort : undefined;
 	return {
 		version: 1,
 		id: v.id,

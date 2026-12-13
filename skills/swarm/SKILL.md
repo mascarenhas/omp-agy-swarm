@@ -370,14 +370,16 @@ assign it work, or kill it unless the user asks.
   for diversity, cost, or quota.
   - `swarm{action:"models", query?, provider?, limit?}` lists runnable models,
     their supported `efforts` (`off`, `minimal`, `low`, `medium`, `high`,
-    `xhigh`, `max` — never `auto`), context window, and a per-provider `quota`
+    `xhigh`, `max`, `persistent` — never `auto`; `persistent` is not supported
+    for scouts), context window, and a per-provider `quota`
     summary when the host can report one.
   - Pass `model` as `provider/id`, bare `id` (prefers your provider if
     ambiguous), or `@role` alias, and pass `effort` separately or as a
     `:effort` suffix (`provider/id:high`). Read `notes` in every `add` and
-    `model` result: if a model lacks the requested effort, it is clamped to the
-    nearest supported level (or `off` for non-reasoning models) — report any
-    clamping to the user.
+    `model` result: if a model lacks a requested depth effort, it is clamped to
+    the nearest supported depth (or `off` for non-reasoning models); if a model
+    lacks `persistent`, it falls back to its declared default level or leaves
+    effort unset — report any clamping or fallback to the user.
   - Do not switch a member's model or effort, or your own, unless the user asks
     or the current model is failing/out of quota; say why when you do.
   - `swarm{action:"model", name?, model?, effort?}` switches live (omit `name`
