@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { permitted } from "../../src/tools/permissions.ts";
 import { Harness, until } from "../helpers/harness.ts";
@@ -87,6 +87,38 @@ test("shutdown checkpoints late direct bills without rewriting the parked phase;
 		expect((await h.swarm({ action: "add", name: "uncapped", brief: "Run without a ceiling." })).isError).toBeUndefined();
 	} finally {
 		drain.resolve();
+		await h.close();
+	}
+});
+
+test("scout rejects persistent effort (explicit or suffix) and ignores persisted persistent scout effort on reopen", async () => {
+	const h = new Harness({ mode: "tui" });
+	try {
+		const explicit = await h.swarm({ action: "scout", effort: "persistent" });
+		expect(explicit.isError).toBe(true);
+		expect(String(explicit.details.error)).toContain("persistent effort is not supported for scouts");
+
+		const suffixedSupported = await h.swarm({ action: "scout", model: "mock/worker-persistent:persistent" });
+		expect(suffixedSupported.isError).toBe(true);
+		expect(String(suffixedSupported.details.error)).toContain("persistent effort is not supported for scouts");
+
+		const suffixedUnsupported = await h.swarm({ action: "scout", model: "mock/worker-a:persistent" });
+		expect(suffixedUnsupported.isError).toBe(true);
+		expect(String(suffixedUnsupported.details.error)).toContain("persistent effort is not supported for scouts");
+
+		const aliasSuffixed = await h.swarm({ action: "scout", model: "@smol:persistent" });
+		expect(aliasSuffixed.isError).toBe(true);
+		expect(String(aliasSuffixed.details.error)).toContain("persistent effort is not supported for scouts");
+
+		await h.swarm({ action: "add", name: "w", brief: "Seed roster." });
+		await h.rt.shutdown();
+		const file = join(h.dir, "members.json");
+		const raw = JSON.parse(readFileSync(file, "utf8"));
+		raw.scout = { model: "mock/worker-b", effort: "persistent" };
+		writeFileSync(file, JSON.stringify(raw, null, 2));
+		h.reopen();
+		expect((await h.swarm({ action: "status" })).details.scout).toEqual({ model: "mock/worker-b", effort: undefined });
+	} finally {
 		await h.close();
 	}
 });

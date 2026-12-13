@@ -1,7 +1,7 @@
 // Environment knobs and limits: the single source of every tunable number in the plugin.
 // PURE: node builtins only.
 
-export const SUPPORTED_HOST: readonly string[] = ["19.5.0"];
+export const SUPPORTED_HOST: readonly string[] = ["19.6.0"];
 
 export const MEMBER_TOOL_NAMES = ["swarm", "post_message", "read_board", "swarm_wait"] as const;
 export type SwarmToolName = (typeof MEMBER_TOOL_NAMES)[number];
@@ -170,10 +170,17 @@ export function readEnv(env: Record<string, string | undefined> = process.env): 
 	};
 }
 
-export const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const STANDARD_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type StandardEffort = (typeof STANDARD_EFFORTS)[number];
+export const SCOUT_EFFORTS = ["off", ...STANDARD_EFFORTS] as const;
+export type ScoutEffort = (typeof SCOUT_EFFORTS)[number];
+export const EFFORTS = ["off", ...STANDARD_EFFORTS, "persistent"] as const;
 export type Effort = (typeof EFFORTS)[number];
 export function isEffort(v: unknown): v is Effort {
 	return typeof v === "string" && (EFFORTS as readonly string[]).includes(v);
+}
+export function isScoutEffort(v: unknown): v is ScoutEffort {
+	return typeof v === "string" && (SCOUT_EFFORTS as readonly string[]).includes(v);
 }
 
 export const NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;

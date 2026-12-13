@@ -347,7 +347,8 @@ export class ScriptedSession implements WorkerSession {
 		const f = this.#factory.switchBehavior(this.name);
 		if (f === "throw-before") throw new Error("switch failed before applying (scripted)");
 		this.model = model;
-		if (effort !== undefined) this.thinkingLevel = effort;
+		if (effort === "inherit") this.thinkingLevel = undefined;
+		else if (effort !== undefined) this.thinkingLevel = effort;
 		const gate = this.#factory.switchGates.get(this.name);
 		if (gate) await gate;
 		if (f === "throw-after") throw new Error("reconcile failed after applying (scripted)");

@@ -286,6 +286,8 @@ export interface CreateWorkerOptions {
 	sessionsDir: string;
 	model: ModelInfo | undefined;
 	effort: string | undefined;
+	/** Explicitly clear effort to model default (e.g. `persistent` requested on a model without it and no `defaultLevel`). */
+	unsetEffort?: boolean;
 	scoutOverride?: ScoutOverride;
 	/** A shared, live limit, checked at native spawn and provider dispatch. */
 	checkSwarmSpend?: () => SpendRefusal | undefined;
@@ -322,6 +324,7 @@ export interface UsageSource {
 export interface PendingSwitch {
 	model: string;
 	effort: string | undefined;
+	unsetEffort?: boolean;
 }
 
 /** The main-session binding (refreshed on every main event and tool call). */

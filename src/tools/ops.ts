@@ -24,6 +24,7 @@ import {
 	RESERVED_CHANNELS,
 	RESERVED_NAMES,
 	ROLE_WORKER_NAME_RE,
+	SCOUT_EFFORTS,
 	type SwarmEnv,
 } from "../env.ts";
 import {
@@ -435,7 +436,7 @@ function resolveModelAndEffort(
 	effortParam: string | undefined,
 	fallbackModel: ModelInfo | undefined,
 	fallbackEffort: string | undefined,
-): { model: ModelInfo | undefined; effort: string | undefined; notes: string[] } | { error: string } {
+): { model: ModelInfo | undefined; effort: string | undefined; unsetEffort?: boolean; suffixEffort?: Effort; notes: string[] } | { error: string } {
 	if (effortParam !== undefined && !isEffort(effortParam)) {
 		if (effortParam === "auto") return { error: "auto effort is not supported" };
 		return { error: `effort must be one of ${EFFORTS.join(", ")}` };
@@ -454,10 +455,10 @@ function resolveModelAndEffort(
 	}
 	if (effortParam !== undefined && suffix !== undefined && effortParam !== suffix) return { error: "effort given twice" };
 	const requested = effortParam ?? suffix ?? fallbackEffort;
-	if (!model) return { model: undefined, effort: requested, notes };
+	if (!model) return { model: undefined, effort: requested, suffixEffort: suffix, notes };
 	const e = resolveEffort(ctx.caps, model, requested);
 	if (e.note) notes.push(e.note);
-	return { model, effort: e.effort, notes };
+	return { model, effort: e.effort, ...(e.unset ? { unsetEffort: true } : {}), suffixEffort: suffix, notes };
 }
 
 function scoutOp(ctx: OpsContext, p: SwarmParams): ToolResult {
@@ -467,8 +468,12 @@ function scoutOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 	}
 	const spec = p.model?.trim() || undefined;
 	const effort = p.effort || undefined;
+	if (effort === "persistent") return fail(`persistent effort is not supported for scouts; use one of ${SCOUT_EFFORTS.join(", ")}`);
 	const resolved = resolveModelAndEffort(ctx, spec, effort, undefined, undefined);
 	if ("error" in resolved) return fail(resolved.error);
+	if (resolved.suffixEffort === "persistent" || resolved.effort === "persistent") {
+		return fail(`persistent effort is not supported for scouts; use one of ${SCOUT_EFFORTS.join(", ")}`);
+	}
 	const override = spec || effort ? { model: modelKey(resolved.model) || undefined, effort: resolved.effort } : undefined;
 	// Bare action resets without creating an otherwise absent swarm.
 	const rt = ctx.rt ?? (override ? ctx.ensure() : null);
@@ -580,6 +585,7 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 	}
 	const fallbackModel = ctx.caller ? callerModel(ctx, ctx.caller) : ctx.binding.model();
 	const fallbackEffort = ctx.caller ? callerEffort(ctx, ctx.caller) : ctx.binding.thinkingLevel();
+	const callerKnown = ctx.caller !== undefined || fallbackModel !== undefined;
 	const me = resolveModelAndEffort(ctx, p.model, p.effort, fallbackModel, fallbackEffort);
 	if ("error" in me) return fail(me.error);
 	if (me.model && !ctx.binding.hasAuth(me.model)) return fail(`no credentials are configured for ${modelKey(me.model)}`);
@@ -624,7 +630,20 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 		const caller = ctx.caller ?? rt.coordinator;
 		// A swarm opened just now (an interrupted earlier open of this session) may already hold names.
 		if (!rt0) for (const s of specs) if (rt.members.has(s.name)) return fail(`${s.name} is already used (names are never reused, killed members included)`);
-		const group: AddGroup = { role, brief, model: me.model, effort: me.effort, workspace: ws, channels, fork, autobio: p.autobio === true };
+		const inheritUnsetEffort =
+			me.unsetEffort === true ||
+			(callerKnown && me.effort === undefined && p.effort === undefined && me.suffixEffort === undefined && fallbackEffort === undefined);
+		const group: AddGroup = {
+			role,
+			brief,
+			model: me.model,
+			effort: me.effort,
+			...(inheritUnsetEffort ? { unsetEffort: true } : {}),
+			workspace: ws,
+			channels,
+			fork,
+			autobio: p.autobio === true,
+		};
 		if (caller.role === "coordinator") rt.gate.refusals = 0;
 		const reserved = rt.reserve(caller, specs, group);
 		const out = await rt.startReserved(caller, reserved, group);
@@ -673,10 +692,11 @@ async function modelOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 		const notes = me.notes.length ? me.notes : undefined;
 		if (targetKey === previous.model) {
 			if (me.effort !== undefined) b.setThinkingLevel(me.effort);
+			else if (me.unsetEffort) b.setThinkingLevel("inherit");
 			const entry: SwitchEntry = { name: "coordinator", model: modelKey(b.model()), effort: b.thinkingLevel() ?? "", previous };
 			return ok({ switched: [entry], notes });
 		}
-		b.pendingSelfSwitch = { model: targetKey, effort: me.effort };
+		b.pendingSelfSwitch = { model: targetKey, effort: me.effort, ...(me.unsetEffort ? { unsetEffort: true } : {}) };
 		const entry: SwitchEntry = { name: "coordinator", model: previous.model, effort: previous.effort, previous, note: "Applies at your next turn boundary." };
 		return ok({ scheduled: [entry], notes });
 	}
@@ -719,7 +739,7 @@ async function modelOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 			}
 		}
 		for (const n of me.notes) if (!notes.includes(n)) notes.push(n);
-		const out = await switchMember(rt, caller, t, me.model, me.effort);
+		const out = await switchMember(rt, caller, t, me.model, me.effort, me.unsetEffort === true);
 		if (out.kind === "error") errors.push({ name: t.name, error: out.error });
 		else if (out.kind === "scheduled") scheduled.push(out.entry);
 		else switched.push(out.entry);

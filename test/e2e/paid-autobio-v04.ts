@@ -92,7 +92,7 @@ const USAGE = `Usage: env -u CI OMP_SWARM_PAID=1 bun test/e2e/paid-autobio-v04.t
 
   --paid                required opt-in (alongside OMP_SWARM_PAID=1): makes real, billed LLM calls
   --model <provider/id> bundled fixed-rate HTTPS openai-completions model (default opencode-go/deepseek-v4.1-flash)
-  --effort <level>      reasoning effort: off|minimal|low|medium|high|xhigh|max (default high)
+  --effort <level>      reasoning effort: ${EFFORTS.join("|")} (default high)
   --budget <tokens>     omp-autobio budgetTokens (default 48000)
   --max-usd <usd>       hard cumulative pre-dispatch spend cap in (0, 10] (default 10)
   --max-seconds <sec>   total wall-clock deadline across runs (default 480)

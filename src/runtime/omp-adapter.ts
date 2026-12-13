@@ -38,7 +38,7 @@ import type { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote
 import { parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { type ImageContent, type Model, type Tool, toolWireSchema, validateToolArguments } from "@oh-my-pi/pi-ai";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { DEFAULT_SCOUT_EFFORT, EFFORTS, isEffort, MEMBER_TOOL_NAMES, raceTimeout, TIMING } from "../env.ts";
+import { DEFAULT_SCOUT_EFFORT, isScoutEffort, MEMBER_TOOL_NAMES, raceTimeout, SCOUT_EFFORTS, TIMING } from "../env.ts";
 import { readBoundedSessionHeaderMeta } from "../board/archive.ts";
 import { HubBridge } from "./hub-bridge.ts";
 import { preferredAgentId } from "./member.ts";
@@ -995,6 +995,66 @@ export const thinkingCaps: ThinkingCaps = {
 		}
 	},
 };
+
+/**
+ * Sanitizes a persisted or configured scout model override before writing it into
+ * `task.agentModelOverrides.scout`: strips a non-literal `:persistent` suffix (or any
+ * non-literal thinking suffix when an explicit scout `overrideEffort` replaces it) while
+ * preserving real literal model IDs that end in `:persistent`.
+ */
+export function sanitizeScoutOverrideModel(
+	rawModel: string,
+	overrideEffort: string | undefined,
+	isLiteralModel: (pattern: string) => boolean,
+): string {
+	const split = splitThinkingSuffix(rawModel, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	const literal = !!split.level && isLiteralModel(rawModel);
+	const base = split.level && !literal ? split.base : rawModel;
+	if (overrideEffort) return `${base}:${overrideEffort}`;
+	return split.level === "persistent" && !literal ? split.base : rawModel;
+}
+
+/**
+ * Rewrites native `before_subagent_spawn` scout patterns to enforce swarm scout effort
+ * precedence and guarantee scouts never run in `persistent` mode (whether from an expanded
+ * role/override `:persistent` suffix or a custom scout profile's `thinking-level: persistent`),
+ * while preserving literal model IDs ending in `:persistent`.
+ */
+export function rewriteScoutSpawnPatterns(
+	patterns: readonly string[],
+	opts: {
+		overrideEffort: string | undefined;
+		defaultEffort: string;
+		customThinkingLevel: string | undefined;
+		isLiteralModel: (pattern: string) => boolean;
+	},
+): string[] | undefined {
+	if (!patterns.length) return undefined;
+	const customValid = opts.customThinkingLevel !== undefined && opts.customThinkingLevel !== "persistent";
+	const fallbackForPersistent =
+		customValid && isScoutEffort(opts.customThinkingLevel) ? opts.customThinkingLevel : opts.defaultEffort;
+	let changed = false;
+	const rewritten = patterns.map(pattern => {
+		const split = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS);
+		const literal = !!split.level && opts.isLiteralModel(pattern);
+		const persistentSuffix = split.level === "persistent" && !literal;
+		if (opts.overrideEffort !== undefined) {
+			const next = `${literal ? pattern : split.base}:${opts.defaultEffort}`;
+			if (next !== pattern) changed = true;
+			return next;
+		}
+		if (customValid) {
+			if (!persistentSuffix) return pattern;
+			changed = true;
+			return `${split.base}:${fallbackForPersistent}`;
+		}
+		if (split.level && !literal && !persistentSuffix) return pattern;
+		const next = `${literal ? pattern : split.base}:${opts.defaultEffort}`;
+		if (next !== pattern) changed = true;
+		return next;
+	});
+	return changed ? rewritten : undefined;
+}
 
 function sameRealPath(a: string, b: string): boolean {
 	try {
@@ -2108,9 +2168,13 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			const scoped = sameRealPath(o.cwd, base.getCwd()) ? base : await base.cloneForCwd(o.cwd);
 			const requestedScout = o.role === "worker" && o.toolNames.includes("task");
 			const override = requestedScout ? o.scoutOverride : undefined;
-			const effort = isEffort(override?.effort) ? override.effort : DEFAULT_SCOUT_EFFORT;
+			const effort = isScoutEffort(override?.effort) ? override.effort : DEFAULT_SCOUT_EFFORT;
 			const operatorCap = requestedScout && cfgTaskMaxEffort.get(scoped);
-			const pinCap = operatorCap && (EFFORTS.indexOf(effort) < EFFORTS.indexOf(operatorCap) ? effort : operatorCap);
+			const pinCap =
+				operatorCap &&
+				(effort === "off" || (isScoutEffort(operatorCap) && SCOUT_EFFORTS.indexOf(effort) < SCOUT_EFFORTS.indexOf(operatorCap))
+					? effort
+					: operatorCap);
 			// ALWAYS enforce the worker's full runtime policy (scout pin effort cap, "off" prohibition,
 			// task.enableEffort: false). Option A exact wire cache separates advertised wire schemas
 			// from execution policy instead of weakening runtime settings.
@@ -2449,7 +2513,12 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						: undefined;
 					if (override?.model) {
 						const native = cfgTaskAgentModelOverrides.get(scoped);
-						const scout = override.effort ? `${override.model}:${override.effort}` : override.model;
+						const models = binding.ctx.models.list();
+						const scout = sanitizeScoutOverrideModel(
+							override.model,
+							isScoutEffort(override.effort) ? override.effort : undefined,
+							pattern => models.some(m => m.id === pattern || `${m.provider}/${m.id}` === pattern),
+						);
 						cfgTaskAgentModelOverrides.override(settings, { ...native, scout });
 					}
 					const customTools: CustomTool[] = [...(o.customTools as CustomTool[])];
@@ -2464,28 +2533,28 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						toolNames = inheritedPlan.ownerTools.map(t => t.name);
 					}
 					const preparedExtensions: PreparedExtension[] = [];
-					if (requestedScout && !(override?.model && override.effort)) {
+					if (requestedScout) {
 						preparedExtensions.push({
 							path: WORKER_SCOUT_HOOK, resolvedPath: WORKER_SCOUT_HOOK, error: null,
 							factory: pi => pi.on("before_subagent_spawn", async (event, ctx) => {
 								if (ctx.agent.id !== id || event.agent !== "scout" || !event.patterns.length) return;
+								let customThinkingLevel: string | undefined;
 								if (override?.effort === undefined) {
 									const { agents } = await discoverAgents(ctx.cwd, undefined, workerSession?.effectiveExtensionRoots);
 									const scout = getAgent(agents, "scout");
-									if (scout && scout.source !== "bundled" && scout.thinkingLevel !== undefined) return;
+									if (scout && scout.source !== "bundled") customThinkingLevel = scout.thinkingLevel;
 								}
 								// The core hook leaves modelRole intact. Using its live
 								// patterns preserves aliases and the current parent model.
 								let models: Model[] | undefined;
-								return { model: event.patterns.map(pattern => {
-									const split = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS);
-									const literal = split.level && (models ??= ctx.models.list()).some(m => m.id === pattern || `${m.provider}/${m.id}` === pattern);
-									// Keep the selector suffix; omp independently clamps a caller's
-									// per-call pin using task.maxEffort.
-									if (override?.effort === undefined && split.level && !literal) return pattern;
-									const base = literal ? pattern : split.base;
-									return `${base}:${effort}`;
-								}) };
+								const model = rewriteScoutSpawnPatterns(event.patterns, {
+									overrideEffort: isScoutEffort(override?.effort) ? override.effort : undefined,
+									defaultEffort: effort,
+									customThinkingLevel,
+									isLiteralModel: pattern =>
+										(models ??= ctx.models.list()).some(m => m.id === pattern || `${m.provider}/${m.id}` === pattern),
+								});
+								return model ? { model } : undefined;
 							}),
 						});
 					}
@@ -2500,7 +2569,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						sessionManager,
 						costGate,
 						model: exactWireCache ? dispatchModel : model,
-						thinkingLevel: o.effort as CreateAgentSessionOptions["thinkingLevel"],
+						thinkingLevel: (o.effort ?? (o.unsetEffort || (o.mode.kind === "revive" && o.effort === undefined) ? "inherit" : undefined)) as CreateAgentSessionOptions["thinkingLevel"],
 						restrictToolNames: true,
 						allowRestrictedCustomTools: true,
 						toolNames,

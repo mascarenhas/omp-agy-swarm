@@ -36,6 +36,12 @@ export default function mockProvider(pi: ExtensionAPI): void {
 			...(process.env.SWARM_SCOUT_HIGH_COST === "1"
 				? [{ ...m("expensive", null), cost: { input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 } }]
 				: []),
+			...(process.env.SWARM_MOCK_PERSISTENT === "1"
+				? [
+						m("scout-persistent", ["low", "medium", "high", "xhigh", "persistent"]),
+						m("literal:persistent", ["low", "medium", "high"]),
+					]
+				: []),
 		],
 	} as unknown as Parameters<ExtensionAPI["registerProvider"]>[1]);
 }
