@@ -4,6 +4,7 @@
 
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	type AgentRef,
@@ -245,8 +246,15 @@ export interface ForkPrefixSnapshot {
 	version: 1;
 	systemPrompt: string[];
 	ownerTools: Tool[];
+	ownerStandby?: Tool[];
+	ownerWirePruned?: boolean;
+	ownerWireIntentTracing?: boolean;
+	ownerWireModelKey?: string;
+	ownerRouteKey?: string;
 	modelKey: string;
 	thinkingLevel?: string;
+	/** Configured effort bound to `promptCacheKey`: `null` means explicitly unset (`undefined`); absent in legacy v1 snapshots. */
+	cacheKeyEffort?: string | null;
 	promptCacheKey?: string;
 	taskPromptCacheKey?: string;
 	inheritedProfile: { name: string; path: string } | null;
@@ -295,6 +303,12 @@ export function readForkSnapshot(snapshotPath: string): ForkPrefixSnapshot {
 		!Array.isArray(parsed.systemPrompt) ||
 		!parsed.systemPrompt.every(s => typeof s === "string") ||
 		!Array.isArray(parsed.ownerTools) ||
+		(parsed.ownerStandby !== undefined && !Array.isArray(parsed.ownerStandby)) ||
+		(parsed.ownerWirePruned !== undefined && typeof parsed.ownerWirePruned !== "boolean") ||
+		(parsed.ownerWireIntentTracing !== undefined && typeof parsed.ownerWireIntentTracing !== "boolean") ||
+		(parsed.ownerWireModelKey !== undefined && typeof parsed.ownerWireModelKey !== "string") ||
+		(parsed.ownerRouteKey !== undefined && typeof parsed.ownerRouteKey !== "string") ||
+		(parsed.cacheKeyEffort !== undefined && parsed.cacheKeyEffort !== null && typeof parsed.cacheKeyEffort !== "string") ||
 		typeof parsed.modelKey !== "string" ||
 		typeof parsed.forkSource !== "string" ||
 		typeof parsed.forkPinEntryId !== "string" ||
@@ -505,7 +519,7 @@ export function isProviderExecutedTool(
 /**
  * Synthesizes a wire-identical refusal stub for a parent tool not permitted in a forked worker.
  * Keeping the parent's exact wire schema (`parameters`, `strict`, `examples`, etc.) and setting
- * `intent: "omit"` ensures `normalizeTools` + `inheritToolDescriptions` send byte-identical wire
+ * `intent: "omit"` ensures `normalizeTools` + `adoptWireTools` send byte-identical wire
  * tool specs while refusing any call at runtime without touching host UI, MCP, or external stores.
  * Refuses to stub provider-native tools (`ownerTool.native !== undefined`).
  */
@@ -664,24 +678,143 @@ export function wrapToolWithOwnerWireSchema(
 	return wrapped as AgentSession["state"]["tools"][number];
 }
 
+type HostWireTools = NonNullable<AgentSession["agent"]["wireTools"]>;
+
+/** Matches `pi-agent-core/src/wire-tools.ts` `wireModelKey(model)`. */
+export function wireModelKeyFor(model: Model | undefined): string {
+	if (!model) return "";
+	return `${model.provider}\u0000${model.id}\u0000${getUpstreamPin(model) ?? ""}`;
+}
+
+/** Matches `pi-coding-agent/src/session/agent-session.ts` request route identity (provider, id, upstream pin, api, baseUrl). */
+export function wireRouteKey(model: Model | undefined): string {
+	if (!model) return "";
+	return `${wireModelKeyFor(model)}\u0000${model.api}\u0000${model.baseUrl ?? ""}`;
+}
+
+function promptBlocksEqual(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+function latestDeclaredToolNamesFromMessages(messages: readonly unknown[]): readonly string[] | undefined {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i] as
+			| { role?: unknown; requestControls?: { tools?: { declared?: unknown } } }
+			| undefined;
+		if (msg?.role === "assistant" && Array.isArray(msg.requestControls?.tools?.declared)) {
+			const declared = msg.requestControls.tools.declared;
+			if (declared.every((n): n is string => typeof n === "string")) return declared;
+		}
+	}
+	return undefined;
+}
+
+function latestDeclaredToolNamesFromBranch(
+	entries: readonly { type?: string; message?: unknown }[],
+): readonly string[] | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e = entries[i];
+		if (e?.type !== "message") continue;
+		const found = latestDeclaredToolNamesFromMessages([e.message]);
+		if (found) return found;
+	}
+	return undefined;
+}
+
 /**
- * Aligns the worker agent's active tools to `ownerTools` (order, wire schemas via policy-preserving
- * wrappers when needed, and inherited wording) and verifies byte-for-byte equality on BOTH
- * `session.systemPrompt` and `session.agent.normalizedTools()`. Returns `true` ONLY when exact
- * prefix equality is verified.
+ * Resolves the exact inactive/withdrawn tool definitions a live parent session will attach on its
+ * next request (combining `SentToolDefinitions` + `wire.standby` against the parent's message history),
+ * so a fresh forked worker with an empty `SentToolDefinitions` map reproduces the identical `inactiveTools`.
  */
-function alignAndVerifyOwnerPrefix(
+export function collectEffectiveOwnerStandby(
+	parentSession: Pick<AgentSession, "agent">,
+	ownerTools: readonly Tool[],
+	rawStandby: readonly Tool[],
+): Tool[] {
+	const activeNames = new Set(ownerTools.map(t => t.name));
+	const messages = parentSession.agent.state.messages;
+	const declared = latestDeclaredToolNamesFromMessages(messages);
+	if (!declared) {
+		return rawStandby.filter(t => !activeNames.has(t.name));
+	}
+	const sent = parentSession.agent.copySentToolDefinitions();
+	const effective = sent.withInactiveTools(
+		{
+			systemPrompt: [],
+			messages: messages as unknown as Parameters<typeof sent.withInactiveTools>[0]["messages"],
+			tools: [...ownerTools],
+		},
+		rawStandby,
+	).inactiveTools;
+	return effective ? [...effective] : [];
+}
+
+/**
+ * Verifies that a cold/revived snapshot's `ownerStandby` can reproduce every withdrawn tool name
+ * declared by the latest assistant `requestControls.tools.declared` in `branch`. Declines exact
+ * mode (`ok: false`) whenever a declared withdrawn definition is absent.
+ */
+export function resolveColdStandbyForHistory(
+	branch: readonly { type?: string; message?: unknown }[],
+	ownerTools: readonly Tool[],
+	snapshotStandby: readonly Tool[],
+): { ok: boolean; standby: Tool[] } {
+	const activeNames = new Set(ownerTools.map(t => t.name));
+	const declared = latestDeclaredToolNamesFromBranch(branch);
+	if (!declared) {
+		return { ok: true, standby: snapshotStandby.filter(t => !activeNames.has(t.name)) };
+	}
+	const byName = new Map(snapshotStandby.map(t => [t.name, t]));
+	const out: Tool[] = [];
+	const seen = new Set<string>();
+	for (const name of declared) {
+		if (activeNames.has(name) || seen.has(name)) continue;
+		const def = byName.get(name);
+		if (!def) return { ok: false, standby: [] };
+		seen.add(name);
+		out.push(def);
+	}
+	return { ok: true, standby: out };
+}
+
+/**
+ * Aligns the worker agent's active/standby tools to `ownerTools` (order, wire schemas via
+ * policy-preserving wrappers when needed, and inherited `WireTools` wording via
+ * `session.adoptWireTools`) and verifies byte-for-byte equality on `session.systemPrompt`,
+ * `session.agent.wireTools` (modelKey, intentTracing, active + standby), and
+ * `session.agent.normalizedTools()`. Returns `true` ONLY when exact prefix equality is verified.
+ */
+export function alignAndVerifyOwnerPrefix(
 	session: AgentSession,
 	expectedSystemPrompt: readonly string[],
 	ownerTools: readonly Tool[],
+	ownerMeta: {
+		standby?: readonly Tool[];
+		pruned?: boolean;
+		intentTracing?: boolean;
+		expectedModelKey?: string;
+		workerName: string;
+	} = { workerName: "" },
 ): boolean {
-	if (session.systemPrompt.length !== expectedSystemPrompt.length) return false;
-	for (let i = 0; i < expectedSystemPrompt.length; i++) {
-		if (session.systemPrompt[i] !== expectedSystemPrompt[i]) return false;
+	if (!promptBlocksEqual(session.systemPrompt, expectedSystemPrompt)) return false;
+	if (ownerMeta.pruned !== undefined) {
+		session.agent.pruneToolDescriptions = ownerMeta.pruned;
+	}
+	const liveBefore = session.agent.liveWireTools();
+	if (!liveBefore || liveBefore.dialect !== undefined) return false;
+	if (ownerMeta.expectedModelKey !== undefined && liveBefore.modelKey !== ownerMeta.expectedModelKey) {
+		return false;
+	}
+	if (ownerMeta.intentTracing !== undefined && liveBefore.intentTracing !== ownerMeta.intentTracing) {
+		return false;
 	}
 	const current = session.agent.state.tools;
 	const byName = new Map(current.map(tool => [tool.name, tool]));
-	const normByName = new Map(session.agent.normalizedTools().map(tool => [tool.name, tool]));
+	const normByName = new Map(liveBefore.tools.map(tool => [tool.name, tool]));
 	const ordered: typeof current = [];
 	for (const ownerTool of ownerTools) {
 		const found = byName.get(ownerTool.name);
@@ -695,8 +828,39 @@ function alignAndVerifyOwnerPrefix(
 			ordered.push(found);
 		}
 	}
+	const expectedStandby = ownerMeta.standby ?? [];
+	if (expectedStandby.some(t => t.native !== undefined)) return false;
 	session.agent.setTools(ordered);
-	session.agent.inheritToolDescriptions(ownerTools);
+	session.agent.setStandbyTools(
+		expectedStandby.map(
+			t => makeRefusalStubTool(t, ownerMeta.workerName) as unknown as AgentSession["state"]["tools"][number],
+		),
+	);
+	const expectedModelKey = ownerMeta.expectedModelKey ?? liveBefore.modelKey;
+	const targetWire: HostWireTools = {
+		modelKey: expectedModelKey,
+		tools: [...ownerTools],
+		standby: [...expectedStandby],
+		dialect: undefined,
+		intentTracing: liveBefore.intentTracing,
+		pruned: liveBefore.pruned,
+	};
+	session.adoptWireTools(targetWire);
+	const verifiedWire = session.agent.wireTools;
+	if (!verifiedWire || verifiedWire.modelKey !== expectedModelKey || verifiedWire.dialect !== undefined) {
+		return false;
+	}
+	if (ownerMeta.intentTracing !== undefined && verifiedWire.intentTracing !== ownerMeta.intentTracing) {
+		return false;
+	}
+	if (verifiedWire.tools.length !== ownerTools.length) return false;
+	for (let i = 0; i < ownerTools.length; i++) {
+		if (JSON.stringify(verifiedWire.tools[i]) !== JSON.stringify(ownerTools[i])) return false;
+	}
+	if (verifiedWire.standby.length !== expectedStandby.length) return false;
+	for (let i = 0; i < expectedStandby.length; i++) {
+		if (JSON.stringify(verifiedWire.standby[i]) !== JSON.stringify(expectedStandby[i])) return false;
+	}
 	const verified = session.agent.normalizedTools();
 	if (verified.length !== ownerTools.length) return false;
 	for (let i = 0; i < ownerTools.length; i++) {
@@ -1068,13 +1232,20 @@ export interface ExactWireGuardOptions {
 	pinnedModel: Model;
 	fallbackTools: AgentSession["state"]["tools"][number][];
 	stubbedOwnerTools: Tool[];
+	/** Owner/key-bound configured thinking level (explicitly supports `undefined` = unset). */
+	pinnedEffort?: string;
+	/** When true, treat `pinnedEffort` (even `undefined`) as the authoritative key-bound baseline. */
+	hasPinnedEffort?: boolean;
 	onDemote?: () => void;
+	/** Called once when the inherited `promptCacheKey` is retired due to effort divergence (tools stay active). */
+	onCacheKeyInvalidated?: () => void;
 	/** Start already demoted (installs permanent stub-exclusion filters without re-fencing). */
 	startDemoted?: boolean;
 }
 export interface ExactWireGuardHandle {
 	readonly active: boolean;
 	demote(): void;
+	recheckEffort(): void;
 	recheck(candidate: Model, signal?: AbortSignal): Promise<{ dispatchModel: Model; active: boolean }>;
 }
 
@@ -1189,11 +1360,44 @@ export function installExactWireGuard(session: AgentSession, opts: ExactWireGuar
 	let active = !opts.startDemoted;
 	const stubbedNames = new Set(opts.stubbedOwnerTools.map(t => t.name));
 	const fallbackNames = opts.fallbackTools.map(t => t.name);
+	const hasPinnedEffort =
+		opts.hasPinnedEffort ?? (typeof session.configuredThinkingLevel === "function");
+	const pinnedEffort = opts.hasPinnedEffort
+		? opts.pinnedEffort
+		: typeof session.configuredThinkingLevel === "function"
+			? session.configuredThinkingLevel()
+			: undefined;
+	const pinnedCacheKey = session.agent.promptCacheKey;
+	let cacheKeyDropped = !active || pinnedCacheKey === undefined;
+	const pinnedRouteKey = wireRouteKey(opts.pinnedModel);
 	const samePinnedModel = (m: Model | undefined): boolean =>
-		!!m && m.provider === opts.pinnedModel.provider && m.id === opts.pinnedModel.id && m.api === opts.pinnedModel.api;
+		!!m && wireRouteKey(m) === pinnedRouteKey;
 
-	// Permanently prevent host model-dependent reconciliation (e.g. `reconcileThinkTool` ->
-	// `applyActiveToolsByName` after `model_changed`) from re-advertising excluded refusal stubs.
+	const dropHeaderCacheKey = (): void => {
+		if (!pinnedCacheKey) return;
+		const drop = session.sessionManager?.dropProviderPromptCacheKey;
+		if (typeof drop === "function") {
+			void drop.call(session.sessionManager, pinnedCacheKey).catch(() => {});
+		}
+	};
+
+	const retireCacheKey = (): void => {
+		if (cacheKeyDropped) return;
+		cacheKeyDropped = true;
+		session.agent.promptCacheKey = undefined;
+		dropHeaderCacheKey();
+		opts.onCacheKeyInvalidated?.();
+	};
+
+	const recheckEffort = (): void => {
+		if (cacheKeyDropped || !hasPinnedEffort || typeof session.configuredThinkingLevel !== "function") return;
+		if (session.configuredThinkingLevel() !== pinnedEffort) {
+			retireCacheKey();
+		}
+	};
+
+	// Permanently prevent host model-dependent reconciliation (`reconcileThinkTool`, `#restoreCommittedHead`,
+	// `applyActiveToolsByName`) from re-advertising excluded refusal stubs in live tools, standby, or wireTools.
 	const origSetTools = session.agent.setTools.bind(session.agent);
 	session.agent.setTools = (nextTools => {
 		if (active || stubbedNames.size === 0) {
@@ -1203,14 +1407,61 @@ export function installExactWireGuard(session: AgentSession, opts: ExactWireGuar
 		origSetTools(nextTools.filter(t => !stubbedNames.has(t.name)));
 	}) as typeof session.agent.setTools;
 
+	const origSetStandbyTools =
+		typeof session.agent.setStandbyTools === "function"
+			? session.agent.setStandbyTools.bind(session.agent)
+			: undefined;
+	if (origSetStandbyTools) {
+		session.agent.setStandbyTools = (nextStandby => {
+			if (active || stubbedNames.size === 0) {
+				origSetStandbyTools(nextStandby);
+				return;
+			}
+			origSetStandbyTools(nextStandby.filter(t => !stubbedNames.has(t.name)));
+		}) as typeof session.agent.setStandbyTools;
+	}
+
+	const origSetWireTools =
+		typeof session.agent.setWireTools === "function"
+			? session.agent.setWireTools.bind(session.agent)
+			: undefined;
+	if (origSetWireTools) {
+		session.agent.setWireTools = (wire => {
+			if (active || !wire || stubbedNames.size === 0) {
+				origSetWireTools(wire);
+				return;
+			}
+			const hasStub =
+				wire.tools.some(t => stubbedNames.has(t.name)) ||
+				wire.standby.some(t => stubbedNames.has(t.name));
+			if (!hasStub) {
+				origSetWireTools(wire);
+				return;
+			}
+			origSetWireTools({
+				...wire,
+				tools: wire.tools.filter(t => !stubbedNames.has(t.name)),
+				standby: wire.standby.filter(t => !stubbedNames.has(t.name)),
+			});
+		}) as typeof session.agent.setWireTools;
+	}
+
 	const demote = (): void => {
 		if (!active) return;
 		active = false;
+		cacheKeyDropped = true;
 		origSetTools(opts.fallbackTools);
-		session.agent.inheritToolDescriptions([]);
+		origSetStandbyTools?.([]);
+		origSetWireTools?.(undefined);
 		session.agent.promptCacheKey = undefined;
+		dropHeaderCacheKey();
 		if (typeof session.setActiveToolsByName === "function") {
-			void session.setActiveToolsByName(fallbackNames).catch(() => {});
+			void session
+				.setActiveToolsByName(fallbackNames)
+				.then(() => session.forceHeadFold?.())
+				.catch(() => {});
+		} else if (typeof session.forceHeadFold === "function") {
+			void session.forceHeadFold().catch(() => {});
 		}
 		appendColdPrefixFence(session.sessionManager);
 		opts.onDemote?.();
@@ -1237,6 +1488,8 @@ export function installExactWireGuard(session: AgentSession, opts: ExactWireGuar
 		if (!active) return;
 		if (ev.type === "model_changed" || ev.type === "retry_fallback_applied") {
 			if (!samePinnedModel(session.model)) demote();
+		} else if (ev.type === "thinking_level_changed") {
+			recheckEffort();
 		}
 	});
 	session.addDisposer(unsub);
@@ -1246,6 +1499,32 @@ export function installExactWireGuard(session: AgentSession, opts: ExactWireGuar
 		const kept = stubbedNames.size > 0 ? inactive.filter(t => !stubbedNames.has(t.name)) : [...inactive];
 		return kept.length > 0 ? kept : undefined;
 	};
+
+	// Protect side dispatches (`runEphemeralTurn`, `handoff`) which use `#sideStreamFn` instead of
+	// `agent.streamFn` and reconstruct `inactiveTools` from `Agent.#sentToolDefinitions`.
+	const origBuildSide =
+		typeof session.agent.buildSideRequestContext === "function"
+			? session.agent.buildSideRequestContext.bind(session.agent)
+			: undefined;
+	if (origBuildSide) {
+		session.agent.buildSideRequestContext = (async (llmMessages, systemPrompt, signal) => {
+			if (active && session.model && !samePinnedModel(session.model)) {
+				demote();
+			} else if (active) {
+				recheckEffort();
+			}
+			const ctx = await origBuildSide(llmMessages, systemPrompt, signal);
+			if (active || stubbedNames.size === 0) return ctx;
+			const hasStubActive = Boolean(ctx.tools?.some(t => stubbedNames.has(t.name)));
+			const hasStubInactive = Boolean(ctx.inactiveTools?.some(t => stubbedNames.has(t.name)));
+			if (!hasStubActive && !hasStubInactive) return ctx;
+			return {
+				...ctx,
+				tools: hasStubActive ? ctx.tools!.filter(t => !stubbedNames.has(t.name)) : ctx.tools,
+				inactiveTools: hasStubInactive ? filterInactive(ctx.inactiveTools) : ctx.inactiveTools,
+			};
+		}) as typeof session.agent.buildSideRequestContext;
+	}
 
 	const origStreamFn = session.agent.streamFn;
 	session.agent.streamFn = async (streamModel, context, streamOptions) => {
@@ -1278,7 +1557,12 @@ export function installExactWireGuard(session: AgentSession, opts: ExactWireGuar
 				{ ...streamOptions, promptCacheKey: undefined },
 			);
 		}
-		return origStreamFn(res.dispatchModel, context, streamOptions);
+		recheckEffort();
+		const effectiveOptions =
+			cacheKeyDropped && pinnedCacheKey !== undefined && streamOptions?.promptCacheKey === pinnedCacheKey
+				? { ...streamOptions, promptCacheKey: undefined }
+				: streamOptions;
+		return origStreamFn(res.dispatchModel, context, effectiveOptions);
 	};
 
 	return {
@@ -1286,6 +1570,7 @@ export function installExactWireGuard(session: AgentSession, opts: ExactWireGuar
 			return active;
 		},
 		demote,
+		recheckEffort,
 		recheck,
 	};
 }
@@ -1391,6 +1676,7 @@ class HostWorkerSession implements WorkerSession {
 	}
 	setThinkingLevel(effort: string | undefined): void {
 		this.#s.setThinkingLevel(effort as Parameters<AgentSession["setThinkingLevel"]>[0]);
+		this.#exactWire?.recheckEffort();
 	}
 	subscribe(listener: (event: WorkerEvent) => void): () => void {
 		return this.#s.subscribe(ev => listener(ev as WorkerEvent));
@@ -2122,6 +2408,8 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			}
 			const model: Model | undefined = o.model ? binding.hostModel(o.model) : undefined;
 			const targetModelKey = modelKey(model ?? o.model);
+			const targetWireModelKey = wireModelKeyFor(model);
+			const targetRouteKey = wireRouteKey(model);
 			const registry = AgentRegistry.global();
 			const lifecycle = AgentLifecycleManager.global();
 
@@ -2278,10 +2566,18 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			interface InheritedPrefixPlan {
 				systemPrompt: string[];
 				ownerTools: Tool[];
+				ownerStandby: Tool[];
+				ownerWirePruned?: boolean;
+				ownerWireIntentTracing?: boolean;
+				ownerWireModelKey?: string;
+				ownerRouteKey?: string;
+				ownerEffort?: string;
+				hasOwnerEffort: boolean;
 				parentModelKey: string;
 				promptCacheKey?: string;
 				taskPromptCacheKey?: string;
 				credentialSourceSessionId?: string;
+				persistentThinkingSource?: CreateAgentSessionOptions["persistentThinkingSource"];
 				inheritedProfile: { name: string; path: string } | null;
 				parentOverrides?: Record<string, unknown>;
 				exactWireCache: boolean;
@@ -2333,15 +2629,45 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						!!revivedSnapshot.modelKey &&
 						revivedSnapshot.systemPrompt.length > 0 &&
 						revivedSnapshot.ownerTools.length > 0;
+					const routeMatches =
+						(!revivedSnapshot.ownerWireModelKey || revivedSnapshot.ownerWireModelKey === targetWireModelKey) &&
+						(!revivedSnapshot.ownerRouteKey || revivedSnapshot.ownerRouteKey === targetRouteKey);
+					const resolvedStandby = resolveColdStandbyForHistory(
+						rawBranch,
+						revivedSnapshot.ownerTools,
+						revivedSnapshot.ownerStandby ?? [],
+					);
 					const sameModel =
 						hadExactWireCache &&
 						revivedSnapshot.modelKey === targetModelKey &&
+						routeMatches &&
+						resolvedStandby.ok &&
 						(!actualBranchModel || actualBranchModel === revivedSnapshot.modelKey);
+					const hasSnapEffort =
+						revivedSnapshot.cacheKeyEffort !== undefined || revivedSnapshot.thinkingLevel !== undefined;
+					const snapEffort =
+						revivedSnapshot.cacheKeyEffort !== undefined
+							? (revivedSnapshot.cacheKeyEffort ?? undefined)
+							: revivedSnapshot.thinkingLevel;
+					const requestedEffortMatches =
+						hasSnapEffort &&
+						(o.effort !== undefined
+							? o.effort === snapEffort
+							: o.unsetEffort
+								? snapEffort === undefined
+								: true);
 					inheritedPlan = {
 						systemPrompt: revivedSnapshot.systemPrompt,
 						ownerTools: revivedSnapshot.ownerTools,
+						ownerStandby: resolvedStandby.standby,
+						ownerWirePruned: revivedSnapshot.ownerWirePruned,
+						ownerWireIntentTracing: revivedSnapshot.ownerWireIntentTracing,
+						ownerWireModelKey: revivedSnapshot.ownerWireModelKey,
+						ownerRouteKey: revivedSnapshot.ownerRouteKey,
+						ownerEffort: snapEffort,
+						hasOwnerEffort: hasSnapEffort,
 						parentModelKey: revivedSnapshot.modelKey,
-						promptCacheKey: sameModel ? revivedSnapshot.promptCacheKey : undefined,
+						promptCacheKey: sameModel && requestedEffortMatches ? revivedSnapshot.promptCacheKey : undefined,
 						taskPromptCacheKey: sameModel ? revivedSnapshot.taskPromptCacheKey : undefined,
 						inheritedProfile: revivedSnapshot.inheritedProfile,
 						exactWireCache: sameModel,
@@ -2364,8 +2690,20 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					const parentCfg = effectiveAutobioConfig(rawBranch);
 					if (liveParentSession) {
 						const parentPrompt = [...liveParentSession.systemPrompt];
-						const ownerTools = liveParentSession.agent.normalizedTools();
+						const rawParentWire = liveParentSession.agent.wireTools;
+						const liveParentWire = liveParentSession.agent.liveWireTools();
+						const parentWire =
+							rawParentWire && liveParentWire && rawParentWire.modelKey === liveParentWire.modelKey
+								? rawParentWire
+								: liveParentWire;
+						const ownerTools = parentWire && parentWire.dialect === undefined ? [...parentWire.tools] : [];
+						const rawStandby = parentWire && parentWire.dialect === undefined ? [...parentWire.standby] : [];
+						const ownerStandby =
+							ownerTools.length > 0 ? collectEffectiveOwnerStandby(liveParentSession, ownerTools, rawStandby) : [];
 						const parentModelKey = modelKey(liveParentSession.model);
+						const parentWireModelKey = parentWire?.modelKey ?? wireModelKeyFor(liveParentSession.model);
+						const parentRouteKey = wireRouteKey(liveParentSession.model);
+						const parentEffort = liveParentSession.configuredThinkingLevel();
 						const taskPromptCacheKey = liveParentSession.sessionManager.getHeader()?.taskPromptCacheKey;
 						const promptCacheKey =
 							liveParentSession.agent.promptCacheKey ??
@@ -2374,14 +2712,33 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 							parentCfg?.agentProfile !== undefined
 								? parentCfg.agentProfile
 								: extractProfileFromSystemPrompt(parentPrompt);
-						const sameModel = !!parentModelKey && parentModelKey === targetModelKey;
+						const sameModel =
+							!!parentModelKey &&
+							parentModelKey === targetModelKey &&
+							!!parentRouteKey &&
+							parentRouteKey === targetRouteKey &&
+							(!parentWireModelKey || parentWireModelKey === targetWireModelKey);
+						const requestedEffortMatches =
+							o.effort !== undefined
+								? o.effort === parentEffort
+								: o.unsetEffort
+									? parentEffort === undefined
+									: true;
 						inheritedPlan = {
 							systemPrompt: parentPrompt,
 							ownerTools,
+							ownerStandby,
+							ownerWirePruned: parentWire?.pruned,
+							ownerWireIntentTracing: parentWire?.intentTracing,
+							ownerWireModelKey: parentWireModelKey,
+							ownerRouteKey: parentRouteKey,
+							ownerEffort: parentEffort,
+							hasOwnerEffort: true,
 							parentModelKey,
-							promptCacheKey: sameModel ? promptCacheKey : undefined,
+							promptCacheKey: sameModel && requestedEffortMatches ? promptCacheKey : undefined,
 							taskPromptCacheKey: sameModel ? taskPromptCacheKey : undefined,
 							credentialSourceSessionId: sameModel ? liveParentSession.agent.sessionId : undefined,
+							persistentThinkingSource: sameModel ? liveParentSession.persistentThinking : undefined,
 							inheritedProfile,
 							parentOverrides: parentCfg?.overrides,
 							exactWireCache: sameModel && parentPrompt.length > 0 && ownerTools.length > 0,
@@ -2411,19 +2768,51 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 							parentCfg?.agentProfile !== undefined
 								? parentCfg.agentProfile
 								: (boundSnap?.inheritedProfile ?? null);
+						const routeMatches =
+							!!boundSnap &&
+							(!boundSnap.ownerWireModelKey || boundSnap.ownerWireModelKey === targetWireModelKey) &&
+							(!boundSnap.ownerRouteKey || boundSnap.ownerRouteKey === targetRouteKey);
+						const resolvedStandby = boundSnap
+							? resolveColdStandbyForHistory(rawBranch, boundSnap.ownerTools, boundSnap.ownerStandby ?? [])
+							: { ok: false, standby: [] };
 						const snapshotValid =
 							!!boundSnap &&
 							!!actualParentModelKey &&
 							boundSnap.modelKey === actualParentModelKey &&
 							actualParentModelKey === targetModelKey &&
+							routeMatches &&
+							resolvedStandby.ok &&
 							boundSnap.systemPrompt.length > 0 &&
 							boundSnap.ownerTools.length > 0 &&
 							sameProfileRef(inheritedProfile, boundSnap.inheritedProfile);
+						const hasSnapEffort =
+							snapshotValid &&
+							(boundSnap!.cacheKeyEffort !== undefined || boundSnap!.thinkingLevel !== undefined);
+						const snapEffort =
+							snapshotValid && boundSnap!.cacheKeyEffort !== undefined
+								? (boundSnap!.cacheKeyEffort ?? undefined)
+								: snapshotValid
+									? boundSnap!.thinkingLevel
+									: undefined;
+						const requestedEffortMatches =
+							hasSnapEffort &&
+							(o.effort !== undefined
+								? o.effort === snapEffort
+								: o.unsetEffort
+									? snapEffort === undefined
+									: true);
 						inheritedPlan = {
 							systemPrompt: snapshotValid ? boundSnap!.systemPrompt : [],
 							ownerTools: snapshotValid ? boundSnap!.ownerTools : [],
+							ownerStandby: snapshotValid ? resolvedStandby.standby : [],
+							ownerWirePruned: snapshotValid ? boundSnap!.ownerWirePruned : undefined,
+							ownerWireIntentTracing: snapshotValid ? boundSnap!.ownerWireIntentTracing : undefined,
+							ownerWireModelKey: snapshotValid ? boundSnap!.ownerWireModelKey : undefined,
+							ownerRouteKey: snapshotValid ? boundSnap!.ownerRouteKey : undefined,
+							ownerEffort: snapEffort,
+							hasOwnerEffort: hasSnapEffort,
 							parentModelKey: actualParentModelKey,
-							promptCacheKey: snapshotValid ? boundSnap!.promptCacheKey : undefined,
+							promptCacheKey: snapshotValid && requestedEffortMatches ? boundSnap!.promptCacheKey : undefined,
 							taskPromptCacheKey: snapshotValid ? boundSnap!.taskPromptCacheKey : undefined,
 							inheritedProfile,
 							parentOverrides: parentCfg?.overrides,
@@ -2467,7 +2856,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				if (!checked.ok) {
 					exactWireCache = false;
 				} else {
-					for (const ownerTool of inheritedPlan.ownerTools) {
+					for (const ownerTool of [...inheritedPlan.ownerTools, ...inheritedPlan.ownerStandby]) {
 						if (memberNames.has(ownerTool.name) || allowedBuiltins.has(ownerTool.name) || ownerTool.name.startsWith(AUTOBIO_TOOL_PREFIX)) continue;
 						if (isProviderExecutedTool(ownerTool, checked.resolved, checked.headers)) {
 							exactWireCache = false;
@@ -2478,12 +2867,15 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					if (exactWireCache) dispatchModel = checked.resolved;
 				}
 			}
+			class ExactWireFallbackRetry extends Error {}
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error(`Agent "${o.name}" has no transcript path.`);
 			const baseId = preferredAgentId(o.name);
 			const preferredKey = o.agentId.toLowerCase();
 			let attempt = 0;
 			let autobioSeeded = false;
+			let coldFenceAppended = false;
+			let exactFallbackRetried = false;
 			for (;;) {
 				if (o.signal.aborted) {
 					await sessionManager.close().catch(() => {});
@@ -2609,10 +3001,15 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						...(exactWireCache && inheritedPlan
 							? {
 									systemPrompt: inheritedPlan.systemPrompt,
-									providerPromptCacheKey: inheritedPlan.promptCacheKey,
-									providerPromptCacheKeySource: inheritedPlan.promptCacheKey ? ("fork" as const) : undefined,
+									providerPromptCacheKey:
+										inheritedPlan.taskPromptCacheKey === undefined ? inheritedPlan.promptCacheKey : undefined,
+									providerPromptCacheKeySource:
+										inheritedPlan.taskPromptCacheKey === undefined && inheritedPlan.promptCacheKey
+											? ("explicit" as const)
+											: undefined,
 									taskPromptCacheKey: inheritedPlan.taskPromptCacheKey,
 									credentialSourceSessionId: inheritedPlan.credentialSourceSessionId,
+									persistentThinkingSource: inheritedPlan.persistentThinkingSource,
 								}
 							: { appendSystemPrompt: o.appendSystemPrompt }),
 					});
@@ -2628,30 +3025,74 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						} catch {}
 					}
 					const rawAllowedToolNames = new Set([...o.toolNames, ...MEMBER_TOOL_NAMES]);
+					const triggerColdFallbackRetry = async (): Promise<never> => {
+						await sessionManager.flush();
+						throw new ExactWireFallbackRetry("exact wire prefix verification failed; recreating cold worker session");
+					};
+					if (!exactWireCache && (o.mode.kind === "fork" || o.mode.kind === "revive")) {
+						// omp 19.8+ adopts a persisted `committed-head` on same-model forks AND revivals while
+						// the prior cache is warm (e.g. a fork stopped before its first dispatch, a demoted
+						// worker, or a worker revived under a narrower tool policy). Force a fresh head fold
+						// so non-exact forks and revivals ALWAYS use the worker's own prompt & restricted tools.
+						await session.forceHeadFold();
+					}
+					let activeCacheKey: string | undefined =
+						exactWireCache && inheritedPlan && inheritedPlan.taskPromptCacheKey === undefined
+							? inheritedPlan.promptCacheKey
+							: undefined;
+					let cacheKeyEffortMismatch = false;
 					if (exactWireCache && inheritedPlan) {
+						// If the forked transcript carried a parent `committed-head` whose base prompt lacked
+						// per-turn extension blocks (e.g. omp-autobio's Head), `SessionTools` temporarily adopted
+						// that stale head; force-fold back to `options.systemPrompt` (keeping the explicit cache key).
+						if (!promptBlocksEqual(session.systemPrompt, inheritedPlan.systemPrompt)) {
+							await session.forceHeadFold();
+						}
+						if (inheritedPlan.ownerWirePruned !== undefined) {
+							session.agent.pruneToolDescriptions = inheritedPlan.ownerWirePruned;
+						}
 						// Verify exact-prefix preconditions BEFORE seeding omp-autobio:state or initializing
-						// extensions so any drift falls back cleanly with a prefixCommitLeafEntryId fence.
-						const sysOk =
-							session.systemPrompt.length === inheritedPlan.systemPrompt.length &&
-							inheritedPlan.systemPrompt.every((b, i) => session.systemPrompt[i] === b);
+						// extensions; on any drift, tear down and recreate a clean cold worker session with
+						// normal worker `appendSystemPrompt` and `o.toolNames` (never leaving the owner's fixed prompt).
+						const sysOk = promptBlocksEqual(session.systemPrompt, inheritedPlan.systemPrompt);
 						const allKnownNames = new Set([
 							...session.getActiveToolNames(),
 							...(customTools as { name?: string }[]).map(t => t.name).filter((n): n is string => !!n),
 						]);
-						const hasNormalizedTools = session.agent.normalizedTools().length > 0;
+						const liveWire = session.agent.liveWireTools();
+						const hasLiveTools = !!liveWire && liveWire.dialect === undefined && liveWire.tools.length > 0;
+						const modelKeyOk =
+							!inheritedPlan.ownerWireModelKey || liveWire?.modelKey === inheritedPlan.ownerWireModelKey;
+						const intentOk =
+							inheritedPlan.ownerWireIntentTracing === undefined ||
+							liveWire?.intentTracing === inheritedPlan.ownerWireIntentTracing;
 						const allOwnerPresent = inheritedPlan.ownerTools.every(t => allKnownNames.has(t.name));
-						if (!sysOk || !hasNormalizedTools || !allOwnerPresent) {
-							exactWireCache = false;
-							const permittedTools = session.agent.state.tools.filter(
-								t => rawAllowedToolNames.has(t.name) || t.name.startsWith(AUTOBIO_TOOL_PREFIX),
-							);
-							session.agent.setTools(permittedTools);
-							session.agent.inheritToolDescriptions([]);
+						if (!sysOk || !hasLiveTools || !modelKeyOk || !intentOk || !allOwnerPresent) {
+							await triggerColdFallbackRetry();
+						}
+						// Verify configured effort matches the owner/key-bound effort (including `undefined` = unset).
+						const actualEffort = session.configuredThinkingLevel();
+						if (activeCacheKey && (!inheritedPlan.hasOwnerEffort || actualEffort !== inheritedPlan.ownerEffort)) {
+							activeCacheKey = undefined;
+							cacheKeyEffortMismatch = true;
 							session.agent.promptCacheKey = undefined;
 						}
 					}
-					if (o.mode.kind === "revive" && o.autobio?.inheritedPrefix && revivalNeedsColdPrefixFence(inheritedPlan, exactWireCache, targetModelKey)) {
+					if (!activeCacheKey && (o.mode.kind === "fork" || o.autobio?.inheritedPrefix)) {
+						const headerKey = sessionManager.getHeader()?.providerPromptCacheKey;
+						if (headerKey) {
+							await sessionManager.dropProviderPromptCacheKey(headerKey).catch(() => {});
+						}
+					}
+					if (
+						o.autobio?.inheritedPrefix &&
+						!exactWireCache &&
+						!coldFenceAppended &&
+						((o.mode.kind === "revive" && revivalNeedsColdPrefixFence(inheritedPlan, exactWireCache, targetModelKey)) ||
+							(o.mode.kind === "fork" && autobioSeeded))
+					) {
 						appendColdPrefixFence(sessionManager);
+						coldFenceAppended = true;
 					}
 					if (o.autobio && o.mode.kind === "revive" && autobioHost?.supportsPauseNudge && !autobioSeeded) {
 						autobioSeeded = true;
@@ -2688,10 +3129,11 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 									...pauseOverride,
 								},
 							});
-							if (!exactWireCache) {
+							if (!exactWireCache && !coldFenceAppended) {
 								// Cross-model (or cold) fork from an autobio parent: keep compiled segments & headEndEntryId,
 								// but advance prefixCommitLeafEntryId so prior-model signed reasoning is scrubbed cleanly.
 								appendColdPrefixFence(sessionManager);
+								coldFenceAppended = true;
 							}
 						} else {
 							// Seed AFTER createAgentSession so new sessions keep native model_change and
@@ -2737,39 +3179,51 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					if (exactWireCache && inheritedPlan) {
 						// Align exact wire tool order, schemas, and owner wording AFTER initializeExtensions (syncTools),
 						// then verify the normalized prefix byte-for-byte before claiming exact cache preservation.
-						exactVerified = alignAndVerifyOwnerPrefix(session, inheritedPlan.systemPrompt, inheritedPlan.ownerTools);
+						exactVerified = alignAndVerifyOwnerPrefix(session, inheritedPlan.systemPrompt, inheritedPlan.ownerTools, {
+							standby: inheritedPlan.ownerStandby,
+							pruned: inheritedPlan.ownerWirePruned,
+							intentTracing: inheritedPlan.ownerWireIntentTracing,
+							expectedModelKey: inheritedPlan.ownerWireModelKey,
+							workerName: o.name,
+						});
 						if (!exactVerified) {
-							// Verification failed: drop refusal stubs/wrappers, clear inherited cache key, update
-							// host enabled-tool selection to permitted worker tools + autobio tools, AND advance the
-							// cold-prefix fence so prior signed reasoning is never replayed against a different prefix.
-							session.agent.setTools(unwrappedPermittedTools);
-							session.agent.inheritToolDescriptions([]);
-							session.agent.promptCacheKey = undefined;
-							if (typeof session.setActiveToolsByName === "function") {
-								await session.setActiveToolsByName(unwrappedPermittedTools.map(t => t.name)).catch(() => {});
-							}
-							if (o.autobio) {
-								appendColdPrefixFence(sessionManager);
-							}
+							// Verification failed: tear down this exact-attempt session and recreate a clean cold
+							// worker session with normal worker `appendSystemPrompt` and `o.toolNames`.
+							await triggerColdFallbackRetry();
 						}
 					}
 					if (!exactVerified) toolNames = o.toolNames;
-					const writeSnapshot = (exact: boolean): void => {
+					const resolvedWorkerEffort = session.configuredThinkingLevel();
+					const writeSnapshot = (exact: boolean, includeCacheKey = true): void => {
 						if (!o.autobio?.inheritedPrefix || !inheritedPlan || !o.autobio.forkSnapshotPath) return;
+						const persistedKey = exact && includeCacheKey ? activeCacheKey : undefined;
 						writeForkSnapshotAtomic(o.autobio.forkSnapshotPath, {
 							version: 1,
 							systemPrompt: exact ? inheritedPlan.systemPrompt : [],
 							ownerTools: exact ? inheritedPlan.ownerTools : [],
+							ownerStandby: exact ? inheritedPlan.ownerStandby : undefined,
+							ownerWirePruned: exact ? inheritedPlan.ownerWirePruned : undefined,
+							ownerWireIntentTracing: exact ? inheritedPlan.ownerWireIntentTracing : undefined,
+							ownerWireModelKey: exact ? (inheritedPlan.ownerWireModelKey ?? targetWireModelKey) : undefined,
+							ownerRouteKey: exact ? (inheritedPlan.ownerRouteKey ?? targetRouteKey) : undefined,
 							modelKey: exact ? inheritedPlan.parentModelKey : "",
-							thinkingLevel: o.effort,
-							promptCacheKey: exact ? inheritedPlan.promptCacheKey : undefined,
+							thinkingLevel: resolvedWorkerEffort,
+							cacheKeyEffort: persistedKey !== undefined ? (resolvedWorkerEffort ?? null) : undefined,
+							promptCacheKey: persistedKey,
 							taskPromptCacheKey: exact ? inheritedPlan.taskPromptCacheKey : undefined,
 							inheritedProfile: inheritedPlan.inheritedProfile,
 							forkSource: o.autobio.forkSource ?? revivedSnapshot?.forkSource ?? "",
 							forkPinEntryId: forkPinEntryId ?? "",
 						});
 					};
-					if (o.mode.kind === "fork" || (o.mode.kind === "revive" && inheritedPlan?.hadExactWireCache && !exactVerified)) {
+					if (
+						o.mode.kind === "fork" ||
+						(o.mode.kind === "revive" &&
+							((inheritedPlan?.hadExactWireCache && !exactVerified) ||
+								(revivedSnapshot?.promptCacheKey !== undefined &&
+									activeCacheKey !== revivedSnapshot.promptCacheKey) ||
+								cacheKeyEffortMismatch))
+					) {
 						writeSnapshot(exactVerified);
 					}
 					let exactWireGuard: ExactWireGuardHandle | undefined;
@@ -2778,17 +3232,16 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 							pinnedModel: dispatchModel,
 							fallbackTools: unwrappedPermittedTools,
 							stubbedOwnerTools,
-							onDemote: () => writeSnapshot(false),
-						});
-					} else if (stubbedOwnerTools.length > 0 && (dispatchModel ?? model)) {
-						// Even if exact-wire verification failed at startup, keep excluded stubs permanently
-						// blocked from host reconciliation and future provider dispatches.
-						await session.setActiveToolsByName?.(unwrappedPermittedTools.map(t => t.name)).catch(() => {});
-						installExactWireGuard(session, {
-							pinnedModel: (dispatchModel ?? model)!,
-							fallbackTools: unwrappedPermittedTools,
-							stubbedOwnerTools,
-							startDemoted: true,
+							pinnedEffort: inheritedPlan?.hasOwnerEffort ? inheritedPlan.ownerEffort : resolvedWorkerEffort,
+							hasPinnedEffort: true,
+							onDemote: () => {
+								activeCacheKey = undefined;
+								writeSnapshot(false, false);
+							},
+							onCacheKeyInvalidated: () => {
+								activeCacheKey = undefined;
+								writeSnapshot(true, false);
+							},
 						});
 					}
 					const active = new Set(session.getActiveToolNames());
@@ -2818,6 +3271,19 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					registration.constructionDone();
 					const stopped = await raceTimeout(disposal.then(() => true, () => false), TIMING.killStopMs, false, { unref: true });
 					if (!stopped) throw new WorkerStartupUnstopped(err, disposal);
+					if (err instanceof ExactWireFallbackRetry && !exactFallbackRetried) {
+						exactFallbackRetried = true;
+						exactWireCache = false;
+						dispatchModel = model;
+						stubbedOwnerTools.length = 0;
+						attempt = 0;
+						sessionManager = await SessionManager.open(file, undefined, undefined, {
+							throwIfMissing: true,
+							initialCwd: o.cwd,
+							suppressBreadcrumb: true,
+						});
+						continue;
+					}
 					if (!collision) {
 						if (!sdkReturned) await sessionManager.close().catch(() => {});
 						throw err;
