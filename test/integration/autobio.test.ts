@@ -5,10 +5,26 @@ import { afterEach, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+	AgentRegistry,
+	AgentSession,
+	AuthStorage,
+	COMMITTED_HEAD_CUSTOM_TYPE,
+	createAgentSession,
+	MAIN_AGENT_ID,
+	ModelRegistry,
+	SessionManager,
+	Settings,
+} from "@oh-my-pi/pi-coding-agent";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import fakeAutobioFactory from "../fixtures/fake-autobio/index.ts";
 import { acquireLease, LeaseError } from "../../src/board/lock.ts";
 import { CorruptBoardError, peekActiveSwarmDir, readCurrentPointer } from "../../src/board/store.ts";
 import {
+	alignAndVerifyOwnerPrefix,
 	appendColdPrefixFence,
+	collectEffectiveOwnerStandby,
+	createSessionFactory,
 	effectiveAutobioConfig,
 	extractProfileFromSystemPrompt,
 	installExactWireGuard,
@@ -18,12 +34,15 @@ import {
 	matchAutobioExtension,
 	observeAuxiliaryUsage,
 	readForkSnapshot,
+	resolveColdStandbyForHistory,
 	resolveModelForToolCheck,
 	revivalNeedsColdPrefixFence,
 	supportsAutobioForkFeatures,
 	supportsAutobioPauseNudge,
 	validateAutobioProfileFile,
 	validateRevivedAutobioBinding,
+	wireModelKeyFor,
+	wireRouteKey,
 	wrapAutobioExtension,
 	wrapToolWithOwnerWireSchema,
 } from "../../src/runtime/omp-adapter.ts";
@@ -1079,6 +1098,12 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 	const fenceWrites: unknown[] = [];
 	const activeToolSelections: string[][] = [];
 	let currentTools: { name: string }[] = [fallbackReadTool, stubWebSearchTool];
+	let currentStandby: { name: string }[] = [];
+	let currentWireTools: { modelKey: string; tools: { name: string }[]; standby: { name: string }[]; dialect: undefined; intentTracing: boolean; pruned: boolean } | undefined;
+	let currentEffort: string | undefined = "high";
+	let forceHeadFoldCalls = 0;
+	const droppedHeaderKeys: string[] = [];
+	let cacheKeyInvalidatedCount = 0;
 	let currentCacheKey: string | undefined = "parent-cache-key";
 	let demotedCallbackCount = 0;
 	const pinnedAnthropic = {
@@ -1090,13 +1115,20 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 	};
 	const makeFakeSession = (initialModel: unknown) => ({
 		model: initialModel,
+		configuredThinkingLevel: () => currentEffort,
 		sessionManager: {
 			getBranch: () => [{ id: "leaf-1", type: "message" }],
 			getLeafId: () => "leaf-1",
 			appendCustomEntry: (_t: string, d: unknown) => fenceWrites.push(d),
+			async dropProviderPromptCacheKey(k: string) {
+				droppedHeaderKeys.push(k);
+			},
 		},
 		async setActiveToolsByName(names: string[]) {
 			activeToolSelections.push([...names]);
+		},
+		async forceHeadFold() {
+			forceHeadFoldCalls++;
 		},
 		agent: {
 			get state() {
@@ -1108,11 +1140,25 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 			set promptCacheKey(v: string | undefined) {
 				currentCacheKey = v;
 			},
+			get wireTools() {
+				return currentWireTools;
+			},
 			setTools(t: { name: string }[]) {
 				currentTools = t;
 			},
-			inheritToolDescriptions() {},
+			setStandbyTools(t: { name: string }[]) {
+				currentStandby = t;
+			},
+			setWireTools(w: typeof currentWireTools) {
+				currentWireTools = w;
+			},
 			normalizedTools: () => currentTools.map(t => ({ name: t.name, description: "", parameters: { type: "object" } })),
+			buildSideRequestContext: async () => ({
+				systemPrompt: [],
+				messages: [],
+				tools: [{ name: "read" }, { name: "web_search" }],
+				inactiveTools: [{ name: "web_search" }, { name: "bash" }],
+			}),
 			streamFn: async (m: unknown, ctx: { tools?: { name: string }[]; inactiveTools?: { name: string }[]; messages?: unknown[] }, o?: { promptCacheKey?: string }) => {
 				dispatchedModels.push(m);
 				dispatchedContexts.push(ctx);
@@ -1146,10 +1192,31 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 	expect(currentCacheKey).toBeUndefined();
 	expect(fenceWrites.length).toBe(1);
 	expect(demotedCallbackCount).toBe(1);
-	// Simulate host `#reconcileModelDependentState` -> `reconcileThinkTool()` reapplying stale enabled tools
-	// AFTER `model_changed`: `stubWebSearchTool` MUST stay excluded while `thinkTool` is admitted!
+	// Flush async setActiveToolsByName -> forceHeadFold chain.
+	await new Promise(r => setTimeout(r, 0));
+	expect(forceHeadFoldCalls).toBe(1);
+	// Simulate host `#reconcileModelDependentState` -> `reconcileThinkTool()` and `#restoreCommittedHead`
+	// reapplying stale tools, standby, or WireTools AFTER `model_changed`: `stubWebSearchTool` MUST stay excluded!
 	fakeAgentSession.agent.setTools([fallbackReadTool, stubWebSearchTool, thinkTool]);
 	expect(currentTools.map(t => t.name)).toEqual(["read", "think"]);
+	fakeAgentSession.agent.setStandbyTools([stubWebSearchTool, thinkTool]);
+	expect(currentStandby.map(t => t.name)).toEqual(["think"]);
+	fakeAgentSession.agent.setWireTools({
+		modelKey: "anthropic\0claude-sonnet-4\0",
+		tools: [{ name: "read" }, { name: "web_search" }],
+		standby: [{ name: "web_search" }, { name: "goal" }],
+		dialect: undefined,
+		intentTracing: false,
+		pruned: false,
+	});
+	expect(currentWireTools?.tools.map(t => t.name)).toEqual(["read"]);
+	expect(currentWireTools?.standby.map(t => t.name)).toEqual(["goal"]);
+	expect(droppedHeaderKeys).toEqual(["parent-cache-key"]);
+	// Side dispatches (`runEphemeralTurn` -> `buildSideRequestContext`) bypass `agent.streamFn`; after demotion,
+	// `buildSideRequestContext` MUST ALSO strip excluded stubs from both `tools` and `inactiveTools`!
+	const sideCtx = await fakeAgentSession.agent.buildSideRequestContext();
+	expect(sideCtx.tools?.map(t => t.name)).toEqual(["read"]);
+	expect(sideCtx.inactiveTools?.map(t => t.name)).toEqual(["bash"]);
 	// Next dispatched request after host reconciliation MUST NEVER advertise `web_search` in tools OR inactiveTools!
 	await fakeAgentSession.agent.streamFn(
 		switchedModel as never,
@@ -1196,11 +1263,19 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 			return {};
 		},
 	};
+	droppedHeaderKeys.length = 0;
+	cacheKeyInvalidatedCount = 0;
+	currentEffort = undefined; // explicitly unset effort baseline!
 	const fakeDynamicSession = makeFakeSession(dynamicAnthropic);
 	const guardDynamic = installExactWireGuard(fakeDynamicSession as never, {
 		pinnedModel: dynamicAnthropic as never,
 		fallbackTools: [fallbackReadTool] as never,
 		stubbedOwnerTools: [{ name: "web_search", description: "", parameters: { type: "object" } }] as never,
+		pinnedEffort: undefined,
+		hasPinnedEffort: true,
+		onCacheKeyInvalidated: () => {
+			cacheKeyInvalidatedCount++;
+		},
 	});
 	// Turn 1: gateway headers safe -> resolves once and dispatches the EXACT pinned model (resolveHeaders cleared).
 	await fakeDynamicSession.agent.streamFn(
@@ -1212,6 +1287,26 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 	expect(headerResolves).toBe(1);
 	expect((dispatchedModels[0] as { resolveHeaders?: unknown }).resolveHeaders).toBeUndefined();
 	expect(dispatchedContexts[0]!.tools?.map(t => t.name)).toEqual(["read", "web_search"]);
+	expect(dispatchedOpts[0]!.promptCacheKey).toBe("parent-cache-key");
+
+	// Native `agent://<id>/effort` updates configured effort and emits `thinking_level_changed` synchronously
+	// BEFORE any stream call (covering idle live forks and direct side dispatches). Verify unset (`undefined`)
+	// -> explicit `"medium"` immediately retires promptCacheKey from live agent, session header, and snapshot!
+	currentEffort = "medium";
+	for (const fn of subscribers) fn({ type: "thinking_level_changed" });
+	expect(guardDynamic.active).toBe(true);
+	expect(currentCacheKey).toBeUndefined();
+	expect(droppedHeaderKeys).toEqual(["parent-cache-key"]);
+	expect(cacheKeyInvalidatedCount).toBe(1);
+	// Subsequent stream call with a stale caller-supplied option also has promptCacheKey stripped.
+	await fakeDynamicSession.agent.streamFn(
+		dynamicAnthropic as never,
+		{ tools: [{ name: "read" }, { name: "web_search" }], messages: [] } as never,
+		{ promptCacheKey: "parent-cache-key" } as never,
+	);
+	expect(guardDynamic.active).toBe(true);
+	expect(dispatchedOpts[1]!.promptCacheKey).toBeUndefined();
+	currentEffort = undefined;
 
 	// Turn 2: gateway header check fails (or flips web_search to provider-executed) -> demotes BEFORE dispatch!
 	const failingDynamic = {
@@ -1232,11 +1327,11 @@ test("v0.4.0 security & edge invariants: 0.2.0 capability gate, provider-execute
 		{ promptCacheKey: "parent-cache-key" } as never,
 	);
 	expect(guardDynamic.active).toBe(false);
-	expect(dispatchedContexts[1]!.tools?.map(t => t.name)).toEqual(["read"]);
-	expect(dispatchedContexts[1]!.inactiveTools).toBeUndefined();
-	expect(dispatchedOpts[1]!.promptCacheKey).toBeUndefined();
+	expect(dispatchedContexts[2]!.tools?.map(t => t.name)).toEqual(["read"]);
+	expect(dispatchedContexts[2]!.inactiveTools).toBeUndefined();
+	expect(dispatchedOpts[2]!.promptCacheKey).toBeUndefined();
 	expect(fenceWrites.length).toBe(1);
-	const scrubbedAssistant = dispatchedContexts[1]!.messages?.[0] as { content: { type: string }[] };
+	const scrubbedAssistant = dispatchedContexts[2]!.messages?.[0] as { content: { type: string }[] };
 	expect(scrubbedAssistant.content.map(b => b.type)).toEqual(["text"]);
 
 	// 14. revivalNeedsColdPrefixFence distinguishes previously-exact transcripts changed while stopped.
@@ -1799,4 +1894,621 @@ test("v0.4.1: terminal post -> nudge -> stop does not re-wake, progress post -> 
 	await new Promise(r => setTimeout(r, 40));
 	expect(quietStandbyRuns).toBe(1);
 	expect(h.member("quietstandby").reminders.fold).toBeUndefined();
+});
+
+test("v0.4.6: omp 19.8.4 WireTools adoption and committed-head isolation on exact and non-exact forks", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "swarm-v046-wiretools-"));
+	try {
+		const settings = Settings.isolated({});
+		const auth = await AuthStorage.create(join(dir, "auth.db"));
+		const reg = new ModelRegistry(auth);
+		reg.registerProvider("mock", {
+			baseUrl: "http://127.0.0.1:1/v1",
+			apiKey: "k",
+			api: "openai-completions",
+			models: [
+				{
+					id: "m1",
+					name: "m1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 100_000,
+					maxTokens: 4096,
+				},
+			],
+		});
+		const model = reg.find("mock", "m1")!;
+		const parentSm = await SessionManager.inMemory(dir).persistCopy({ sessionDir: dir, suppressBreadcrumb: true });
+		parentSm.appendModelChange("mock/m1");
+		const parentLive = await createAgentSession({
+			cwd: dir,
+			authStorage: auth,
+			modelRegistry: reg,
+			settings,
+			sessionManager: parentSm,
+			model,
+			restrictToolNames: true,
+			allowRestrictedCustomTools: true,
+			toolNames: ["read", "parent_only_tool"],
+			customTools: [
+				{
+					name: "parent_only_tool",
+					label: "parent_only_tool",
+					description: "PARENT_ONLY_EXACT_DESCRIPTION",
+					parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } as never,
+					execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+				} as never,
+			],
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableIrc: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			hasUI: false,
+		});
+		const parentWire = parentLive.session.agent.liveWireTools()!;
+		const customParentRead = {
+			...parentWire.tools.find(t => t.name === "read")!,
+			description: "CUSTOM_PARENT_READ_WORDING_FOR_CACHE_HIT",
+		};
+		const customParentOnly = parentWire.tools.find(t => t.name === "parent_only_tool")!;
+		const expectedOwnerTools = [customParentOnly, customParentRead];
+		const expectedStandby = [
+			{
+				name: "goal",
+				description: "PARENT_STANDBY_GOAL",
+				parameters: { type: "object", properties: { name: { type: "string" } } } as never,
+			},
+		];
+		// Persist a parent committed-head containing ONLY base prompt (no Autobio Head) + parent tools.
+		parentSm.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
+			version: "19.8.4",
+			modelKey: parentWire.modelKey,
+			systemPrompt: ["PARENT_BASE_ONLY"],
+			wire: { ...parentWire, tools: expectedOwnerTools, standby: expectedStandby },
+		});
+		parentSm.appendMessage({ role: "user", content: "hello", timestamp: Date.now() } as never);
+		parentSm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "world" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "m1",
+			usage: {
+				input: 100,
+				output: 10,
+				cacheRead: 90,
+				cacheWrite: 0,
+				totalTokens: 110,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as never);
+		await parentSm.flush();
+		await parentLive.session.dispose();
+
+		// 1. Non-exact fork must discard Main's warm persisted committed-head after forceHeadFold().
+		const nonExactSm = await SessionManager.forkFrom(parentSm.getSessionFile()!, dir, dir, undefined, {
+			suppressBreadcrumb: true,
+			copyArtifacts: false,
+		});
+		const { session: nonExact } = await createAgentSession({
+			cwd: dir,
+			authStorage: auth,
+			modelRegistry: reg,
+			settings,
+			sessionManager: nonExactSm,
+			model,
+			restrictToolNames: true,
+			allowRestrictedCustomTools: true,
+			toolNames: ["read"],
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableIrc: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			hasUI: false,
+			appendSystemPrompt: "WORKER_CONTRACT_MARKER",
+		});
+		await nonExact.forceHeadFold();
+		expect(nonExact.systemPrompt.some(b => b.includes("WORKER_CONTRACT_MARKER"))).toBe(true);
+		expect(nonExact.systemPrompt).not.toEqual(["PARENT_BASE_ONLY"]);
+		expect(nonExact.agent.normalizedTools().map(t => t.name)).toEqual(["read"]);
+		await nonExact.dispose();
+
+		// 2. Exact Option A fork recovers expectedSystemPrompt over Main's base-only committed-head,
+		//    adopts owner WireTools verbatim (order, wording, standby), and preserves promptCacheKey.
+		const expectedPrompt = ["PARENT_BASE_ONLY", "# Autobiographical Context (omp-autobio)\nProfile"];
+		const exactSm = await SessionManager.forkFrom(parentSm.getSessionFile()!, dir, dir, undefined, {
+			suppressBreadcrumb: true,
+			copyArtifacts: false,
+		});
+		const { session: exact } = await createAgentSession({
+			cwd: dir,
+			authStorage: auth,
+			modelRegistry: reg,
+			settings,
+			sessionManager: exactSm,
+			model,
+			restrictToolNames: true,
+			allowRestrictedCustomTools: true,
+			toolNames: ["parent_only_tool", "read"],
+			customTools: [makeRefusalStubTool(customParentOnly, "branch")],
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableIrc: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			hasUI: false,
+			systemPrompt: expectedPrompt,
+			providerPromptCacheKey: "parent-pk-99",
+			providerPromptCacheKeySource: "explicit",
+		});
+		await exact.forceHeadFold();
+		expect(exact.systemPrompt).toEqual(expectedPrompt);
+		expect(exact.agent.promptCacheKey).toBe("parent-pk-99");
+		const ok = alignAndVerifyOwnerPrefix(exact, expectedPrompt, expectedOwnerTools, {
+			standby: expectedStandby,
+			pruned: parentWire.pruned,
+			workerName: "branch",
+		});
+		expect(ok).toBe(true);
+		expect(exact.agent.wireTools?.tools).toEqual(expectedOwnerTools);
+		expect(exact.agent.wireTools?.standby).toEqual(expectedStandby);
+		expect(exact.agent.normalizedTools()).toEqual(expectedOwnerTools);
+		// Calling a refusal stub still refuses cleanly without executing parent code.
+		const stub = exact.agent.state.tools.find(t => t.name === "parent_only_tool")!;
+		const refused = await stub.execute("tc-1", { q: "x" }, undefined, undefined, undefined as never);
+		expect((refused.details as { error?: string } | undefined)?.error).toContain('not available in forked swarm worker "branch"');
+		// 3. alignAndVerifyOwnerPrefix rejects mismatched expectedModelKey and mismatched intentTracing.
+		expect(
+			alignAndVerifyOwnerPrefix(exact, expectedPrompt, expectedOwnerTools, {
+				standby: expectedStandby,
+				pruned: parentWire.pruned,
+				expectedModelKey: "openrouter\0m1\0anthropic",
+				workerName: "branch",
+			}),
+		).toBe(false);
+		expect(
+			alignAndVerifyOwnerPrefix(exact, expectedPrompt, expectedOwnerTools, {
+				standby: expectedStandby,
+				pruned: parentWire.pruned,
+				intentTracing: !parentWire.intentTracing,
+				workerName: "branch",
+			}),
+		).toBe(false);
+		await exact.dispose();
+		await parentSm.close();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("v0.4.6 Round 2: non-exact revival isolation, SentToolDefinitions standby parity, route pinning, and adapter cold-fallback recreation", async () => {
+	// 1. wireRouteKey & wireModelKeyFor distinguish OpenRouter upstream pins and baseUrl endpoints.
+	const unpinnedOr = {
+		provider: "openrouter",
+		id: "anthropic/claude-sonnet-4",
+		api: "openai-completions",
+		baseUrl: "https://openrouter.ai/api/v1",
+		compat: {},
+	};
+	const pinnedOrA = {
+		...unpinnedOr,
+		compat: { openRouterRouting: { only: ["anthropic"] } },
+	};
+	const pinnedOrB = {
+		...unpinnedOr,
+		compat: { openRouterRouting: { only: ["amazon-bedrock"] } },
+	};
+	const otherEndpoint = {
+		...unpinnedOr,
+		baseUrl: "https://proxy.example.com/v1",
+	};
+	expect(wireModelKeyFor(unpinnedOr as never)).not.toBe(wireModelKeyFor(pinnedOrA as never));
+	expect(wireModelKeyFor(pinnedOrA as never)).not.toBe(wireModelKeyFor(pinnedOrB as never));
+	expect(wireRouteKey(unpinnedOr as never)).not.toBe(wireRouteKey(otherEndpoint as never));
+
+	// ExactWireGuard demotes immediately when upstream pin or baseUrl diverges on same provider/id/api.
+	let routeDemoted = 0;
+	let routeTools = [{ name: "read" }, { name: "web_search" }];
+	const routeSession = {
+		model: pinnedOrA,
+		configuredThinkingLevel: () => "high",
+		sessionManager: { getBranch: () => [], getLeafId: () => "l1", appendCustomEntry() {} },
+		agent: {
+			get state() { return { tools: routeTools }; },
+			promptCacheKey: "pk-route",
+			setTools(t: { name: string }[]) { routeTools = t; },
+			setStandbyTools() {},
+			setWireTools() {},
+			normalizedTools: () => routeTools.map(t => ({ name: t.name, description: "", parameters: { type: "object" } })),
+			streamFn: async (_m: unknown, ctx: unknown) => ctx as never,
+		},
+		subscribe() { return () => {}; },
+		addDisposer() {},
+	};
+	const routeGuard = installExactWireGuard(routeSession as never, {
+		pinnedModel: pinnedOrA as never,
+		fallbackTools: [{ name: "read" }] as never,
+		stubbedOwnerTools: [{ name: "web_search", description: "", parameters: { type: "object" } }] as never,
+		onDemote: () => { routeDemoted++; },
+	});
+	await routeGuard.recheck(pinnedOrB as never);
+	expect(routeGuard.active).toBe(false);
+	expect(routeDemoted).toBe(1);
+
+	// 2. SentToolDefinitions withdrawn-tool parity: live parent keeps `removedX` in SentToolDefinitions
+	//    even when standby is empty; collectEffectiveOwnerStandby captures it, and resolveColdStandbyForHistory
+	//    reproduces it when present and declines exact mode when missing.
+	const removedX = { name: "removedX", description: "WITHDRAWN_X", parameters: { type: "object", properties: {} } };
+	const readTool = { name: "read", description: "READ", parameters: { type: "object", properties: {} } };
+	const fakeParentWithSent = {
+		agent: {
+			state: {
+				messages: [
+					{ role: "assistant", requestControls: { tools: { declared: ["read", "removedX"] } } },
+				],
+			},
+			copySentToolDefinitions: () => ({
+				withInactiveTools: (ctx: { tools?: { name: string }[] }) => ({
+					...ctx,
+					inactiveTools: [removedX],
+				}),
+			}),
+		},
+	};
+	const capturedStandby = collectEffectiveOwnerStandby(fakeParentWithSent as never, [readTool as never], []);
+	expect(capturedStandby.map(t => t.name)).toEqual(["removedX"]);
+	const historyBranch = [
+		{ type: "message", message: { role: "assistant", requestControls: { tools: { declared: ["read", "removedX"] } } } },
+	];
+	const coldPresent = resolveColdStandbyForHistory(historyBranch, [readTool as never], capturedStandby);
+	expect(coldPresent.ok).toBe(true);
+	expect(coldPresent.standby.map(t => t.name)).toEqual(["removedX"]);
+	const coldMissing = resolveColdStandbyForHistory(historyBranch, [readTool as never], []);
+	expect(coldMissing.ok).toBe(false);
+
+	// 3. Real createSessionFactory end-to-end tests on omp 19.8.4:
+	//    (a) plain autobio:false fork stopped BEFORE first dispatch and revived still isolates from warm parent head;
+	//    (b) already-sent ordinary worker revived with narrower toolNames drops the prior wider warm declaration;
+	//    (c) Option A fork whose exact-prefix verification fails recreates a clean cold session with worker
+	//        appendSystemPrompt, full o.toolNames, no inherited promptCacheKey, preserved pin, and cold-prefix fence.
+	const dir = mkdtempSync(join(tmpdir(), "swarm-v046-r2-factory-"));
+	try {
+		const sessionsDir = join(dir, "sessions");
+		mkdirSync(sessionsDir, { recursive: true });
+		const settings = Settings.isolated({});
+		const auth = await AuthStorage.create(join(dir, "auth.db"));
+		const reg = new ModelRegistry(auth);
+		reg.registerProvider("mock", {
+			baseUrl: "http://127.0.0.1:1/v1",
+			apiKey: "k",
+			api: "openai-completions",
+			models: [
+				{
+					id: "m1",
+					name: "m1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 100_000,
+					maxTokens: 4096,
+				},
+			],
+		});
+		const model = reg.find("mock", "m1")!;
+		const parentSm = await SessionManager.inMemory(dir).persistCopy({ sessionDir: dir, suppressBreadcrumb: true });
+		parentSm.appendModelChange("mock/m1");
+		const parentCreated = await createAgentSession({
+			cwd: dir,
+			authStorage: auth,
+			modelRegistry: reg,
+			settings,
+			sessionManager: parentSm,
+			model,
+			restrictToolNames: true,
+			allowRestrictedCustomTools: true,
+			toolNames: ["read", "write"],
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableIrc: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			hasUI: false,
+		});
+		const parentWire = parentCreated.session.agent.liveWireTools()!;
+		parentSm.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
+			version: "19.8.4",
+			modelKey: parentWire.modelKey,
+			systemPrompt: ["PARENT_WARM_HEAD_ONLY"],
+			wire: parentWire,
+		});
+		parentSm.appendMessage({ role: "user", content: "hi", timestamp: Date.now() } as never);
+		parentSm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "m1",
+			usage: {
+				input: 100,
+				output: 10,
+				cacheRead: 90,
+				cacheWrite: 0,
+				totalTokens: 110,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as never);
+		await parentSm.flush();
+		await parentCreated.session.dispose();
+
+		const events = {
+			emit() {},
+			on() { return () => {}; },
+			hasListeners: () => true,
+		};
+		const binding = {
+			sessionId: parentSm.getSessionId(),
+			sessionFile: () => parentSm.getSessionFile(),
+			settings,
+			headless: true,
+			ctx: { modelRegistry: reg },
+			hostModel: () => model,
+		};
+		const factory = createSessionFactory(binding as never, events as never, () => {});
+
+		const noopHostCallbacks = {
+			effort: undefined,
+			onHostKill: () => {},
+			onHostDispose: () => {},
+			onHostRelease: () => {},
+		};
+		// (a) Plain autobio:false fork stopped before first dispatch, then revived:
+		const acA = new AbortController();
+		const wFork = await factory.create({
+			...noopHostCallbacks,
+			name: "plainfork",
+			agentId: "swarm~plainfork-v046",
+			role: "worker",
+			brief: "work",
+			cwd: dir,
+			sessionsDir,
+			mode: { kind: "fork", sourceFile: parentSm.getSessionFile()! },
+			model: { provider: "mock", id: "m1", api: "openai-completions", reasoning: false },
+			toolNames: ["read"],
+			customTools: [],
+			enableLsp: false,
+			appendSystemPrompt: "PLAIN_WORKER_CONTRACT",
+			signal: acA.signal,
+		});
+		const forkFile = wFork.sessionFile!;
+		const forkCid = wFork.sessionId;
+		await wFork.dispose();
+
+		// Revive before any request was sent (parent's committed-head is still newest on disk!).
+		const wRevived = await factory.create({
+			...noopHostCallbacks,
+			name: "plainfork",
+			agentId: "swarm~plainfork-v046-r",
+			role: "worker",
+			brief: "work",
+			cwd: dir,
+			sessionsDir,
+			mode: { kind: "revive", file: forkFile, conversationId: forkCid },
+			model: { provider: "mock", id: "m1", api: "openai-completions", reasoning: false },
+			toolNames: ["read"],
+			customTools: [],
+			enableLsp: false,
+			appendSystemPrompt: "PLAIN_WORKER_CONTRACT",
+			signal: new AbortController().signal,
+		});
+		const revRef = AgentRegistry.global().get("swarm~plainfork-v046-r")?.session as unknown as AgentSession;
+		expect(revRef.systemPrompt.some(b => b.includes("PLAIN_WORKER_CONTRACT"))).toBe(true);
+		expect(revRef.systemPrompt).not.toEqual(["PARENT_WARM_HEAD_ONLY"]);
+		expect(revRef.agent.normalizedTools().map(t => t.name)).toEqual(["read"]);
+		await wRevived.dispose();
+
+		// (b) Already-sent ordinary worker revived under a narrower tool policy on a warm transcript:
+		const narrowSm = await SessionManager.inMemory(dir).persistCopy({ sessionDir: sessionsDir, suppressBreadcrumb: true });
+		narrowSm.appendModelChange("mock/m1");
+		narrowSm.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
+			version: "19.8.4",
+			modelKey: parentWire.modelKey,
+			systemPrompt: ["OLD_WIDER_WORKER_PROMPT"],
+			wire: parentWire, // had ["read", "write"]
+		});
+		narrowSm.appendMessage({ role: "user", content: "q", timestamp: Date.now() } as never);
+		narrowSm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "a" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "m1",
+			usage: {
+				input: 100,
+				output: 10,
+				cacheRead: 90,
+				cacheWrite: 0,
+				totalTokens: 110,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as never);
+		await narrowSm.flush();
+		const narrowFile = narrowSm.getSessionFile()!;
+		const narrowCid = narrowSm.getSessionId();
+		await narrowSm.close();
+
+		const wNarrow = await factory.create({
+			...noopHostCallbacks,
+			name: "narrowed",
+			agentId: "swarm~narrowed-v046",
+			role: "worker",
+			brief: "work",
+			cwd: dir,
+			sessionsDir,
+			mode: { kind: "revive", file: narrowFile, conversationId: narrowCid },
+			model: { provider: "mock", id: "m1", api: "openai-completions", reasoning: false },
+			toolNames: ["read"], // narrowed from ["read", "write"]
+			customTools: [],
+			enableLsp: false,
+			appendSystemPrompt: "NARROWED_WORKER_CONTRACT",
+			signal: new AbortController().signal,
+		});
+		const narrowRef = AgentRegistry.global().get("swarm~narrowed-v046")?.session as unknown as AgentSession;
+		expect(narrowRef.systemPrompt.some(b => b.includes("NARROWED_WORKER_CONTRACT"))).toBe(true);
+		expect(narrowRef.agent.normalizedTools().map(t => t.name)).toEqual(["read"]);
+		await wNarrow.dispose();
+
+		// (c) Option A autobio fork whose exact-prefix verification fails (`intentTracing` mismatch on a
+		//     cold snapshot) tears down and recreates a clean cold session with normal worker
+		//     `appendSystemPrompt`, full `o.toolNames` (including tools missing from parent), no
+		//     inherited `promptCacheKey`, preserved `forkPinEntryId`, cold-prefix fence, and cold snapshot.
+		const fakeAutobioPath = join(import.meta.dir, "../fixtures/fake-autobio/index.ts");
+		// Use a real AgentSession instance registered as MAIN_AGENT_ID so `findAutobioExtension` recognizes it.
+		const mainSm = await SessionManager.inMemory(dir).persistCopy({ sessionDir: dir, suppressBreadcrumb: true });
+		mainSm.appendModelChange("mock/m1");
+		const mainLive = await createAgentSession({
+			cwd: dir,
+			authStorage: auth,
+			modelRegistry: reg,
+			settings,
+			sessionManager: mainSm,
+			model,
+			restrictToolNames: true,
+			allowRestrictedCustomTools: true,
+			toolNames: ["read"],
+			disableExtensionDiscovery: true,
+			preloadedPreparedExtensions: [{ path: fakeAutobioPath, resolvedPath: fakeAutobioPath, error: null, factory: fakeAutobioFactory }],
+			enableMCP: false,
+			enableIrc: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			hasUI: false,
+		});
+		await initializeExtensions(mainLive.session, {
+			mode: "print",
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		const mainSid = mainSm.getSessionId();
+		// Build a cold source worker transcript + snapshot whose `ownerWireIntentTracing` intentionally mismatches
+		// the child's live `intentTracing`, triggering `ExactWireFallbackRetry` inside `factory.create`.
+		const srcSm = await SessionManager.inMemory(dir).persistCopy({ sessionDir: sessionsDir, suppressBreadcrumb: true });
+		srcSm.appendModelChange("mock/m1");
+		const srcPinId = srcSm.appendCustomMessageEntry("autobio-pin", "src pin", true, {
+			worker: "srcworker",
+			forkSource: "coordinator",
+			inheritedPrefix: true,
+		});
+		srcSm.appendCustomEntry("omp-autobio:config", {
+			version: 1,
+			enabled: true,
+			agentProfile: null,
+			overrides: { enableInSubagents: true, profileReadOnly: true },
+		});
+		await srcSm.flush();
+		const srcFile = srcSm.getSessionFile()!;
+		await srcSm.close();
+		const srcSnapPath = join(dir, "src-snap.json");
+		const childSnapPath = join(dir, "child-snap.json");
+		writeFileSync(
+			srcSnapPath,
+			JSON.stringify({
+				version: 1,
+				systemPrompt: ["STALE_OWNER_FIXED_PROMPT"],
+				ownerTools: [parentWire.tools.find(t => t.name === "read")!],
+				ownerStandby: [],
+				ownerWirePruned: parentWire.pruned,
+				ownerWireIntentTracing: !parentWire.intentTracing, // forces exact-prefix verification failure!
+				ownerWireModelKey: parentWire.modelKey,
+				ownerRouteKey: wireRouteKey(model),
+				modelKey: "mock/m1",
+				cacheKeyEffort: null,
+				promptCacheKey: "stale-owner-pk",
+				inheritedProfile: null,
+				forkSource: "coordinator",
+				forkPinEntryId: srcPinId,
+			}),
+		);
+		const bindingMain = {
+			...binding,
+			sessionId: mainSid,
+			sessionFile: () => mainSm.getSessionFile(),
+		};
+		const factoryC = createSessionFactory(bindingMain as never, events as never, () => {});
+		const regGlobal = AgentRegistry.global();
+		const fakeMainRef = regGlobal.register({
+			id: MAIN_AGENT_ID,
+			displayName: "main",
+			kind: "main",
+			session: mainLive.session,
+			sessionFile: mainSm.getSessionFile(),
+			status: "idle",
+		});
+		try {
+			const wFallback = await factoryC.create({
+				...noopHostCallbacks,
+				name: "coldfallback",
+				agentId: "swarm~coldfallback-v046",
+				role: "worker",
+				brief: "work",
+				cwd: dir,
+				sessionsDir,
+				mode: { kind: "fork", sourceFile: srcFile },
+				model: { provider: "mock", id: "m1", api: "openai-completions", reasoning: false },
+				toolNames: ["read", "write"], // note: `write` was NOT in ownerTools!
+				customTools: [],
+				enableLsp: false,
+				appendSystemPrompt: "COLD_FALLBACK_WORKER_CONTRACT",
+				autobio: {
+					profileName: "coldfallback",
+					profilePath: join(dir, "unused.md"),
+					inheritedPrefix: true,
+					forkSource: "srcworker",
+					forkSourceMemberName: "srcworker",
+					forkSourcePinEntryId: srcPinId,
+					forkSourceSnapshotPath: srcSnapPath,
+					forkSnapshotPath: childSnapPath,
+					forkPinText: "FORK PIN BODY",
+					forkPinLabel: "fork:coldfallback",
+				},
+				signal: new AbortController().signal,
+			});
+			const fbRef = regGlobal.get("swarm~coldfallback-v046")?.session as unknown as AgentSession;
+			expect(fbRef.systemPrompt.some(b => b.includes("COLD_FALLBACK_WORKER_CONTRACT"))).toBe(true);
+			expect(fbRef.systemPrompt).not.toEqual(["STALE_OWNER_FIXED_PROMPT"]);
+			const fbToolNames = fbRef.agent.normalizedTools().map(t => t.name);
+			expect(fbToolNames).toContain("read");
+			expect(fbToolNames).toContain("write");
+			expect(fbToolNames).toContain("autobio_fold");
+			expect(fbRef.agent.promptCacheKey).toBeUndefined();
+			const childSnap = readForkSnapshot(childSnapPath);
+			expect(childSnap.systemPrompt).toEqual([]);
+			expect(childSnap.ownerTools).toEqual([]);
+			expect(childSnap.promptCacheKey).toBeUndefined();
+			expect(wFallback.forkPinEntryId).toBeTruthy();
+			const states = wFallback
+				.branchEntries()
+				.filter(e => e.type === "custom" && (e as { customType?: string }).customType === "omp-autobio:state");
+			expect(states.length).toBeGreaterThanOrEqual(1);
+			await wFallback.dispose();
+		} finally {
+			regGlobal.unregister(MAIN_AGENT_ID, fakeMainRef);
+			await factoryC.dispose(Date.now() + 5000);
+			await mainLive.session.dispose();
+			await mainSm.close();
+		}
+
+		await factory.dispose(Date.now() + 5000);
+		await parentSm.close();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
