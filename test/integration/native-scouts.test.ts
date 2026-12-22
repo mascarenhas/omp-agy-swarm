@@ -759,7 +759,7 @@ test("compiled unset caller effort stays unset across fresh add, second-generati
 			] } },
 			{ whenAny: "(?=.*W2-READY)(?=.*FORK-READY)", times: 1, reply: { tools: [finish] } },
 			{ when: '"completion":"accepted"', reply: { text: "Verified unset effort inheritance." } },
-			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "The work that blocked finish is over|Every worker is idle, and the posts below were not addressed to you", reply: { tools: [finish] } },
 			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
