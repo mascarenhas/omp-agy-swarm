@@ -18,7 +18,10 @@ export interface MemberView {
 	wakeMode: string;
 	lastReadSeq: number;
 	unread: number;
-	owed: number[];
+	/** Unread posts that would wake it. */
+	owed: number;
+	/** The first LIMITS.listedSeqs of them. */
+	owedSeqs: number[];
 	posts: number;
 	lastPostSeq?: number;
 	lastPostTs?: number;
@@ -104,6 +107,11 @@ export interface Outcome {
 	reason: string;
 }
 
+export interface Restored {
+	stopped: number;
+	owed: number;
+}
+
 export interface SwarmReadModel {
 	readonly version: number;
 	readonly sid: string;
@@ -122,7 +130,7 @@ export interface SwarmReadModel {
 	transcript(name: string): TranscriptSource | undefined;
 	onChange(cb: () => void): () => void;
 	/** Restored-after-restart summary, while members are stopped. */
-	restored(): { stopped: number; owed: number } | null;
+	restored(): Restored | null;
 	stalled(): boolean;
 	/** The coordinator's acknowledged cursor (Board "new" divider). */
 	coordinatorCursor(): number;
@@ -151,6 +159,8 @@ export interface Thread {
 }
 
 export interface ReelFrame {
+	/** `<kind>:<seq>:<n>`, n counting same-kind frames of that post: survives caption and text edits. */
+	id: string;
 	kind: "image" | "markdown";
 	seq: number;
 	caption: string;
@@ -164,14 +174,20 @@ export interface SwarmView {
 	counts: { working: number; waiting: number; stopped: number; failed: number };
 	goal: string;
 	threads: Thread[];
+	/** `systemAttention`, `unaddressed`, then the narrator's items. */
 	attention: AttentionItem[];
-	reel: ReelFrame[];
+	/** What the runtime and the board report, other than `unaddressed`. */
+	systemAttention: AttentionItem[];
+	/** One item per worker post since the coordinator's cursor that calls on nobody, ascending. */
+	unaddressed: readonly AttentionItem[];
+	reel: readonly ReelFrame[];
 	stateLine: string;
 	empty: boolean;
 }
 
 const SHOT_LINE_RE = /^\s*(?:[-*]\s*)?screenshot:\s*`?(\/[^\s`|]+\.(?:png|jpe?g|webp))`?\s*(?:\|\s*(.+?))?\s*$/i;
 const PROGRESS_LINE_RE = /^\s*(?:[-*]\s*)?progress:\s*(.*)$/i;
+const FRAME_HINT_RE = /(?:screenshot|progress):/i;
 const FENCE_RE = /^\s*(`{3,}|~{3,})/;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
 
@@ -199,14 +215,30 @@ function clampMarkdown(s: string): string {
 	return trimmed.length > LIMITS.progressFrameChars ? `${trimmed.slice(0, LIMITS.progressFrameChars - 1)}…` : trimmed;
 }
 
-function str(v: unknown): string {
+/** Narrowing for hand-written JSON (plan.json, view.json): anything of the wrong type reads as empty. */
+export function str(v: unknown): string {
 	return typeof v === "string" ? v : "";
+}
+
+export function record(v: unknown): Record<string, unknown> | undefined {
+	return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+export function list(v: unknown): readonly unknown[] {
+	return Array.isArray(v) ? v : [];
 }
 
 /** Normalizes view.json reel.frames entries (image screenshots and markdown progress updates). */
 export function normalizeReelFrames(raw: unknown, cap = 40): ReelFrame[] {
 	if (!Array.isArray(raw)) return [];
 	const out: ReelFrame[] = [];
+	const ordinals = new Map<string, number>();
+	const frameId = (kind: ReelFrame["kind"], seq: number): string => {
+		const base = `${kind}:${seq}`;
+		const n = ordinals.get(base) ?? 0;
+		ordinals.set(base, n + 1);
+		return `${base}:${n}`;
+	};
 	for (const entry of raw) {
 		if (out.length >= cap) break;
 		if (!entry || typeof entry !== "object") continue;
@@ -220,7 +252,7 @@ export function normalizeReelFrames(raw: unknown, cap = 40): ReelFrame[] {
 			const markdown = clampMarkdown(rawMd);
 			const first = markdown.split("\n").find(l => l.trim() && !FENCE_RE.test(l)) ?? markdown;
 			const caption = plainCaption(str(f.caption) || first, 90);
-			out.push({ kind: "markdown", seq, caption, markdown, ...(agent ? { agent } : {}) });
+			out.push({ id: frameId("markdown", seq), kind: "markdown", seq, caption, markdown, ...(agent ? { agent } : {}) });
 			continue;
 		}
 		const path = str(f.path);
@@ -233,85 +265,177 @@ export function normalizeReelFrames(raw: unknown, cap = 40): ReelFrame[] {
 			!path.split("/").some(seg => seg === "." || seg === "..") &&
 			IMAGE_EXT_RE.test(path)
 		) {
-			out.push({ kind: "image", path, seq, caption: str(f.caption).slice(0, 90), ...(agent ? { agent } : {}) });
+			out.push({ id: frameId("image", seq), kind: "image", path, seq, caption: str(f.caption).slice(0, 90), ...(agent ? { agent } : {}) });
 		}
 	}
 	return out;
 }
 
-/** Screenshots and markdown progress updates flagged by workers or the coordinator on the board. */
-export function postedFrames(messages: readonly BoardMessage[], members: readonly MemberView[], cap: number = LIMITS.postedFrames): ReelFrame[] {
-	const roles = new Map(members.map(m => [m.name, m.role]));
-	const briefSeqs = new Set(members.map(m => m.briefSeq).filter(s => s > 0));
-	const out = new Map<string, ReelFrame>();
-	for (const m of messages) {
-		const role = roles.get(m.agent);
-		if (!role || (role !== "worker" && role !== "coordinator") || m.control || briefSeqs.has(m.seq)) continue;
-		const lines = m.text.split(/\r?\n/);
-		let fenceChar = "";
-		let fenceLen = 0;
-		let activeProgress: { head: string; body: string[] } | null = null;
-		let mdIndex = 0;
-		const flushProgress = (): void => {
-			if (!activeProgress) return;
-			const head = activeProgress.head.trim();
-			const body = activeProgress.body.join("\n").trim();
-			activeProgress = null;
-			if (!head && !body) return;
-			const markdown = clampMarkdown(body || head);
-			const captionSource = head || (body.split("\n").find(l => l.trim() && !FENCE_RE.test(l)) ?? body);
-			out.set(`md:${m.seq}:${mdIndex++}`, {
-				kind: "markdown",
-				seq: m.seq,
-				caption: plainCaption(captionSource, 90),
-				markdown,
-				agent: m.agent,
-			});
-		};
-		for (const line of lines) {
-			const fence = FENCE_RE.exec(line);
-			if (fence) {
-				const marker = fence[1]!;
-				if (!fenceChar) {
-					fenceChar = marker[0]!;
-					fenceLen = marker.length;
-				} else if (marker[0] === fenceChar && marker.length >= fenceLen && line.trim() === marker) {
-					fenceChar = "";
-					fenceLen = 0;
-				}
-				if (activeProgress) activeProgress.body.push(line);
-				continue;
-			}
-			if (fenceChar) {
-				if (activeProgress) activeProgress.body.push(line);
-				continue;
-			}
-			const shot = SHOT_LINE_RE.exec(line);
-			if (shot) {
-				flushProgress();
-				const path = shot[1] ?? "";
-				const key = `img:${path}`;
-				out.delete(key);
-				out.set(key, {
-					kind: "image",
-					path,
-					seq: m.seq,
-					caption: String(shot[2] ?? "").trim().slice(0, 80),
-					agent: m.agent,
-				});
-				continue;
-			}
-			const prog = PROGRESS_LINE_RE.exec(line);
-			if (prog) {
-				flushProgress();
-				activeProgress = { head: prog[1] ?? "", body: [] };
-				continue;
+/** Adds one post's frames to `out`. Images are keyed by path: a re-posted path moves to the end. */
+function collectFrames(m: BoardMessage, out: Map<string, ReelFrame>): void {
+	const lines = m.text.split(/\r?\n/);
+	let fenceChar = "";
+	let fenceLen = 0;
+	let activeProgress: { head: string; body: string[] } | null = null;
+	let mdIndex = 0;
+	let imageIndex = 0;
+	const flushProgress = (): void => {
+		if (!activeProgress) return;
+		const head = activeProgress.head.trim();
+		const body = activeProgress.body.join("\n").trim();
+		activeProgress = null;
+		if (!head && !body) return;
+		const markdown = clampMarkdown(body || head);
+		const captionSource = head || (body.split("\n").find(l => l.trim() && !FENCE_RE.test(l)) ?? body);
+		const id = `markdown:${m.seq}:${mdIndex++}`;
+		out.set(id, { id, kind: "markdown", seq: m.seq, caption: plainCaption(captionSource, 90), markdown, agent: m.agent });
+	};
+	for (const line of lines) {
+		const fence = FENCE_RE.exec(line);
+		if (fence) {
+			const marker = fence[1]!;
+			if (!fenceChar) {
+				fenceChar = marker[0]!;
+				fenceLen = marker.length;
+			} else if (marker[0] === fenceChar && marker.length >= fenceLen && line.trim() === marker) {
+				fenceChar = "";
+				fenceLen = 0;
 			}
 			if (activeProgress) activeProgress.body.push(line);
+			continue;
 		}
-		flushProgress();
+		if (fenceChar) {
+			if (activeProgress) activeProgress.body.push(line);
+			continue;
+		}
+		const shot = SHOT_LINE_RE.exec(line);
+		if (shot) {
+			flushProgress();
+			const path = shot[1] ?? "";
+			const key = `img:${path}`;
+			out.delete(key);
+			out.set(key, {
+				id: `image:${m.seq}:${imageIndex++}`,
+				kind: "image",
+				path,
+				seq: m.seq,
+				caption: String(shot[2] ?? "").trim().slice(0, 80),
+				agent: m.agent,
+			});
+			continue;
+		}
+		const prog = PROGRESS_LINE_RE.exec(line);
+		if (prog) {
+			flushProgress();
+			activeProgress = { head: prog[1] ?? "", body: [] };
+			continue;
+		}
+		if (activeProgress) activeProgress.body.push(line);
 	}
-	return [...out.values()].slice(-cap);
+	flushProgress();
+}
+
+interface PostedReel {
+	/** Messages already read. */
+	through: number;
+	/** The last LIMITS.postedFrames frames; an older one can never re-enter that window. */
+	kept: Map<string, ReelFrame>;
+	frames: readonly ReelFrame[];
+}
+
+const postedReels = new WeakMap<readonly BoardMessage[], PostedReel>();
+
+/**
+ * The latest screenshots and markdown progress updates flagged by workers or the coordinator on
+ * the board. Kept per message log, so a call parses only the posts added since the previous one;
+ * the result is the same array until a frame is added.
+ */
+export function postedFrames(messages: readonly BoardMessage[], members: readonly MemberView[]): readonly ReelFrame[] {
+	let reel = postedReels.get(messages);
+	if (!reel) postedReels.set(messages, (reel = { through: 0, kept: new Map(), frames: [] }));
+	if (reel.through === messages.length) return reel.frames;
+	const roles = new Map(members.map(m => [m.name, m.role]));
+	const briefSeqs = new Set(members.map(m => m.briefSeq));
+	const { kept } = reel;
+	let added = false;
+	while (reel.through < messages.length) {
+		const m = messages[reel.through++]!;
+		const role = roles.get(m.agent);
+		if ((role !== "worker" && role !== "coordinator") || m.control || !FRAME_HINT_RE.test(m.text) || briefSeqs.has(m.seq)) continue;
+		collectFrames(m, kept);
+		added = true;
+		for (const key of kept.keys()) {
+			if (kept.size <= LIMITS.postedFrames) break;
+			kept.delete(key);
+		}
+	}
+	if (added) reel.frames = [...kept.values()];
+	return reel.frames;
+}
+
+export function threadRow(
+	owner: string,
+	title: string,
+	byName: ReadonlyMap<string, MemberView>,
+	messages: readonly BoardMessage[],
+): ThreadRow {
+	const m = byName.get(owner);
+	const last = m?.lastPostSeq ? messages[m.lastPostSeq - 1] : undefined;
+	const named = title || m?.task || (m?.briefSeq ? messages[m.briefSeq - 1]?.text.replace(/^@\S+\s*/, "") ?? "" : "");
+	return {
+		owner,
+		state: m ? (m.failure ? "failed" : m.state) : "?",
+		title: firstLine(named, 80),
+		result: last ? firstLine(last.text.replace(/^(@[\w#-]+[\s,:]*)+/, ""), 100) : "",
+		resultSeq: last?.seq,
+	};
+}
+
+interface Unaddressed {
+	/** Whom a post can name: the result depends on it. */
+	roster: string;
+	/** Messages (from, through] are accounted for. */
+	from: number;
+	through: number;
+	items: readonly AttentionItem[];
+}
+
+const unaddressedPosts = new WeakMap<readonly BoardMessage[], Unaddressed>();
+
+/** Kept per message log like the reel: a call reads only the posts added since the previous one, unless the roster changed. */
+function unaddressed(model: SwarmReadModel, byName: ReadonlyMap<string, MemberView>): readonly AttentionItem[] {
+	const messages = model.messages();
+	const cursor = Math.max(0, model.coordinatorCursor());
+	const roster = [...byName.keys()].join("\0");
+	let u = unaddressedPosts.get(messages);
+	if (!u || u.roster !== roster || cursor < u.from) unaddressedPosts.set(messages, (u = { roster, from: cursor, through: cursor, items: [] }));
+	if (cursor > u.from) {
+		u.from = cursor;
+		u.through = Math.max(u.through, cursor);
+		u.items = u.items.filter(a => (a.seq ?? 0) > cursor);
+	}
+	const added: AttentionItem[] = [];
+	while (u.through < messages.length) {
+		const msg = messages[u.through++]!;
+		if (msg.control || msg.ring.mentions.size || byName.get(msg.agent)?.role !== "worker") continue;
+		const a = model.addressees(msg);
+		if (!a.mentions.length && !a.all && !a.channels.length) added.push({ kind: "unaddressed", member: msg.agent, seq: msg.seq, text: `#${msg.seq} result addressed to nobody` });
+	}
+	if (added.length) u.items = [...u.items, ...added];
+	return u.items;
+}
+
+/** What needs a look, from the runtime and the board alone (no narrator), without the unaddressed posts. */
+function systemAttention(model: SwarmReadModel, byName: ReadonlyMap<string, MemberView>, restored: Restored | null): AttentionItem[] {
+	const messages = model.messages();
+	const out: AttentionItem[] = [...model.attention()];
+	for (const m of byName.values()) {
+		if (m.role !== "worker" || m.killed || !m.lastPostSeq) continue;
+		if (/^\s*(?:@[\w#-]+[\s,:]*)*\[blocked\]/i.test(messages[m.lastPostSeq - 1]?.text ?? ""))
+			out.push({ kind: "blocked", member: m.name, seq: m.lastPostSeq, text: `${m.name} is blocked (#${m.lastPostSeq})` });
+	}
+	if (restored && restored.owed > 0) out.push({ kind: "owed", text: `${restored.owed} stopped members have unread posts (swarm revive)` });
+	return out;
 }
 
 const relativeMemo = new WeakMap<SwarmReadModel, SwarmView>();
@@ -332,35 +456,19 @@ export function project(model: SwarmReadModel, files = model.files(), absoluteTi
 		goalObj && typeof goalObj === "object"
 			? str((goalObj as Record<string, unknown>).title) || str((goalObj as Record<string, unknown>).line)
 			: str(goalObj) || model.title;
-	const lastPost = new Map<string, BoardMessage>();
-	for (const msg of messages) if (!msg.control) lastPost.set(msg.agent, msg);
 
 	const byName = new Map(members.map(m => [m.name, m]));
-	const rowFor = (owner: string, title: string): ThreadRow => {
-		const m = byName.get(owner);
-		const lp = lastPost.get(owner);
-		const brief = m?.briefSeq ? messages[m.briefSeq - 1]?.text.replace(/^@\S+\s*/, "") ?? "" : "";
-		return {
-			owner,
-			state: m ? (m.failure ? "failed" : m.state) : "?",
-			title: firstLine(title || m?.task || brief, 80),
-			result: lp ? firstLine(lp.text.replace(/^(@[\w#-]+[\s,:]*)+/, ""), 100) : "",
-			resultSeq: lp?.seq,
-		};
-	};
+	const rowFor = (owner: string, title: string): ThreadRow => threadRow(owner, title, byName, messages);
 	const threads: Thread[] = [];
-	const asRecord = (v: unknown): Record<string, unknown> | undefined =>
-		v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-	const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 	if (Array.isArray(view.threads)) {
 		// view.json: threads list workstream ids; workstreams carry owners, title, note.
 		const ws = new Map<string, Record<string, unknown>>();
 		for (const w of list(view.workstreams)) {
-			const r = asRecord(w);
+			const r = record(w);
 			if (r && typeof r.id === "string") ws.set(r.id, r);
 		}
 		for (const t of list(view.threads).slice(0, 20)) {
-			const tr = asRecord(t);
+			const tr = record(t);
 			if (!tr) continue;
 			const rows: ThreadRow[] = [];
 			for (const id of list(tr.workstreams).slice(0, 40)) {
@@ -372,9 +480,9 @@ export function project(model: SwarmReadModel, files = model.files(), absoluteTi
 		}
 	} else if (Array.isArray(plan.threads)) {
 		// plan.json (swarm_pane): threads list member names; tasks maps a name to its piece.
-		const tasks = asRecord(plan.tasks) ?? {};
+		const tasks = record(plan.tasks) ?? {};
 		for (const t of list(plan.threads).slice(0, 20)) {
-			const tr = asRecord(t);
+			const tr = record(t);
 			if (!tr) continue;
 			const rows: ThreadRow[] = [];
 			for (const name of list(tr.tasks).slice(0, 40)) if (typeof name === "string") rows.push(rowFor(name, str(tasks[name])));
@@ -385,29 +493,15 @@ export function project(model: SwarmReadModel, files = model.files(), absoluteTi
 		const rows = members.filter(m => m.role === "worker" && !m.killed).map(m => rowFor(m.name, ""));
 		if (rows.length) threads.push({ title: "Work", rows });
 	}
-	const attention: AttentionItem[] = [...model.attention()];
-	for (const m of members) {
-		if (m.role !== "worker" || m.killed) continue;
-		const lp = lastPost.get(m.name);
-		if (lp && /^\s*(?:@[\w#-]+[\s,:]*)*\[blocked\]/i.test(lp.text)) attention.push({ kind: "blocked", member: m.name, seq: lp.seq, text: `${m.name} is blocked (#${lp.seq})` });
-	}
-	const cursor = model.coordinatorCursor();
-	for (const msg of messages) {
-		if (msg.seq <= cursor || msg.control) continue;
-		const author = byName.get(msg.agent);
-		if (!author || author.role !== "worker") continue;
-		const a = model.addressees(msg);
-		if (!a.mentions.length && !a.all && !a.channels.length) attention.push({ kind: "unaddressed", member: msg.agent, seq: msg.seq, text: `#${msg.seq} result addressed to nobody` });
-	}
 	const restored = model.restored();
-	if (restored && restored.owed > 0) attention.push({ kind: "owed", text: `${restored.owed} stopped members have unread posts (swarm revive)` });
-	const narratorAttention = Array.isArray(view.attention) ? (view.attention as unknown[]) : [];
-	for (const a of narratorAttention.slice(0, 20)) {
-		if (!a || typeof a !== "object") continue;
-		const ar = a as Record<string, unknown>;
-		attention.push({ kind: str(ar.kind) || "note", severity: str(ar.severity), text: str(ar.title) || str(ar.text) || "(attention)" });
+	const system = systemAttention(model, byName, restored);
+	const loose = unaddressed(model, byName);
+	const attention = [...system, ...loose];
+	for (const a of list(view.attention).slice(0, 20)) {
+		const ar = record(a);
+		if (ar) attention.push({ kind: str(ar.kind) || "note", severity: str(ar.severity), text: str(ar.title) || str(ar.text) || "(attention)" });
 	}
-	const viewReel = normalizeReelFrames((view.reel as { frames?: unknown } | undefined)?.frames);
+	const viewReel = normalizeReelFrames(record(view.reel)?.frames);
 	const reel: SwarmView["reel"] = viewReel.length ? viewReel : postedFrames(messages, members);
 	const outcome = model.outcome();
 	let stateLine: string;
@@ -416,7 +510,7 @@ export function project(model: SwarmReadModel, files = model.files(), absoluteTi
 	else if (restored) stateLine = `restored: ${restored.stopped} stopped, ${restored.owed} owed`;
 	else stateLine = model.completion(absoluteTime);
 	const empty = members.every(m => m.role === "coordinator") && messages.length === 0;
-	const projected = { key, counts, goal: goal || "(no goal yet)", threads, attention, reel, stateLine, empty };
+	const projected = { key, counts, goal: goal || "(no goal yet)", threads, attention, systemAttention: system, unaddressed: loose, reel, stateLine, empty };
 	memo.set(model, projected);
 	return projected;
 }

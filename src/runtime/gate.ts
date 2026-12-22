@@ -2,7 +2,6 @@
 // SW-03). Completion is derived from the board each time; nothing is stored separately.
 
 import { channelMentions, mentionsOf } from "../board/channels.ts";
-import type { BoardMessage } from "../board/types.ts";
 import { TIMING } from "../env.ts";
 import { type Delivery, type Member, nextDeliveryId, type ReminderKey } from "./member.ts";
 import { applyCoordinatorSwitch } from "./models.ts";
@@ -81,11 +80,11 @@ export interface DoneMarker {
 
 /** The latest coordinator post starting with `[done]` that mentions nobody. */
 export function doneMarker(rt: SwarmRuntime): DoneMarker | undefined {
+	const done = rt.board.donePosts();
+	if (!done.length) return undefined;
 	const names = [...rt.members.keys()];
-	for (let i = rt.board.messages.length - 1; i >= 0; i--) {
-		const msg = rt.board.messages[i] as BoardMessage;
-		if (msg.agent !== "coordinator" || msg.control) continue;
-		if (!msg.text.trimStart().startsWith("[done]")) continue;
+	for (let i = done.length - 1; i >= 0; i--) {
+		const msg = rt.board.messages[done[i]! - 1]!;
 		if (mentionsNobody(msg.text, names)) return { seq: msg.seq, abandoned: msg.finish?.abandon === true };
 	}
 	return undefined;

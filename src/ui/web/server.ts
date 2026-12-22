@@ -1,31 +1,48 @@
 // The opt-in, read-only web board: loopback listener, with Host and Origin checks for
 // direct access, SSH port forwarding, and a Tailscale Serve HTTPS reverse proxy.
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { LIMITS } from "../../env.ts";
+import { extname } from "node:path";
+import type { BoardMessage } from "../../board/types.ts";
+import { LIMITS, TIMING } from "../../env.ts";
 import type { SwarmReadModel } from "../model.ts";
 import { canonicalRoots, safeRead } from "../view-files.ts";
-import { SnapshotBuilder } from "./snapshot.ts";
+import { type Asset, loadAssets } from "./assets.ts";
+import { EventStreams } from "./events.ts";
+import { messageView, parsePageRequest, rawLine, seqPage } from "./pages.ts";
+import { WebState } from "./state.ts";
 
-const ASSETS: Record<string, [string, string]> = {
-	"/": ["index.html", "text/html; charset=utf-8"],
-	"/preload.js": ["preload.js", "application/javascript; charset=utf-8"],
-	"/omp-bridge.js": ["omp-bridge.js", "application/javascript; charset=utf-8"],
-	"/omp-bridge.css": ["omp-bridge.css", "text/css; charset=utf-8"],
-	"/app.js": ["vendor/app.js", "application/javascript; charset=utf-8"],
-	"/hive.js": ["vendor/hive.js", "application/javascript; charset=utf-8"],
-	"/styles.css": ["vendor/styles.css", "text/css; charset=utf-8"],
-	"/hive.css": ["vendor/hive.css", "text/css; charset=utf-8"],
-	"/narrator_bootstrap.js": ["vendor/narrator_bootstrap.js", "text/plain; charset=utf-8"],
-};
+const HTML = "text/html; charset=utf-8";
+const TEXT = "text/plain; charset=utf-8";
+const FRAME_TYPES: Readonly<Record<string, string>> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
 
-const FRAME_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
-
-const HTML_CSP =
-	"frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'self'; img-src 'self' blob: data:";
-
-const REFUSED = "request refused";
+const NO_FRAMING = "frame-ancestors 'none'";
+/** Trusted Types with no policy: the browser itself refuses to turn a string into markup or script. */
+const BOARD_CSP = [
+	"default-src 'none'",
+	"script-src 'self'",
+	"style-src 'self'",
+	"img-src 'self' data: blob:",
+	"connect-src 'self'",
+	"frame-src 'self'",
+	"base-uri 'none'",
+	"form-action 'none'",
+	"object-src 'none'",
+	NO_FRAMING,
+	"require-trusted-types-for 'script'",
+	"trusted-types 'none'",
+].join("; ");
+const NARRATOR_CSP = [
+	"sandbox allow-scripts",
+	"default-src 'none'",
+	"script-src 'unsafe-inline'",
+	"style-src 'unsafe-inline'",
+	"img-src data: blob:",
+	"base-uri 'none'",
+	"form-action 'none'",
+	"frame-ancestors 'self'",
+].join("; ");
+/** The script that gives the narrator's page its `window.narrator`; inlined ahead of view.html. */
+const NARRATOR_BRIDGE = "/narrator-frame.js";
 
 // DNS labels only, with an optional valid TCP port. Bound the full DNS name as well.
 const MAGIC_DNS = /^((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net)(?::([1-9][0-9]{0,4}))?$/i;
@@ -58,6 +75,35 @@ function matchesOrigin(origin: string, scheme: Scheme, host: string): boolean {
 	return !hasPort && value === `${expected}${suffix}`;
 }
 
+function headersFor(type: string, csp = NO_FRAMING): Headers {
+	return new Headers({
+		"Content-Type": type,
+		"Cache-Control": "no-store",
+		"Content-Security-Policy": csp,
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy": "no-referrer",
+		"Cross-Origin-Resource-Policy": "same-origin",
+	});
+}
+
+function refuse(status: number): Response {
+	const headers = headersFor(TEXT);
+	if (status === 405) headers.set("Allow", "GET");
+	return new Response("request refused", { status, headers });
+}
+
+function json(body: string): Response {
+	return new Response(body, { headers: headersFor("application/json; charset=utf-8") });
+}
+
+/** Cached but revalidated on every use, so an upgraded plugin never runs a stale script. */
+function serveAsset(req: Request, asset: Asset, csp: string): Response {
+	const headers = headersFor(asset.type, csp);
+	headers.set("Cache-Control", "no-cache");
+	headers.set("ETag", asset.etag);
+	return req.headers.get("if-none-match") === asset.etag ? new Response(null, { status: 304, headers }) : new Response(asset.body, { headers });
+}
+
 export interface WebBoardOptions {
 	webDir: string;
 	swarmDir: string;
@@ -66,18 +112,24 @@ export interface WebBoardOptions {
 
 export class WebBoard {
 	readonly #model: SwarmReadModel;
-	readonly #assets = new Map<string, { body: Uint8Array<ArrayBuffer>; type: string }>();
+	readonly #assets: ReadonlyMap<string, Asset>;
+	readonly #narratorHead: string;
 	readonly #roots: string[];
-	readonly #snap: SnapshotBuilder;
-	#server: ReturnType<typeof Bun.serve> | undefined;
+	readonly #state: WebState;
+	readonly #events: EventStreams;
+	#server: Bun.Server<undefined> | undefined;
 
 	constructor(model: SwarmReadModel, opts: WebBoardOptions) {
 		this.#model = model;
-		for (const [route, [file, type]] of Object.entries(ASSETS)) {
-			this.#assets.set(route, { body: new Uint8Array(readFileSync(join(opts.webDir, file))), type });
-		}
+		this.#assets = loadAssets(opts.webDir);
+		const bridge = this.#assets.get(NARRATOR_BRIDGE);
+		if (!bridge) throw new Error(`${NARRATOR_BRIDGE.slice(1)} not found in ${opts.webDir}`);
+		const script = new TextDecoder().decode(bridge.body);
+		if (/<\/script|<!--/i.test(script)) throw new Error(`${NARRATOR_BRIDGE.slice(1)} contains "</script" or "<!--" and cannot be inlined`);
+		this.#narratorHead = `<!doctype html><meta charset="utf-8"><script>${script}</script>\n`;
 		this.#roots = canonicalRoots([opts.swarmDir, ...opts.extraRoots]);
-		this.#snap = new SnapshotBuilder(model, this.#roots);
+		this.#state = new WebState(model, this.#roots);
+		this.#events = new EventStreams(model, this.#state);
 	}
 
 	get running(): boolean {
@@ -89,11 +141,18 @@ export class WebBoard {
 	}
 
 	start(port = 0): number {
-		this.#server ??= Bun.serve({ hostname: "127.0.0.1", port, fetch: req => this.#handle(req) });
+		this.#server ??= Bun.serve({
+			hostname: "127.0.0.1",
+			port,
+			development: false,
+			fetch: (req, server) => this.#handle(req, server),
+			error: () => refuse(500),
+		});
 		return this.#server.port!; // An IP listener always has a bound port.
 	}
 
 	stop(): void {
+		this.#events.close();
 		this.#server?.stop(true);
 		this.#server = undefined;
 	}
@@ -103,102 +162,115 @@ export class WebBoard {
 		return port === undefined ? undefined : `http://127.0.0.1:${port}/`;
 	}
 
-	#headers(type: string, api: boolean): Headers {
-		const h = new Headers({
-			"Content-Type": type,
-			"X-Content-Type-Options": "nosniff",
-			"Referrer-Policy": "no-referrer",
-			"Cross-Origin-Resource-Policy": "same-origin",
-		});
-		if (api) h.set("Cache-Control", "no-store");
-		if (type.startsWith("text/html")) h.set("Content-Security-Policy", HTML_CSP);
-		return h;
-	}
-
-	#refuse(status: number): Response {
-		const headers = this.#headers("text/plain; charset=utf-8", true);
-		if (status === 405) headers.set("Allow", "GET");
-		return new Response(REFUSED, { status, headers });
-	}
-
-	#json(body: unknown): Response {
-		return new Response(JSON.stringify(body), { headers: this.#headers("application/json; charset=utf-8", true) });
-	}
-
-	#handle(req: Request): Response {
-		if (req.method !== "GET") return this.#refuse(405);
+	#handle(req: Request, server: Bun.Server<undefined>): Response {
+		if (req.method !== "GET") return refuse(405);
 		// Tailscale's proxy sets this header for public Funnel traffic, not tailnet Serve.
-		if (req.headers.has("tailscale-funnel-request")) return this.#refuse(403);
+		if (req.headers.has("tailscale-funnel-request")) return refuse(403);
 		const authority = req.headers.get("host") ?? "";
 		const port = this.port;
 		let scheme: Scheme = req.headers.get("x-forwarded-proto")?.toLowerCase() === "https" ? "https" : "http";
 		if (port === undefined || !isLoopbackAuthority(authority, port, scheme)) {
-			if (!isMagicDns(authority)) return this.#refuse(421);
+			if (!isMagicDns(authority)) return refuse(421);
 			scheme = "https";
 		}
 		const origin = req.headers.get("origin");
-		if (origin !== null && !matchesOrigin(origin, scheme, authority)) return this.#refuse(403);
+		if (origin !== null && !matchesOrigin(origin, scheme, authority)) return refuse(403);
 		const url = new URL(req.url);
-		const path = url.pathname;
-		const asset = this.#assets.get(path);
-		if (asset) return new Response(asset.body, { headers: this.#headers(asset.type, false) });
-		if (!path.startsWith("/api/")) return this.#refuse(404);
-		switch (path) {
-			case "/api/swarm":
-				return this.#swarm(url);
-			case "/api/frame":
-				return this.#frame(url);
+		const asset = this.#assets.get(url.pathname);
+		if (asset) return serveAsset(req, asset, url.pathname === "/" ? BOARD_CSP : NO_FRAMING);
+		const params = url.searchParams;
+		switch (url.pathname) {
+			case "/narrator-page":
+				return this.#narratorPage();
+			case "/api/events": {
+				const stream = this.#events.open();
+				if (!stream) return refuse(503);
+				server.timeout(req, (4 * TIMING.webHeartbeatMs) / 1000); // The default closes a quiet stream after 10 s.
+				return new Response(stream, { headers: headersFor("text/event-stream; charset=utf-8") });
+			}
+			case "/api/state":
+			case "/api/graph": {
+				const since = params.get("since");
+				if (since !== null && !/^\d{1,15}$/.test(since)) return refuse(400);
+				this.#state.sync();
+				const rev = since === null ? undefined : Number(since);
+				return json(url.pathname === "/api/state" ? this.#state.stateJson(rev) : this.#state.graphJson(rev));
+			}
+			case "/api/overview":
+				this.#state.sync();
+				return json(this.#state.overviewJson());
+			case "/api/reel":
+				this.#state.sync();
+				return json(this.#state.reelJson());
+			case "/api/messages":
+				return this.#page(params, "items", m => messageView(this.#model, m));
+			case "/api/raw":
+				return this.#raw(params);
 			case "/api/transcript":
-				return this.#transcript(url);
+				return this.#transcript(params);
+			case "/api/frame": {
+				this.#state.sync();
+				const path = params.get("path") ?? "";
+				return this.#file(path, this.#state.frames, LIMITS.frameBytes, FRAME_TYPES[extname(path).toLowerCase()]);
+			}
 			case "/api/file":
-				return this.#file(url);
+				this.#state.sync();
+				return this.#file(params.get("path") ?? "", this.#state.files, LIMITS.webFileBytes, TEXT);
 			default:
-				return this.#refuse(404);
+				return refuse(404);
 		}
 	}
 
-	#swarm(url: URL): Response {
-		const sid = this.#model.sid;
-		const conv = url.searchParams.get("conversationId");
-		if (conv && conv !== sid) return this.#json({ conversationId: conv, swarm: null, member: null });
-		const etag = this.#snap.etag();
-		if (url.searchParams.get("etag") === etag) return this.#json({ conversationId: sid, swarm: sid, member: "coordinator", unchanged: true, etag });
-		return this.#json(this.#snap.build().body);
+	/** The narrator's own page, in an origin of its own: the policy sandboxes it even when opened directly. */
+	#narratorPage(): Response {
+		this.#state.sync();
+		const html = this.#state.narratorHtml;
+		return html === undefined ? refuse(404) : new Response(this.#narratorHead + html, { headers: headersFor(HTML, NARRATOR_CSP) });
 	}
 
-	#frame(url: URL): Response {
-		const target = url.searchParams.get("path") ?? "";
-		const snap = this.#snap.build();
-		if (!snap.frames.has(target)) return this.#refuse(404);
-		const ext = (target.match(/\.[a-z]+$/i)?.[0] ?? "").toLowerCase();
-		const type = FRAME_TYPES[ext];
-		if (!type) return this.#refuse(404);
-		const r = safeRead(target, this.#roots, LIMITS.frameBytes);
-		if (!r.ok) return this.#refuse(404);
-		const h = this.#headers(type, true);
-		return new Response(new Uint8Array(r.buf), { headers: h });
+	#page(params: URLSearchParams, key: "items" | "lines", view: (m: BoardMessage) => unknown): Response {
+		const request = parsePageRequest(params);
+		if (!request) return refuse(400);
+		const { posts, ...bounds } = seqPage(this.#model.messages(), request);
+		return json(JSON.stringify({ epoch: this.#state.epoch, head: this.#model.head, ...bounds, [key]: posts.map(view) }));
 	}
 
-	#transcript(url: URL): Response {
-		const name = url.searchParams.get("member") ?? "";
-		const src = this.#model.members().some(m => m.name === name) ? this.#model.transcript(name) : undefined;
-		if (!src) return this.#refuse(404);
-		const limit = Number(url.searchParams.get("limit") ?? "200");
-		const page = src.page({
-			before: url.searchParams.get("before") ?? undefined,
-			after: url.searchParams.get("after") ?? undefined,
-			limit: Number.isFinite(limit) ? limit : 200,
-		});
+	#raw(params: URLSearchParams): Response {
+		const epoch = this.#state.epoch;
+		switch (params.get("kind")) {
+			case "board":
+				return this.#page(params, "lines", rawLine);
+			case "members":
+				return json(JSON.stringify({ epoch, text: this.#model.rawRoster() }));
+			case "view": {
+				const files = this.#model.files();
+				return json(JSON.stringify({ epoch, text: files.viewRaw, error: files.viewError, view: files.view }));
+			}
+			default:
+				return refuse(400);
+		}
+	}
+
+	#transcript(params: URLSearchParams): Response {
+		const name = params.get("member") ?? "";
+		const limit = params.get("limit") ?? String(LIMITS.transcriptPage);
+		if (!/^\d{1,15}$/.test(limit)) return refuse(400);
 		const m = this.#model.members().find(x => x.name === name);
-		return this.#json({ member: name, model: m?.model ?? "", effort: m?.effort ?? "", state: m?.state ?? "", role: m?.role ?? "", ...page });
+		const source = m && this.#model.transcript(name);
+		if (!source) return refuse(404);
+		const { epoch: transcriptEpoch, ...page } = source.page({
+			before: params.get("before") ?? undefined,
+			after: params.get("after") ?? undefined,
+			limit: Number(limit),
+		});
+		const { model, effort, state, role } = m;
+		return json(JSON.stringify({ epoch: this.#state.epoch, member: name, model, effort, state, role, transcriptEpoch, ...page }));
 	}
 
-	#file(url: URL): Response {
-		const target = url.searchParams.get("path") ?? "";
-		const snap = this.#snap.build();
-		if (!Object.hasOwn(snap.allowedFiles, target)) return this.#refuse(404);
-		const r = safeRead(target, this.#roots, LIMITS.webFileBytes);
-		if (!r.ok) return this.#refuse(404);
-		return new Response(new Uint8Array(r.buf), { headers: this.#headers("text/plain; charset=utf-8", true) });
+	#file(path: string, allowed: ReadonlySet<string>, maxBytes: number, type: string | undefined): Response {
+		if (!type || !allowed.has(path)) return refuse(404);
+		const r = safeRead(path, this.#roots, maxBytes);
+		if (!r.ok) return refuse(r.reason === "too_large" ? 413 : 404);
+		return new Response(new Uint8Array(r.buf), { headers: headersFor(type) });
 	}
 }

@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { Board, type BoardMember } from "../../src/board/board.ts";
 import { channelRegistry, currentChannels, memberView } from "../../src/board/channels.ts";
 import type { BoardRecord, Role } from "../../src/board/types.ts";
-import { genBoard } from "../helpers/gen-board.ts";
+import { genBoard, rng } from "../helpers/gen-board.ts";
 
 function mkBoard(members: { name: string; role: Role; set?: string[] | null }[]) {
 	const list: BoardMember[] = members.map(m => ({ name: m.name, role: m.role, addedSeq: 0, killedSeq: undefined }));
@@ -74,6 +74,58 @@ describe("unread questions", () => {
 		expect(board.gateUnread(0).map(m => m.seq)).toEqual([1, 3]);
 		expect(board.uiUnread("coordinator", "coordinator", 0)).toBe(3);
 		expect(board.uiUnread("w", "worker", 0)).toBe(3);
+	});
+});
+
+describe("indexes behind the unread questions", () => {
+	test("equal a scan of the whole log at every post, as cursors advance and sparse receipts come and go", () => {
+		for (let seed = 1; seed <= 60; seed++) {
+			const g = genBoard(seed, 40);
+			const r = rng(seed + 1000);
+			const list: BoardMember[] = g.members.map(m => ({ name: m.name, role: m.role, addedSeq: 0, killedSeq: undefined }));
+			const board = new Board({ boardMembers: () => list });
+			for (const m of g.members) board.seedStoredSet(m.name, m.stored);
+			const cursors = new Map(g.members.map(m => [m.name, 0]));
+			for (const record of g.records) {
+				board.append(record);
+				for (const m of list) {
+					// Mostly forward, sometimes past the last count, rarely back to the start.
+					if (r() < 0.3) cursors.set(m.name, r() < 0.1 ? 0 : Math.min(board.head, (cursors.get(m.name) ?? 0) + Math.floor(r() * 8)));
+					if (r() < 0.3) continue;
+					const floor = cursors.get(m.name) ?? 0;
+					const receipts = r() < 0.5 ? undefined : new Set(Array.from({ length: 4 }, () => 1 + Math.floor(r() * board.head)));
+					const after = board.messages.filter(x => x.seq > floor && !x.control && !receipts?.has(x.seq));
+					const visible = after.filter(x => board.visibleTo(m.name, m.role, x));
+					expect(board.uiUnread(m.name, m.role, floor, receipts)).toBe(visible.length);
+					for (const mode of ["mentions", "anything"] as const) {
+						const rings = after.filter(x => (mode === "mentions" ? x.ring.mentions : x.ring.sees).has(m.name));
+						expect(board.wakePending(m.name, mode, floor, receipts)).toEqual(rings);
+						expect(board.wakePending(m.name, mode, floor, receipts, 1)).toEqual(rings.slice(0, 1));
+						expect(board.wakePendingCount(m.name, mode, floor, receipts)).toBe(rings.length);
+					}
+					if (m.name === "coordinator") expect(board.gateUnread(floor, receipts)).toEqual(visible.filter(x => x.agent !== "coordinator"));
+				}
+			}
+			const loaded = new Board({ boardMembers: () => list });
+			for (const m of g.members) loaded.seedStoredSet(m.name, m.stored);
+			loaded.load(g.records);
+			const done = g.records.filter(x => x.agent === "coordinator" && !x.control && x.text.startsWith("[done]")).map(x => x.seq);
+			expect([board.donePosts(), loaded.donePosts()]).toEqual([done, done]);
+			for (const m of list) {
+				expect(loaded.wakePending(m.name, "mentions", 0)).toEqual(board.wakePending(m.name, "mentions", 0));
+				expect(loaded.uiUnread(m.name, m.role, 0)).toBe(board.uiUnread(m.name, m.role, 0));
+			}
+		}
+	});
+
+	test("a name reserved again with another channel set does not inherit the earlier count", () => {
+		const { board, post } = mkBoard([{ name: "coordinator", role: "coordinator" }, { name: "w", role: "worker", set: ["p"] }]);
+		post("coordinator", "c", { control: { op: "create", channel: "p" } });
+		post("coordinator", "in p", { channel: "p" });
+		post("coordinator", "in main");
+		expect(board.uiUnread("w", "worker", 0)).toBe(2);
+		board.seedStoredSet("w", null);
+		expect(board.uiUnread("w", "worker", 0)).toBe(1);
 	});
 });
 

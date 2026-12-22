@@ -664,10 +664,14 @@ test("widget URL changes independently of the model; wake and web notice keep li
 		const w = status();
 		expect(status()).toBe(w);
 		expect(w.props().role).toBe("omp.swarm.widget");
-		link.set(url);
+		link.set({ local: url });
+		expect(json(describeNode(status()))).toContain(url);
+		const tailnet = "https://box.tail1.ts.net:40593/";
+		link.set({ local: url, tailnet });
 		const running = describeNode(status());
 		expect(status()).toBe(w);
 		expect(json(running)).toContain(url);
+		expect(json(running)).toContain(tailnet);
 		link.set(undefined);
 		expect(json(describeNode(status()))).not.toContain(url);
 		assertTree(running);

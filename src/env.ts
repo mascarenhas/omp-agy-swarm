@@ -61,6 +61,11 @@ export const LIMITS = {
 	viewFileBytes: 64 * 1024,
 	frameBytes: 8 * 1024 * 1024,
 	webFileBytes: 512 * 1024,
+	webPage: { limit: 100, maxLimit: 200 },
+	webSearchChars: 200,
+	webStreams: 32,
+	/** Of the posts a member owes a read, or that addressed nobody, how many are listed by number. */
+	listedSeqs: 50,
 	postedFrames: 24,
 	progressFrameChars: 2000,
 	allowedFiles: 64,
@@ -90,6 +95,11 @@ export const TIMING = {
 	metricsDebounceMs: 2_000,
 	uiFilePollMs: 2_000,
 	uiRenderCoalesceMs: 100,
+	/** Shortest gap between two change events on the web board's event stream. */
+	webTickMs: 250,
+	webHeartbeatMs: 15_000,
+	/** Longest wait for one tailscale command, or for `tailscale serve` to come up. */
+	tailscaleMs: 3_000,
 	steerAckMs: 5_000,
 } as const;
 
@@ -116,6 +126,8 @@ export interface SwarmEnv {
 	ui: boolean;
 	uiPort: number;
 	uiRoots: string[];
+	/** Whether a running web board is also shared on the tailnet, when Tailscale is up. */
+	uiTailscale: boolean;
 	maxWorkers: number;
 	workerTools: string[] | undefined;
 	gateMaxRefusals: number;
@@ -153,6 +165,7 @@ export function readEnv(env: Record<string, string | undefined> = process.env): 
 		ui: env.OMP_SWARM_UI === "1",
 		uiPort: int(env.OMP_SWARM_UI_PORT, 0, 0, 65535),
 		uiRoots: roots,
+		uiTailscale: env.OMP_SWARM_UI_TAILSCALE !== "0",
 		maxWorkers: int(env.OMP_SWARM_MAX_WORKERS, 24, 1, 256),
 		workerTools:
 			tools === undefined

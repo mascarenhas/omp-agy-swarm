@@ -6,8 +6,14 @@ import { countMembers, type SwarmReadModel } from "../model.ts";
 import { fit, sanitizeLine, width } from "../sanitize.ts";
 import { col, node, span, text } from "./native.ts";
 
-export type WidgetLink = Signal<string | undefined>;
-export const createWidgetLink = signal<string | undefined>;
+export interface WebLinks {
+	local: string;
+	/** The same board on the tailnet, while it is shared there. */
+	tailnet?: string;
+}
+
+export type WidgetLink = Signal<WebLinks | undefined>;
+export const createWidgetLink = signal<WebLinks | undefined>;
 
 function widgetDetail(model: SwarmReadModel, budget?: number, native = false): string {
 	if (model.stalled()) return "stalled — waiting for you · /swarm";
@@ -32,13 +38,18 @@ function widgetDetail(model: SwarmReadModel, budget?: number, native = false): s
 	return title ? `${title} · ${state}` : state;
 }
 
-export function widgetLine(model: SwarmReadModel, webUrl?: string, columns?: number): string {
+export function widgetLine(model: SwarmReadModel, webUrl?: string, columns?: number, tailnetUrl?: string): string {
 	if (webUrl === undefined) {
 		const line = `swarm · ${widgetDetail(model)}`;
 		return columns === undefined ? line : fit(line, columns);
 	}
 	webUrl = sanitizeLine(webUrl);
-	const label = `swarm · ${webUrl}`;
+	let label = `swarm · ${webUrl}`;
+	if (tailnetUrl) {
+		// Only where the whole address fits beside the counts, which are what this line is for.
+		const both = `${label} · ${sanitizeLine(tailnetUrl)}`;
+		if (columns === undefined || width(both) + 3 + width(widgetDetail(model, 0)) <= columns) label = both;
+	}
 	if (columns === undefined) return `${label} · ${widgetDetail(model)}`;
 	const room = columns - width(label);
 	if (room < 0) return fit(webUrl, columns); // Drop the label before cutting the address.
@@ -50,7 +61,7 @@ export function widgetLine(model: SwarmReadModel, webUrl?: string, columns?: num
 export function widgetComponent(
 	model: SwarmReadModel,
 	_ui: ExtensionUiHost,
-	webUrl: () => string | undefined,
+	links: () => WebLinks | undefined,
 ): UiNode {
 	let timer: Timer | undefined;
 	const revision = signal(0);
@@ -65,10 +76,10 @@ export function widgetComponent(
 	const widget = col("swarm-status", () => nativeRendering()
 		? text("widget", () => {
 			revision();
-			const link = sanitizeLine(webUrl());
-			return [span("Swarm", "strong"), ...(link ? [span(` · ${link}`, "mono")] : []), span(` · ${widgetDetail(model, undefined, true)}`, "muted")];
+			const urls = [links()?.local, links()?.tailnet].filter(url => url !== undefined);
+			return [span("Swarm", "strong"), ...urls.map(url => span(` · ${sanitizeLine(url)}`, "mono")), span(` · ${widgetDetail(model, undefined, true)}`, "muted")];
 		}, undefined, "omp.swarm.widget")
-		: node("canvas", "widget", { paint: width => { revision(); return [widgetLine(model, webUrl(), width)]; } }));
+		: node("canvas", "widget", { paint: width => { revision(); return [widgetLine(model, links()?.local, width, links()?.tailnet)]; } }));
 	let disposed = false;
 	const dispose = () => {
 		if (disposed) return;
