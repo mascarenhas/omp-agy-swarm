@@ -14,7 +14,7 @@ import { mainToolDefinitions } from "../../src/tools/main-tools.ts";
 import { makeMemberTools } from "../../src/tools/member-tools.ts";
 import { callLine } from "../../src/tools/render.ts";
 import { buildSchemas } from "../../src/tools/schemas.ts";
-import { legacyAdd, paddedAdd, paddedRead, paddedWait } from "../fixtures/zero-filled.ts";
+import { legacyAdd, paddedAdd, paddedRead } from "../fixtures/zero-filled.ts";
 import { Harness } from "../helpers/harness.ts";
 
 const schemas = buildSchemas(zod);
@@ -57,7 +57,7 @@ const cases: [string, Tool, Record<string, unknown>, Record<string, unknown>][] 
 	["channel", "swarm", { ...swarmEmpty, action: "channel", op: "create", channel: "build" }, { action: "channel", op: "create", channel: "build" }],
 	["title", "swarm", { ...swarmEmpty, action: "title", title: "Build" }, { action: "title", title: "Build" }],
 	["finish", "swarm", { ...swarmEmpty, action: "finish", summary: "finished" }, { action: "finish", summary: "finished" }],
-	["swarm_wait", "swarm_wait", paddedWait, {}],
+	["wake mode", "swarm", { ...swarmEmpty, action: "channel", op: "subscribe", wake_mode: "anything" }, { action: "channel", op: "subscribe", wake_mode: "anything" }],
 ];
 
 test.each(cases)("%s pads the same arguments as omission", (_label, tool, padded, minimal) => {
@@ -86,16 +86,14 @@ test("the padded add starts one worker at inherited effort", async () => {
 
 test("false, zero cursor, and nonempty values are still explicit choices", () => {
 	const read = { since: 0, limit: 50, status: false, channel: "*" };
-	const wait = { since: 0, mentions_only: false, timeout_seconds: 1 };
 	const add = { action: "add", effort: "off", workspace: "branch", role: "monitor", n: 2, channels: ["main"], tasks: ["build"] };
 	expect(validate("read_board", read)).toEqual(read);
-	expect(validate("swarm_wait", wait)).toEqual(wait);
 	expect(validate("swarm", add)).toEqual(add);
 	expect(validate("swarm", { action: "model", model: "mock/coord:off" })).toEqual({ action: "model", model: "mock/coord:off" });
 	expect(validate("swarm", { action: "add", role: null, workspace: null, effort: null, op: null, tasks: null, channels: null })).toEqual({ action: "add" });
 	expect(() => validate("swarm", { action: "" })).toThrow();
 	expect(() => validate("post_message", { text: null })).toThrow();
-	expect(() => validate("swarm_wait", { timeout_seconds: -1 })).toThrow();
+	expect(() => validate("swarm", { action: "channel", op: "subscribe", wake_mode: "all" })).toThrow();
 	expect(() => validate("swarm", { action: "add", effort: "bogus" })).toThrow();
 });
 
@@ -106,7 +104,7 @@ test("Codex can pad optional enums without selecting an operation or effort", ()
 	if (normal?.type !== "function") throw new Error("swarm is not a Codex function tool");
 	expect(normal.parameters.required).toEqual(["action"]);
 	const properties = normal.parameters.properties as Record<string, { enum?: string[] }>;
-	for (const name of ["effort", "workspace", "role", "op"]) expect(properties[name]?.enum?.[0]).toBe("omit");
+	for (const name of ["effort", "workspace", "role", "op", "wake_mode"]) expect(properties[name]?.enum?.[0]).toBe("omit");
 	expect(properties.effort?.enum).toContain("off");
 	// Exercise explicit strictification without depending on the host's PI_NO_STRICT setting.
 	const strict = adaptSchemaForStrict(normal.parameters, true);
@@ -125,6 +123,7 @@ const enums = {
 	workspace: ["omit", "inherit", "share", "branch"],
 	role: ["omit", "worker", "narrator", "monitor"],
 	op: ["omit", "create", "list", "subscribe", "unsubscribe", "archive"],
+	wake_mode: ["omit", "mentions", "anything"],
 };
 
 const fields: Record<Tool, Record<string, string>> = {
@@ -133,11 +132,10 @@ const fields: Record<Tool, Record<string, string>> = {
 		tasks: "array", n: "integer", fork: "string", workspace: "string", channels: "array", role: "string", autobio: "boolean",
 		budget_tokens: "integer", focus: "string", kill: "boolean",
 		discard_ignored: "boolean", keep_workspace: "boolean", summary: "string", abandon: "boolean", title: "string",
-		op: "string", channel: "string", topic: "string", query: "string", provider: "string", limit: "integer",
+		op: "string", channel: "string", wake_mode: "string", topic: "string", query: "string", provider: "string", limit: "integer",
 	},
 	post_message: { text: "string", channel: "string" },
 	read_board: { since: "integer", limit: "integer", channel: "string", status: "boolean" },
-	swarm_wait: { since: "integer", mentions_only: "boolean", timeout_seconds: "integer" },
 };
 
 test("main and member schemas survive Google, Cursor and Antigravity CLI conversion", async () => {
@@ -186,8 +184,6 @@ test("main and member schemas survive Google, Cursor and Antigravity CLI convers
 				["post_message", { text: "padding probe", channel: null }],
 				["read_board", paddedRead],
 				["read_board", { since: null, limit: null, channel: null, status: null }],
-				["swarm_wait", paddedWait],
-				["swarm_wait", { since: null, mentions_only: null, timeout_seconds: null }],
 			] as const) {
 				expect(validateJsonSchemaValue(agy.get(name), payload)).toMatchObject({ success: true });
 			}
@@ -205,7 +201,8 @@ test("renderers omit raw null or blank placeholders but show an explicit zero cu
 	expect(callLine("swarm", { action: "add", name: "probe", effort: "omit", role: "omit", workspace: "omit" })).toBe("swarm add probe");
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: true })).toBe("swarm add probe (autobio)");
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: false })).toBe("swarm add probe");
-	expect(callLine("swarm_wait", { timeout_seconds: 0 })).toBe("swarm_wait");
+	expect(callLine("swarm", { action: "channel", op: "subscribe", channel: "", wake_mode: "omit" })).toBe("swarm channel subscribe");
+	expect(callLine("swarm", { action: "channel", op: "subscribe", name: "w", channel: "ui", wake_mode: "anything" })).toBe("swarm channel subscribe w #ui wakes on anything");
 });
 
 test("main and member tools honor omp 19.4.2 earlierSettled batch ordering and abort cancellation", async () => {
@@ -220,15 +217,12 @@ test("main and member tools honor omp 19.4.2 earlierSettled batch ordering and a
 		});
 		const memberTools = makeMemberTools(h.rt, member, member.gen, { schemas, caps: h.deps.caps, binding: () => h.binding });
 		const mainSwarm = mainTools.find(t => t.name === "swarm")!;
-		const mainWait = mainTools.find(t => t.name === "swarm_wait")!;
 		const mainRead = mainTools.find(t => t.name === "read_board")!;
 		const mainPost = mainTools.find(t => t.name === "post_message")!;
 		const memberPost = memberTools.find(t => t.name === "post_message")!;
 		const memberRead = memberTools.find(t => t.name === "read_board")!;
-		const memberWait = memberTools.find(t => t.name === "swarm_wait")!;
-		expect(mainWait.interruptible).toBe(true);
 		// Simulate the exact `sdk.ts:4196-4204` registration pipeline (`isCustomTool` -> `customToolToDefinition` -> `RegisteredToolAdapter`)
-		// and verify BOTH Main and worker `swarm_wait` preserve `effect: "write"` (while keeping `approval: "read"`) on Cursor MCP.
+		// and verify Main's `swarm` keeps `effect: "write"` on Cursor MCP even where its approval is `read`.
 		const registerLikeSdk = (tool: unknown): AgentTool => {
 			const def = tool && typeof tool === "object" && "__isToolDefinition" in tool ? tool : customToolToDefinition(tool as never);
 			return new RegisteredToolAdapter({ definition: def as never, extensionPath: "<sdk>" } as never, { getNativeDelegationGuidance: () => undefined } as never);
@@ -236,67 +230,50 @@ test("main and member tools honor omp 19.4.2 earlierSettled batch ordering and a
 		const wrapMain = (tool: unknown): AgentTool =>
 			new RegisteredToolAdapter({ definition: tool as never, extensionPath: "<ext>" } as never, { getNativeDelegationGuidance: () => undefined } as never);
 		const regMainRead = wrapMain(mainRead);
-		const regMainWait = wrapMain(mainWait);
 		const regMainSwarm = wrapMain(mainSwarm);
-		const regMemberRead = registerLikeSdk(memberRead);
-		const regMemberWait = registerLikeSdk(memberWait);
-		expect(regMainWait.approval).toBe("read");
-		expect(resolveToolEffect(regMainWait, {})).toBe("write");
 		expect(typeof regMainSwarm.approval === "function" ? regMainSwarm.approval({ action: "status" }, undefined as never, { prompts: false }) : regMainSwarm.approval).toBe("read");
 		expect(resolveToolEffect(regMainSwarm, { action: "status" })).toBe("write");
 		expect(resolveToolEffect(regMainRead, {})).toBe("read");
-		expect(regMemberWait.approval).toBe("read");
-		expect(resolveToolEffect(regMemberWait, {})).toBe("write");
-		expect(resolveToolEffect(regMemberRead, {})).toBe("read");
-		for (const [readTool, waitTool] of [[regMainRead, regMainWait], [regMemberRead, regMemberWait]] as const) {
-			const cursorOrder = new CursorExecOrder();
-			expect(await cursorOrder.enter("c-read", resolveToolEffect(readTool, {}))).toBe(true);
-			let waitAdmitted = false;
-			const waitEnter = cursorOrder.enter("c-wait", resolveToolEffect(waitTool, {})).then(ok => {
-				waitAdmitted = ok;
-				return ok;
-			});
-			await Promise.resolve();
-			expect(waitAdmitted).toBe(false);
-			cursorOrder.leave("c-read");
-			expect(await waitEnter).toBe(true);
-			expect(waitAdmitted).toBe(true);
-			cursorOrder.leave("c-wait");
-		}
+		expect(resolveToolEffect(registerLikeSdk(memberRead), {})).toBe("read");
+		const cursorOrder = new CursorExecOrder();
+		expect(await cursorOrder.enter("c-read", resolveToolEffect(regMainRead, {}))).toBe(true);
+		let swarmAdmitted = false;
+		const swarmEnter = cursorOrder.enter("c-swarm", resolveToolEffect(regMainSwarm, { action: "status" })).then(ok => {
+			swarmAdmitted = ok;
+			return ok;
+		});
+		await Promise.resolve();
+		expect(swarmAdmitted).toBe(false);
+		cursorOrder.leave("c-read");
+		expect(await swarmEnter).toBe(true);
+		cursorOrder.leave("c-swarm");
+
+		// A `swarm` call after a `post_message` in the same response runs after it.
 		const gate = Promise.withResolvers<void>();
-		const events: string[] = [];
-		let waitMatchesCalled = false;
-		const waitPromise = mainWait.execute(
-			"tc-wait",
-			{},
-			undefined,
-			undefined,
-			{
-				agent: { kind: "main" },
-				toolContext: {
-					toolCall: {
-						toolCalls: [{ id: "tc-post" }, { id: "tc-wait" }],
-						earlierSettled: (matches: (call: { name: string; effect?: string }) => boolean) => {
-							waitMatchesCalled = matches({ name: "post_message", effect: "write" });
-							return gate.promise;
-						},
+		let matchesPost = false;
+		let statusDone = false;
+		const status = mainSwarm.execute("tc-status", { action: "status" }, undefined, undefined, {
+			agent: { kind: "main" },
+			toolContext: {
+				toolCall: {
+					toolCalls: [{ id: "tc-post" }, { id: "tc-status" }],
+					earlierSettled: (matches: (call: { name: string; effect?: string }) => boolean) => {
+						matchesPost = matches({ name: "post_message", effect: "write" });
+						return gate.promise;
 					},
 				},
-			} as never,
-		).then(res => {
-			events.push("wait-done");
+			},
+		} as never).then(res => {
+			statusDone = true;
 			return res;
 		});
 		await Promise.resolve();
-		expect(waitMatchesCalled).toBe(true);
-		expect(events).toEqual([]);
-		// Release the earlier call after posting on the board; swarm_wait wakes immediately on the post.
+		expect(matchesPost).toBe(true);
+		expect(statusDone).toBe(false);
 		expect((await memberPost.execute("tc-wpost", { text: "@coordinator ready" }, undefined, undefined, { sessionManager: { getSessionId: () => member.conversationId, getBranch: () => [] } } as never)).isError).toBeUndefined();
-		events.push("post-done");
+		const headAfterPost = h.rt.board.head;
 		gate.resolve();
-		const waitRes = await waitPromise;
-		expect(events).toEqual(["post-done", "wait-done"]);
-		expect((waitRes.details as { woke?: string }).woke).toBe("post");
+		expect((await status).details).toMatchObject({ head: headAfterPost });
 
 		// read_board skips earlier read-only non-board calls (e.g. file `read`), but waits for `post_message`/`write`.
 		let matchedFileRead: boolean | undefined;

@@ -1,10 +1,8 @@
-// I2 park/wake matrix, I3 claims, I4 deliveries, I5 cycles and nudges, I6 failures, I12
-// compaction reminders, and the restricted-worker sole-call batch rule.
+// I2 idle/wake matrix, I4 deliveries, I5 cycles and nudges, I6 failures, I12 compaction reminders.
 
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { claim } from "../../src/runtime/waits.ts";
 import { fastTimers, Harness, settle, until } from "../helpers/harness.ts";
-import type { ToolOut, TurnCtx } from "../helpers/scripted-session.ts";
+import type { TurnCtx } from "../helpers/scripted-session.ts";
 
 let h: Harness;
 beforeAll(() => fastTimers());
@@ -12,72 +10,42 @@ afterEach(async () => {
 	await h?.close();
 });
 
-interface Woken {
-	woke: string;
-	seqs: number[];
-	notices: string[];
-}
-
-/** A brain that posts once (so no nudge) and then waits in a loop, recording every result. */
-function parker(log: Woken[], opts: { mentionsOnly?: boolean; first?: string } = {}) {
-	return async (t: TurnCtx) => {
-		await t.call("post_message", { text: opts.first ?? "ready" });
-		for (;;) {
-			const r: ToolOut = await t.call("swarm_wait", opts.mentionsOnly === false ? { mentions_only: false } : {});
-			const d = r.details;
-			// Only wakes carrying posts are recorded (a direct wake is followed by a nudge on the
-			// next wait, since this brain never posts again).
-			if (d.woke === "post" || d.woke === "notice")
-				log.push({
-					woke: String(d.woke),
-					seqs: Array.isArray(d.messages) ? (d.messages as { seq: number }[]).map(m => m.seq) : [],
-					notices: Array.isArray(d.notices) ? (d.notices as string[]) : [],
-				});
-			if (["closing", "killed", "aborted", "switch", "interrupted"].includes(String(d.woke))) return;
-		}
-	};
-}
-
-async function addParked(name: string, log: Woken[], opts: { mentionsOnly?: boolean; channels?: string[] } = {}) {
-	h.factory.brains.set(name, parker(log, opts));
-	const r = await h.swarm({ action: "add", name, brief: "wait for work", ...(opts.channels ? { channels: opts.channels } : {}) });
+/** Adds a worker that posts "ready" once and then only records the seqs each wake brings it. */
+async function addIdle(name: string, woken: number[], params: Record<string, unknown> = {}) {
+	h.factory.brains.set(name, async (t: TurnCtx) => {
+		if (t.input.includes(`You are \`${name}\``)) await t.call("post_message", { text: "ready" });
+		else woken.push(...[...t.input.matchAll(/^#(\d+) /gm)].map(m => Number(m[1])));
+	});
+	const r = await h.swarm({ action: "add", name, brief: "wait for work", ...params });
 	expect(r.isError).toBeUndefined();
-	await until(() => h.member(name).phase === "parked", 2000, `${name} parked`);
+	await until(() => h.member(name).phase === "idle" && h.member(name).stats.posts > 0, 2000, `${name} idle`);
 }
 
-const woken = (log: Woken[], seq: unknown): boolean => log.some(w => w.seqs.includes(Number(seq)));
+/** Waits until every named member is idle with nothing on its way. */
+const quiet = (names: string[]): Promise<void> =>
+	until(() => names.every(n => h.member(n).detail === "idle" && !h.member(n).nudgePending), 2000, "quiet");
 
-/** Waits until every named member is parked and nothing has changed for a few ticks. */
-async function quiet(names: string[]): Promise<void> {
-	let v = -1;
-	await until(() => {
-		const parked = names.every(n => h.member(n).phase === "parked");
-		const stable = parked && h.rt.version === v;
-		v = h.rt.version;
-		return stable;
-	}, 2000, "quiet");
-}
-
-describe("park/wake matrix (I2)", () => {
+describe("idle/wake matrix (I2)", () => {
 	test("mentions vs anything, prefix, @all", async () => {
 		h = new Harness();
-		const a: Woken[] = [];
-		const b: Woken[] = [];
-		const g1: Woken[] = [];
-		await addParked("alpha", a);
-		await addParked("beta", b, { mentionsOnly: false });
-		await addParked("grp-1", g1);
+		const a: number[] = [];
+		const b: number[] = [];
+		const g1: number[] = [];
+		await addIdle("alpha", a);
+		await addIdle("beta", b);
+		await addIdle("grp-1", g1);
+		await h.swarm({ action: "channel", op: "subscribe", name: "beta", wake_mode: "anything" });
 		await quiet(["alpha", "beta", "grp-1"]);
 		const p1 = await h.post("status update for nobody");
 		expect(p1.details.woke).toEqual(["beta"]);
-		await until(() => woken(b, p1.details.seq), 1000, "beta woke on any post");
+		await until(() => b.includes(Number(p1.details.seq)), 1000, "beta woke on any post");
 		await quiet(["alpha", "beta", "grp-1"]);
-		expect(woken(a, p1.details.seq) || woken(g1, p1.details.seq)).toBe(false);
+		expect([...a, ...g1]).toEqual([]);
 		const p2 = await h.post("@grp please look");
 		expect((p2.details.woke as string[]).sort()).toEqual(["beta", "grp-1"]);
-		await until(() => woken(g1, p2.details.seq), 1000, "group prefix woke grp-1");
+		await until(() => g1.includes(Number(p2.details.seq)), 1000, "group prefix woke grp-1");
 		await quiet(["alpha", "beta", "grp-1"]);
-		expect(woken(a, p2.details.seq)).toBe(false);
+		expect(a).toEqual([]);
 		const p3 = await h.post("@all rule: no pushes");
 		expect((p3.details.woke as string[]).sort()).toEqual(["alpha", "beta", "grp-1"]);
 	});
@@ -85,78 +53,20 @@ describe("park/wake matrix (I2)", () => {
 	test("@#channel wakes subscribers only, never after archive", async () => {
 		h = new Harness();
 		await h.swarm({ action: "channel", op: "create", channel: "parser", topic: "the parser" });
-		const sub: Woken[] = [];
-		const other: Woken[] = [];
-		await addParked("lexer", sub, { channels: ["parser"] });
-		await addParked("docs", other);
-		await quiet(["lexer", "docs"]);
+		const sub: number[] = [];
+		const other: number[] = [];
+		await addIdle("lexer", sub, { channels: ["parser"] });
+		await addIdle("docs", other);
 		const r = await h.post("@#parser please rebase");
 		expect(r.details.woke).toEqual(["lexer"]);
 		expect(r.details.channel_mentions).toEqual(["parser"]);
-		await until(() => woken(sub, r.details.seq), 1000, "subscriber woke");
-		expect(woken(other, r.details.seq)).toBe(false);
+		await until(() => sub.includes(Number(r.details.seq)), 1000, "subscriber woke");
 		await quiet(["lexer", "docs"]);
+		expect(other).toEqual([]);
 		await h.swarm({ action: "channel", op: "archive", channel: "parser" });
 		const r2 = await h.post("@#parser anyone?");
 		expect(r2.details.woke).toEqual([]);
 		const bad = await h.post("@#main hello");
-		expect(bad.isError).toBe(true);
-	});
-});
-
-describe("claims (I3)", () => {
-	test("post + timeout + abort in one tick: exactly one claim wins", async () => {
-		h = new Harness();
-		const log: Woken[] = [];
-		await addParked("alpha", log);
-		const m = h.member("alpha");
-		const id = m.waiter?.id as string;
-		const wins = [claim(h.rt, m, id, "post"), claim(h.rt, m, id, "timeout"), claim(h.rt, m, id, "aborted")];
-		expect(wins).toEqual([true, false, false]);
-		expect(m.phase).toBe("resuming");
-	});
-
-	test("a second post after a claim joins the same result; no second delivery", async () => {
-		h = new Harness();
-		const log: Woken[] = [];
-		await addParked("alpha", log);
-		await quiet(["alpha"]);
-		const [one, two] = await Promise.all([h.post("@alpha one"), h.post("@alpha two")]);
-		await until(() => woken(log, one?.details.seq), 1000, "one wake");
-		const w = log.find(x => x.seqs.includes(Number(one?.details.seq)));
-		expect(w?.seqs).toContain(Number(two?.details.seq));
-		expect(h.factory.sent.filter(s => s.name === "alpha").length).toBe(0);
-		await until(() => h.member("alpha").lastReadSeq >= Number(two?.details.seq), 1000, "cursor advanced on receipt");
-	});
-
-	test("main-session batch rule and worker sole-call rule", async () => {
-		h = new Harness();
-		const r = await h.call("swarm_wait", {}, { id: "w1", batch: ["w1", "p1"] });
-		expect(r.details.woke).toBe("not_parked");
-		expect(r.useless).toBe(true);
-		const results: ToolOut[] = [];
-		h.factory.brains.set("solo", async t => {
-			await t.call("post_message", { text: "ready" });
-			results.push(...(await t.batch([["post_message", { text: "note" }], ["swarm_wait", {}]])));
-		});
-		await h.swarm({ action: "add", name: "solo", brief: "x" });
-		await until(() => results.length === 2, 1000, "batch ran");
-		expect(results[1]?.details.woke).toBe("not_parked");
-		expect(String(results[1]?.details.note)).toContain("only tool call");
-	});
-
-	test("an aborted wait consumes nothing; since beyond head is rejected", async () => {
-		h = new Harness();
-		await h.post("hello");
-		const ac = new AbortController();
-		const p = h.call("swarm_wait", {}, { signal: ac.signal });
-		await until(() => h.rt.coordinator.phase === "parked", 1000, "coordinator parked");
-		const cursor = h.rt.coordinator.lastReadSeq;
-		ac.abort();
-		const r = await p;
-		expect(r.details.woke).toBe("aborted");
-		expect(h.rt.coordinator.lastReadSeq).toBe(cursor);
-		const bad = await h.call("swarm_wait", { since: 99 });
 		expect(bad.isError).toBe(true);
 	});
 });
@@ -285,16 +195,8 @@ describe("cycles and nudges (I5)", () => {
 		expect(seen.length).toBe(3);
 	});
 
-	test("swarm_wait before posting returns nudge once; role workers are never nudged", async () => {
+	test("role workers are never nudged", async () => {
 		h = new Harness();
-		const r: string[] = [];
-		h.factory.brains.set("w", async t => {
-			r.push(String((await t.call("swarm_wait", {})).details.woke));
-			r.push(String((await t.call("swarm_wait", { timeout_seconds: 1 })).details.woke));
-		});
-		await h.swarm({ action: "add", name: "w", brief: "answer me" });
-		await until(() => r.length === 2, 3000, "two waits");
-		expect(r).toEqual(["nudge", "timeout"]);
 		const m: string[] = [];
 		h.factory.brains.set("monitor", async t => {
 			m.push(t.input);
@@ -315,6 +217,7 @@ describe("failures (I6)", () => {
 			runs++;
 			if (runs === 2) {
 				await h.post("@f arrived during the failing run");
+				await until(() => h.factory.sent.filter(s => s.name === "f").length === 2, 1000, "queued aside");
 				posted.resolve();
 			}
 			t.fail("HTTP 429 RESOURCE_EXHAUSTED: quota");

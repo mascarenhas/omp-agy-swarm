@@ -14,7 +14,6 @@ import {
 	everyEarlierCall,
 	fail,
 	NOT_A_MEMBER,
-	ok,
 	type OpsContext,
 	type PostParams,
 	postMessageOp,
@@ -22,19 +21,17 @@ import {
 	readBoardOp,
 	type SwarmParams,
 	swarmOp,
-	swarmWaitOp,
 	type ToolCallBatchContext,
 	type ToolResult,
-	type WaitParams,
 	waitEarlierCalls,
 } from "./ops.ts";
 import { callLine, lineComponent, resultLine } from "./render.ts";
 import { DESCRIPTIONS, type Schemas } from "./schemas.ts";
 
-// The host forwards `interruptible` and `effect` even though ToolDefinition doesn't declare them.
+// The host forwards `effect` even though ToolDefinition doesn't declare it.
 // Batch ordering in omp 19.4.2 uses `ctx.toolContext.toolCall.earlierSettled` in the agent loop
 // and `effect` (`resolveToolEffect`) on bridges such as Cursor MCP that schedule by tool effect.
-type ToolScheduling = Pick<AgentSession["state"]["tools"][number], "interruptible" | "effect">;
+type ToolScheduling = Pick<AgentSession["state"]["tools"][number], "effect">;
 export type MainTool = ToolDefinition & ToolScheduling;
 export interface MainToolHost {
 	schemas: Schemas;
@@ -89,13 +86,12 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 		waitMatches: (call: EarlierCallLike) => boolean,
 	): Promise<ToolResult> => {
 		if (ctx.agent.kind !== "main") return fail(NOT_A_MEMBER);
-		const aborted = () => (name === "swarm_wait" ? ok({ woke: "aborted" }, true) : fail("aborted"));
-		if (signal?.aborted) return aborted();
+		if (signal?.aborted) return fail("aborted");
 		const toolCall = ctx.toolContext?.toolCall as ToolCallBatchContext | undefined;
 		const barrier = waitEarlierCalls(toolCall, signal, waitMatches);
 		if (barrier) {
 			await barrier;
-			if (signal?.aborted) return aborted();
+			if (signal?.aborted) return fail("aborted");
 		}
 		const binding = host.bind(ctx);
 		const rt = host.runtime(binding.sessionId);
@@ -103,9 +99,6 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 			const refusal = host.refusal(binding.sessionId);
 			if (refusal) return fail(refusal);
 		} else rt.rebind(binding);
-		const batch = toolCall?.toolCalls?.length
-			? toolCall.toolCalls.map(call => call.id)
-			: rt?.coordinator.tracker.batchOf(toolCallId);
 		const o: OpsContext = {
 			rt: rt ?? null,
 			caller: rt?.coordinator ?? null,
@@ -116,7 +109,6 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 			caps: host.caps,
 			toolCallId,
 			signal,
-			batch,
 			isWorker: false,
 		};
 		return op(o, params);
@@ -148,11 +140,10 @@ export function mainToolDefinitions(host: MainToolHost): MainTool[] {
 	});
 	return [
 		// The approval prompt runs before execute: its cwd comes from the binding session_start set.
-		// `effect: "write"` keeps `swarm` and `swarm_wait` serialized behind earlier batch calls on
-		// effect-scheduled bridges (e.g. Cursor MCP) without raising their approval tiers.
+		// `effect: "write"` keeps `swarm` serialized behind earlier batch calls on effect-scheduled
+		// bridges (e.g. Cursor MCP) without raising its approval tier.
 		define<SwarmParams>("swarm", host.schemas.swarm, swarmApproval(() => host.boundCwd() ?? process.cwd()), swarmOp, everyEarlierCall, { effect: "write" }),
 		define<PostParams>("post_message", host.schemas.post_message, "write", postMessageOp),
 		define<ReadParams>("read_board", host.schemas.read_board, "read", readBoardOp, earlierBoardOrEffect),
-		define<WaitParams>("swarm_wait", host.schemas.swarm_wait, "read", swarmWaitOp, everyEarlierCall, { interruptible: true, effect: "write" }),
 	];
 }

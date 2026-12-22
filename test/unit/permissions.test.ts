@@ -14,12 +14,12 @@ const coordT = { name: "coordinator", role: "coordinator" as const, addedBy: "" 
 
 describe("permissions", () => {
 	test("read-only operations", () => {
-		for (const op of ["status", "models", "channel_list", "read_board", "swarm_wait", "post_message"] as Operation[]) {
+		for (const op of ["status", "models", "channel_list", "read_board", "post_message"] as Operation[]) {
 			expect(permitted(op, C)).toBeNull();
 			expect(permitted(op, W)).toBeNull();
 		}
 		expect(permitted("read_board", N)).toBeNull();
-		expect(permitted("swarm_wait", M)).toBeNull();
+		expect(permitted("read_board", M)).toBeNull();
 		expect(permitted("status", N)).not.toBeNull();
 		expect(permitted("post_message", N)).not.toBeNull();
 		expect(permitted("post_message", M)).toBeNull();
@@ -59,6 +59,16 @@ describe("permissions", () => {
 		expect(permitted("channel_subscribe", W, own)).toBeNull();
 		expect(permitted("channel_subscribe", W, other)).not.toBeNull();
 		expect(permitted("channel_subscribe", C, coordT)).not.toBeNull();
+	});
+
+	test("wake mode: any member for the coordinator, itself included; self and own helpers for workers", () => {
+		expect(permitted("wake_mode", C, coordT)).toBeNull();
+		expect(permitted("wake_mode", C, other)).toBeNull();
+		expect(permitted("wake_mode", W, self)).toBeNull();
+		expect(permitted("wake_mode", W, own)).toBeNull();
+		expect(permitted("wake_mode", W, other)).not.toBeNull();
+		expect(permitted("wake_mode", W, coordT)).not.toBeNull();
+		expect(permitted("wake_mode", M, { ...self, name: "monitor" })).not.toBeNull();
 	});
 
 	test("helper depth", () => {

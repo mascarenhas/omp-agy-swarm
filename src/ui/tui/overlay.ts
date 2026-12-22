@@ -146,9 +146,7 @@ export class SwarmOverlay implements ViewHost {
 	}
 
 	#nativeHeader(): UiNode {
-		// ExtensionUiHost does not expose the peer's clock preference. Use the locale's
-		// time format and the saved wait deadline, never a repaint-time countdown.
-		const v = project(this.model, this.#viewFiles, {});
+		const v = project(this.model, this.#viewFiles, true);
 		const { working, waiting, stopped, failed } = v.counts;
 		const spend = this.model.spend();
 		const spent = spend.unknown ? "unknown" : `$${spend.cost.toFixed(4)}`;

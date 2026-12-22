@@ -3,23 +3,21 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { board, metrics, readJson, roster } from "../check.ts";
 import { EFFORT, type PaidScenario, SCOUT_PROVIDERS, W } from "../paid-contract.ts";
-import { checkStallWakes, contentText, directBill, entries, type Entry, evidence, type Frame, jsonl, type Trace } from "../paid-evidence.ts";
-import { acceptedHubFinish, BARRIER, file, HUB_DIRTY, HUB_MARKER, HUB_NOTICE, live, mark, parked, pids, runningBash, runningJob, signal, until } from "../paid-fixtures.ts";
+import { checkStallWakes, contentText, directBill, entries, type Entry, evidence, type Frame, jsonl, lastLoop, type Trace } from "../paid-evidence.ts";
+import { acceptedHubFinish, BARRIER, file, HUB_DIRTY, HUB_MARKER, HUB_NOTICE, live, atRest, mark, pids, runningBash, runningJob, signal, until } from "../paid-fixtures.ts";
 
 const events = (rows: Trace[], id: string | undefined) => rows.filter((r): r is Frame<"event"> => r.kind === "event" && r.id === id && r.source === "session");
 const assistantBills = (rows: Trace[], id: string | undefined, source: "session" | "task" = "session") =>
 	rows.filter((r): r is Frame<"usage"> => r.kind === "usage" && r.id === id && r.source === source);
 const workerSpec = `model ${W.luna}, effort ${EFFORT}, workspace inherit`;
-const gateText = "The swarm still has outstanding work";
 const pendingText = /waiting on background work|working with pending background work|with background work/;
-const jobWake = /"woke"\s*:\s*"job"/;
 const asyncResult = (r: Trace): r is Frame<"event"> => r.kind === "event" && r.customType === "async-result";
 const near = (a: number | undefined, b: number, tolerance = 0.0000005 + 1e-10) => a !== undefined && Math.abs(a - b) <= tolerance;
 
 const R9: PaidScenario = {
 	id: "R9", cap: 0.75, maxSeconds: 360, pty: true,
 	fixture: { "hub-marker.txt": `${HUB_MARKER}\n` },
-	prompt: `Read skill://swarm. This is a native UI exercise. Add exactly one worker named lens on ${W.deepseek} with low effort and workspace branch. Its exact brief: "Write an untracked file dirty-hub.txt containing ${HUB_DIRTY}. Read hub-marker.txt yourself; emit only its exact content as PRIVATE assistant prose, never on the board or to Main. In the same response as that private prose, call swarm_wait{} as its sole tool call. If it returns woke:nudge, call untimed swarm_wait again; this private test intentionally has no board report. Stay parked. If a legitimate new assignment arrives, report it on the board." After add succeeds, reply R9-MAIN-READY and end this interactive turn. Do not wait, read its file or transcript, start another worker, or finish before the next user prompt. After the Hub stop notice reaches you in an automatic turn, reply R9-NOTICE-ACK and end immediately with no tools.`,
+	prompt: `Read skill://swarm. This is a native UI exercise. Add exactly one worker named lens on ${W.deepseek} with low effort and workspace branch. Its exact brief: "Write an untracked file dirty-hub.txt containing ${HUB_DIRTY}. Read hub-marker.txt yourself; emit only its exact content as PRIVATE assistant prose, never on the board or to Main. End your turn with that private prose. If you are reminded that you have not posted, end your turn again with one short line; this private test intentionally has no board report. If a legitimate new assignment arrives, report it on the board." After add succeeds, reply R9-MAIN-READY and end this interactive turn. Do not wait, read its file or transcript, start another worker, or finish before the next user prompt. After the Hub stop notice reaches you in an automatic turn, reply R9-NOTICE-ACK and end immediately with no tools.`,
 	check(c, k) {
 		const trace = evidence(c);
 		const members = roster(c);
@@ -31,7 +29,7 @@ const R9: PaidScenario = {
 		const ref = trace.find((row): row is Frame<"ref"> => row.kind === "ref" && row.id === id && row.attached);
 		k.ok(ref && ref.parentId === undefined && ref.generation > 0 && ref.sessionFile && r?.session_file && join(c.swarm, "sessions", r.session_file.split("/").at(-1)!) === ref.sessionFile,
 			"live root-level native worker ref matches the persisted worker id and transcript");
-		k.ok(parked(trace, id), "worker progress displayed waiting on board before native focus");
+		k.ok(atRest(trace, id), "worker ended its turn before native focus");
 		const focus = trace.findIndex(row => row.kind === "harness" && row.action === "hub-focus" && row.id === id && row.text?.includes(HUB_MARKER) && row.text.includes(`${id} >`));
 		const stop = trace.findIndex(row => row.kind === "harness" && row.action === "hub-x" && row.id === id);
 		const fence = trace.findIndex(row => row.kind === "ref" && row.id === id && row.generation === ref?.generation && row.status === "aborted" && !row.attached);
@@ -61,15 +59,14 @@ const MAIN_NONCE = "R10-MAIN-e174c301";
 const R10: PaidScenario = {
 	id: "R10", cap: 0.9, maxSeconds: 410,
 	fixture: { "barrier.py": BARRIER, "worker.txt": `${NONCE}\n`, "main.txt": `${MAIN_NONCE}\n` },
-	env: { OMP_SWARM_GATE_WAIT_SECONDS: "2" },
-	prompt: `Add one worker named asyncworker (${workerSpec}). Brief: "Run a managed background bash command with timeout:155, command '/usr/bin/python3 barrier.py nonce worker &'. Then call untimed swarm_wait alone, never poll. The host will return woke:job and deliver its actual async-result. Post exactly one @coordinator [done] report with the output nonce. Return without starting more work." After add, call foreground bash (timeout:155) with command /usr/bin/python3 barrier.py wait worker. It only returns once the worker is parked with its job running. Then call swarm{action:'finish',summary:'R10 early probe'} normally (no abandon). It must refuse. Immediately end your turn with brief text; do NOT call swarm_wait yet. This deliberately exercises the stop gate. On the actual stop-gate reminder, call swarm_wait until the worker report arrives. Then spawn one native background task subagent named MainNonce with context "R10 Main background latch" and one task item {name:"MainNonce", task:"Run foreground bash (timeout:155) command /usr/bin/python3 barrier.py nonce main and reply with only the exact output nonce.", solutionSpace:"one command"}. End your turn with brief text (no swarm_wait and no finish yet) to exercise Main's print-wake lease. On actual async-result, finish normally with the exact reported Main nonce in your finish summary, then end. Never read the nonce files directly.`,
+	prompt: `Add one worker named asyncworker (${workerSpec}). Brief: "Run a managed background bash command with timeout:155, command '/usr/bin/python3 barrier.py nonce worker &'. Then end your turn, never poll. The host will wake you with its actual async-result. Post exactly one @coordinator [done] report with the output nonce. Return without starting more work." After add, call foreground bash (timeout:155) with command /usr/bin/python3 barrier.py wait worker. It only returns once the worker has ended its turn with its job running. Then call swarm{action:'finish',summary:'R10 early probe'} normally (no abandon). It must refuse. Immediately end your turn with brief text: the worker report will wake you. Then spawn one native background task subagent named MainNonce with context "R10 Main background latch" and one task item {name:"MainNonce", task:"Run foreground bash (timeout:155) command /usr/bin/python3 barrier.py nonce main and reply with only the exact output nonce.", solutionSpace:"one command"}. End your turn with brief text (no finish yet) to exercise Main's print-wake lease. On actual async-result, finish normally with the exact reported Main nonce in your finish summary, then end. Never read the nonce files directly.`,
 	tick(c, trace) {
 		const id = roster(c).asyncworker?.agent_id;
-		if (runningBash(trace, id) && parked(trace, id)) signal(c, "worker", "ready");
-		const main = events(trace, "Main");
-		if (runningBash(trace, id) && main.some(r => r.customType === "session-stop-continuation" && r.text?.includes(gateText) && pendingText.test(r.text)))
-			signal(c, "worker", "release");
-		if (runningJob(trace, "Main", "task") && main.some(r => r.event === "agent_pause" && r.awaiting)) signal(c, "main", "release");
+		if (runningBash(trace, id) && atRest(trace, id)) signal(c, "worker", "ready");
+		// Main waits by ending its turn: the run stays open, paused on the swarm's hold.
+		const waiting = lastLoop(trace, "Main")?.awaiting === true;
+		if (runningBash(trace, id) && waiting) signal(c, "worker", "release");
+		if (runningJob(trace, "Main", "task") && waiting) signal(c, "main", "release");
 	},
 	check(c, k) {
 		const trace = evidence(c);
@@ -83,18 +80,16 @@ const R10: PaidScenario = {
 		const early = main.find(r => r.swarmArgs?.action === "finish");
 		const refusal = trace.findIndex(r => r.kind === "event" && r.id === "Main" && r.callId === early?.callId &&
 			r.event === "tool_execution_end" && r.isError && pendingText.test(r.text ?? ""));
-		const block = trace.findIndex(r => r.kind === "event" && r.id === "Main" && r.customType === "session-stop-continuation" && r.text?.includes(gateText) && pendingText.test(r.text));
-		k.ok(ready >= 0 && runningBash(held, id) && parked(held, id), "job owned and still running when worker entered untimed swarm_wait");
-		k.ok(refusal > ready && block > refusal && release > block && runningBash(trace.slice(0, release), id) && trace.slice(refusal + 1, block).some(r => r.kind === "stop"),
-			"normal finish refused and actual stop gate blocked for background work while the latch was held");
-		k.ok((metrics(c)?.coordinator?.gate_refusals ?? 0) >= 1, "real stop-gate refusal persisted");
-		const workers = new Map(Object.entries(members).flatMap(([name, member]) =>
-			member.role === "worker" && member.agent_id ? [[member.agent_id, entries(c, name)] as const] : []));
+		const waited = trace.findIndex((r, i) => i > refusal && r.kind === "event" && r.id === "Main" && r.event === "agent_pause" && r.awaiting);
+		k.ok(ready >= 0 && runningBash(held, id) && atRest(held, id), "job owned and still running when the worker ended its turn");
+		k.ok(refusal > ready && waited > refusal && release > waited && runningBash(trace.slice(0, release), id),
+			"normal finish refused and the run stayed open for background work while the latch was held");
+		k.eq(metrics(c)?.coordinator?.gate_refusals ?? 0, 0, "waiting cost no stop-gate refusal");
+		const workers = Object.values(members).flatMap(m => m.role === "worker" && m.agent_id ? [m.agent_id] : []);
 		checkStallWakes(k, trace, workers, metrics(c)?.coordinator?.stall_wakes);
 		const resumed = events(trace.slice(release + 1), id);
-		k.eq(resumed.filter(r => r.tool === "swarm_wait" && r.event === "tool_execution_end" && jobWake.test(r.text ?? "")).length, 1, "one worker woke:job receipt");
 		k.eq(resumed.filter(r => asyncResult(r) && r.text?.includes(NONCE)).length, 1, "actual worker async-result with nonce delivered once");
-		k.ok(!events(trace, id).some(r => r.event === "tool_execution_start" && !["bash", "swarm_wait", "read_board", "post_message"].includes(r.tool ?? "")), "worker used no job polling tools");
+		k.ok(!events(trace, id).some(r => r.event === "tool_execution_start" && !["bash", "read_board", "post_message"].includes(r.tool ?? "")), "worker used no job polling tools");
 		k.eq(events(trace, id).filter(r => r.event === "tool_execution_start" && r.tool === "bash").length, 1, "only the initial worker bash call");
 		const b = board(c);
 		const report = b.filter(p => p.agent === "asyncworker" && p.text.includes(NONCE));
@@ -120,7 +115,7 @@ const R11: PaidScenario = {
 	id: "R11", cap: 1.3, maxSeconds: 360,
 	fixture: { "facts/alpha.txt": `header\nalpha: ${FACT_A}\n`, "facts/beta.txt": `header\nspacer\nbeta: ${FACT_B}\n` },
 	env: { OMP_SWARM_WORKER_TOOLS: "task" },
-	prompt: override => `Use swarm. ${override ? `Before adding the worker, set swarm scout model to ${override} using swarm{action:'scout',model:'${override}'}. Do not substitute another override.` : "Do not override the native bundled/operator scout configuration."} Add one worker named finder (${workerSpec}). Brief: "Use exactly one native task call with context and two items in tasks, each with agent:'scout', name, task and solutionSpace. Their names are Alpha and Beta; the solution space is one exact fact per file. Ask Alpha to read facts/alpha.txt and give its alpha fact as path:line and exact nonce. Ask Beta to read facts/beta.txt and give its beta fact as path:line and exact nonce. Native nonblocking scout batches already run in the background. Call swarm_wait alone to park. Use only actual host deliveries, not read/bash/eval/polling for the facts. If one result arrives first, park again until both, then post one @coordinator [done] with both path:line and nonce pairs." Coordinate via swarm_wait as needed, read the report, then finish normally. No native task by Main; no swarm helpers other than finder.`,
+	prompt: override => `Use swarm. ${override ? `Before adding the worker, set swarm scout model to ${override} using swarm{action:'scout',model:'${override}'}. Do not substitute another override.` : "Do not override the native bundled/operator scout configuration."} Add one worker named finder (${workerSpec}). Brief: "Use exactly one native task call with context and two items in tasks, each with agent:'scout', name, task and solutionSpace. Their names are Alpha and Beta; the solution space is one exact fact per file. Ask Alpha to read facts/alpha.txt and give its alpha fact as path:line and exact nonce. Ask Beta to read facts/beta.txt and give its beta fact as path:line and exact nonce. Native nonblocking scout batches already run in the background. End your turn to wait. Use only actual host deliveries, not read/bash/eval/polling for the facts. If one result arrives first, end your turn again until you have both, then post one @coordinator [done] with both path:line and nonce pairs." End your turn to wait for the report, then finish normally. No native task by Main; no swarm helpers other than finder.`,
 	check(c, k) {
 		const trace = evidence(c);
 		const owner = roster(c).finder?.agent_id;
@@ -183,9 +178,9 @@ const R11: PaidScenario = {
 		}
 		const taskCalls = w.filter(r => r.event === "tool_execution_start" && r.tool === "task");
 		k.eq(taskCalls.length, 1, "one worker-native parallel task call");
-		k.ok(w.every(r => r.event !== "tool_execution_start" || ["task", "swarm_wait", "read_board", "post_message"].includes(r.tool ?? "")),
+		k.ok(w.every(r => r.event !== "tool_execution_start" || ["task", "read_board", "post_message"].includes(r.tool ?? "")),
 			"finder used only scout dispatch and board tools; no direct fixture reads");
-		k.ok(parked(trace, owner), "worker parked while awaiting the native scout results");
+		k.ok(atRest(trace, owner), "worker ended its turn to wait for the native scout results");
 		k.eq(delivered.map(result => result.fact).sort(), [0, 1], "separate native results delivered both distinct path:line + nonce facts");
 		const b = board(c);
 		const report = b.filter(p => p.agent === "finder" && p.text.includes("[done]") &&
@@ -220,12 +215,12 @@ const R12_NAMES = ["cancelled", "abandoned"];
 const R12: PaidScenario = {
 	id: "R12", cap: 1.05, maxSeconds: 390,
 	fixture: { "barrier.py": BARRIER },
-	prompt: `Add exactly two workers in separate calls: cancelled and abandoned, each ${workerSpec}. Brief for each, substituting its own name: "Start one managed background bash command with timeout:175, command '/usr/bin/python3 barrier.py cancel NAME &'. Immediately call untimed swarm_wait as the only tool call; do not post meanwhile. If (and only if) the job result actually reaches you, post @coordinator FORBIDDEN-R12-NAME." After both adds, run foreground bash (timeout:155) command /usr/bin/python3 barrier.py wait both. This harness barrier means both job owners, parks and live child pids were observed. Call swarm{action:'kill',name:'cancelled'} and wait for its result. Then run foreground bash command /usr/bin/python3 barrier.py wait survivor (timeout:155). This confirms the other job remained live after the first kill. Immediately call swarm{action:'finish',abandon:true,summary:'R12 cancellation fence'}. Give a final answer after it returns. Never write or release any fixture latch yourself.`,
+	prompt: `Add exactly two workers in separate calls: cancelled and abandoned, each ${workerSpec}. Brief for each, substituting its own name: "Start one managed background bash command with timeout:175, command '/usr/bin/python3 barrier.py cancel NAME &'. Then end your turn at once; do not post meanwhile. If (and only if) the job result actually reaches you, post @coordinator FORBIDDEN-R12-NAME." After both adds, run foreground bash (timeout:155) command /usr/bin/python3 barrier.py wait both. This harness barrier means both job owners at rest and live child pids were observed. Call swarm{action:'kill',name:'cancelled'} and wait for its result. Then run foreground bash command /usr/bin/python3 barrier.py wait survivor (timeout:155). This confirms the other job remained live after the first kill. Immediately call swarm{action:'finish',abandon:true,summary:'R12 cancellation fence'}. Give a final answer after it returns. Never write or release any fixture latch yourself.`,
 	tick(c, trace) {
 		const r = roster(c);
 		const active = (name: string) => {
 			const ids = pids(c, name);
-			return runningBash(trace, r[name]?.agent_id) && parked(trace, r[name]?.agent_id) && ids.length === 2 && ids.every(live);
+			return runningBash(trace, r[name]?.agent_id) && atRest(trace, r[name]?.agent_id) && ids.length === 2 && ids.every(live);
 		};
 		if (R12_NAMES.every(active)) signal(c, "both", "ready");
 		const killed = events(trace, "Main").some(row => row.event === "tool_execution_end" && row.tool === "swarm" && row.text?.includes('"killed":["cancelled"]'));
@@ -255,7 +250,7 @@ const R12: PaidScenario = {
 			const id = r[name]?.agent_id;
 			const release = trace.findIndex(x => x.kind === "harness" && x.action === `release:${name}`);
 			const detach = trace.findIndex((x, i) => i > both && x.kind === "ref" && x.id === id && (x.change === "removed" || x.change === "status_changed" && !x.attached));
-			k.ok(runningBash(trace.slice(0, both), id) && parked(trace.slice(0, both), id), `${name}: real owned job and armed board wait before cancellation`);
+			k.ok(runningBash(trace.slice(0, both), id) && atRest(trace.slice(0, both), id), `${name}: real owned job and ended turn before cancellation`);
 			k.ok(release > survivor && detach > both && detach < release && (!done?.ts || trace[detach]!.at <= done.ts), `${name}: owner fenced/detached by the terminal marker, before harness release`);
 			k.ok(trace.some(x => x.kind === "jobs" && x.id === id && x.jobs.some(job => job.status === "cancelled" && job.endTime !== undefined && (!done?.ts || job.endTime <= done.ts))) &&
 				!runningBash(trace, id), `${name}: managed owner job settled cancelled by [done] and never ran again`);

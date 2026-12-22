@@ -123,7 +123,8 @@ export interface SwarmReadModel {
 	members(): readonly MemberView[];
 	channels(): readonly ChannelRecord[];
 	attention(): readonly AttentionItem[];
-	completion(absoluteTime?: { hour12?: boolean }): string;
+	/** `compact` counts workers and unread posts instead of listing them. */
+	completion(compact?: boolean): string;
 	outcome(): Outcome | null;
 	spend(): { tokens: number; cost: number; ceiling: number | null; unknown?: string };
 	files(): ViewFiles;
@@ -438,12 +439,12 @@ function systemAttention(model: SwarmReadModel, byName: ReadonlyMap<string, Memb
 	return out;
 }
 
-const relativeMemo = new WeakMap<SwarmReadModel, SwarmView>();
-const absoluteMemo = new WeakMap<SwarmReadModel, SwarmView>();
+const fullMemo = new WeakMap<SwarmReadModel, SwarmView>();
+const compactMemo = new WeakMap<SwarmReadModel, SwarmView>();
 
-export function project(model: SwarmReadModel, files = model.files(), absoluteTime?: { hour12?: boolean }): SwarmView {
-	const key = `${model.version}|${files.key}|${absoluteTime ? `absolute:${absoluteTime.hour12}` : "relative"}`;
-	const memo = absoluteTime ? absoluteMemo : relativeMemo;
+export function project(model: SwarmReadModel, files = model.files(), compact = false): SwarmView {
+	const key = `${model.version}|${files.key}`;
+	const memo = compact ? compactMemo : fullMemo;
 	const cached = memo.get(model);
 	if (cached?.key === key) return cached;
 	const members = model.members();
@@ -508,7 +509,7 @@ export function project(model: SwarmReadModel, files = model.files(), absoluteTi
 	if (outcome?.value === "incomplete") stateLine = `incomplete: ${outcome.reason}`;
 	else if (outcome) stateLine = outcome.value.replace(/_/g, " ");
 	else if (restored) stateLine = `restored: ${restored.stopped} stopped, ${restored.owed} owed`;
-	else stateLine = model.completion(absoluteTime);
+	else stateLine = model.completion(compact);
 	const empty = members.every(m => m.role === "coordinator") && messages.length === 0;
 	const projected = { key, counts, goal: goal || "(no goal yet)", threads, attention, systemAttention: system, unaddressed: loose, reel, stateLine, empty };
 	memo.set(model, projected);

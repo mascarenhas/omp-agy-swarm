@@ -63,7 +63,8 @@ async function expectBusyWorkerAside(retry: boolean): Promise<void> {
 			{ when: '^tool:\\s*\\{"seq":2,', times: 1, reply: { tools: [tool("jobs_probe", { action: "release_busy" })] } },
 			{ when: '"completion":"accepted"', reply: { text: "Mid-turn reply verified" } },
 			{ when: reply, whenNot: "Cannot finish:", reply: { tools: [finish] } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", times: retry ? 1 : 0, reply: { status: 400, text: "overloaded_error: Overloaded" } },
@@ -105,7 +106,8 @@ test("compiled worker handles a stop-boundary aside in its original loop", async
 			{ when: '^tool:\\s*\\{"seq":2,', times: 1, reply: { tools: [tool("jobs_probe", { action: "release_busy" })] } },
 			{ when: '"completion":"accepted"', reply: { text: "Verified" } },
 			{ when: reply, whenNot: "Cannot finish:", reply: { tools: [finish] } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [tool("bash", { command: "touch mid-turn-busy; echo WORKER-WORK-DONE" })] } },
@@ -133,7 +135,8 @@ test("compiled swarm kill fences the native aside before abort can restart the w
 			{ when: "^user:.*start-native-jobs$", reply: { tools: [tool("swarm", { action: "add", name: "worker", brief: "Start the held command.", model: "mock/worker-a" })] } },
 			{ when: '"added"', reply: { tools: [tool("jobs_probe", { action: "await_busy" })] } },
 			{ when: "^tool: JOBS-PROBE-await_busy", reply: { tools: [tool("post_message", { text: `@worker ${question}` })] } },
-			{ when: '^tool:\\s*\\{"seq":2,', times: 1, reply: { tools: [tool("swarm", { action: "kill", name: "worker" })] } },
+			{ when: '^tool:\\s*\\{"seq":2,', times: 1, reply: { tools: [tool("jobs_probe", { action: "await_aside" })] } },
+			{ when: "^tool: JOBS-PROBE-await_aside", reply: { tools: [tool("swarm", { action: "kill", name: "worker" })] } },
 			{ when: '"completion":"accepted"', reply: { text: "Verified" } },
 			{ when: "^tool:", reply: { tools: [finish] } },
 		] },
@@ -185,20 +188,20 @@ for (const mode of ["print", "json", "cli-wait"] as const) {
 	}, 60_000);
 }
 
-test("compiled print: cancelling Main's last job returns to the swarm gate instead of exiting early", async () => {
+test("compiled print: at the job cap, cancelling Main's last job returns to the swarm gate instead of exiting early", async () => {
 	const { rows, outcome, diagnostic } = await probe({
 		coord: { rules: [
-			{ when: "^user:.*start-native-jobs$", reply: { tools: [tool("swarm", { action: "add", name: "worker", brief: "Hold for instructions.", model: "mock/worker-a" })] } },
-			{ when: '"added"', reply: { tools: [tool("jobs_probe", { action: "hold" })] } },
-			{ when: "^tool: JOBS-PROBE-hold", reply: { text: "My job is still pending" } },
+			// Main's own job takes the only slot, so the swarm cannot hold the run open itself.
+			{ when: "^user:.*start-native-jobs$", reply: { tools: [tool("jobs_probe", { action: "hold" })] } },
+			{ when: "^tool: JOBS-PROBE-hold", reply: { tools: [tool("swarm", { action: "add", name: "worker", brief: "Hold for instructions.", model: "mock/worker-a" })] } },
+			{ when: '"added"', reply: { text: "My job is still pending" } },
 			{ when: "Your native background work ended without waking you", reply: { tools: [tool("swarm", { action: "finish", abandon: true, summary: "Cancel the remaining worker." })] } },
 			{ when: '"completion":"accepted"', reply: { text: "Gate reached" } },
 		] },
 		"worker-a": { rules: [
-			{ when: "You are `worker`", reply: { tools: [tool("post_message", { text: "Holding." })] } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait", { timeout_seconds: 60 })] } },
+			{ when: "You are `worker`", reply: { tools: [tool("bash", { command: "sleep 40", timeout: 45 })] } },
 		] },
-	}, { env: { SWARM_JOBS_CANCEL_MAIN: "1" } });
+	}, { env: { SWARM_JOBS_CANCEL_MAIN: "1" } }, undefined, "async:\n  maxJobs: 1\n");
 	expect(rows.filter(r => r.stage === "main-paused"), diagnostic).toHaveLength(1);
 	expect(rows.filter(r => r.stage === "main-result"), diagnostic).toHaveLength(0);
 	expect(rows.filter(r => r.stage === "gate-reminder"), diagnostic).toHaveLength(1);
@@ -254,13 +257,14 @@ try {
 			{ when: '"added"', reply: { tools: [tool("jobs_probe", { action: "release_worker" })] } },
 			{ when: '"completion":"accepted"', reply: { text: "Worker job verified" } },
 			{ when: "WORKER-JOB-POST", whenNot: "Cannot finish:", reply: { tools: [finish] } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [tool("eval", { language: "js", title: "Try disabled delegation", code })] } },
 			{ when: "Cannot spawn 'task'.*Cannot spawn 'scout'", times: 1, reply: { tools: [tool("bash", { command: "/usr/bin/python3 result.py &", timeout: 30 })] } },
 			{ when: "LATCH-RELEASED-WORKER-NONCE-f43d2b", reply: { tools: [tool("post_message", { text: "@coordinator WORKER-JOB-POST" })] } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 	}, { env: { OMP_SWARM_WORKER_TOOLS: "read,write,bash,eval" } }, cwd => {
 		writeFileSync(join(cwd, "result.py"), `import pathlib, sys, time
@@ -280,8 +284,8 @@ task:
     task: mock/worker-b
     scout: mock/worker-b
 `);
-	expect(rows.filter(r => r.stage === "worker-parked" || r.stage === "worker-woke-job" || r.stage === "worker-result").map(r => r.stage), diagnostic)
-		.toEqual(["worker-parked", "worker-woke-job", "worker-result"]);
+	expect(rows.filter(r => r.stage === "worker-paused" || r.stage === "worker-result").map(r => r.stage), diagnostic)
+		.toEqual(["worker-paused", "worker-result"]);
 	expect(rows.find(r => r.stage === "eval-policy"), diagnostic).toMatchObject({
 		status: "completed", childRefs: [], taskJobs: [],
 		output: expect.stringMatching(/Cannot spawn 'task'.*Cannot spawn 'scout'/s),
@@ -293,11 +297,28 @@ task:
 	expect(outcome).toBe("complete");
 }, 60_000);
 
+test("compiled monitor is not woken by a timer that ended just before finish", async () => {
+	const { rows, outcome, requests, diagnostic } = await probe({
+		coord: { rules: [
+			{ when: "^user:.*start-native-jobs$", reply: { tools: [tool("swarm", { action: "add", role: "monitor", model: "mock/worker-a" })] } },
+			{ when: '"added"', reply: { tools: [tool("bash", { command: "i=0; while [ ! -f ticking ] && [ $i -lt 400 ]; do sleep .02; i=$((i+1)); done; echo TICKING", timeout: 15 })] } },
+			{ when: "^tool: .*TICKING", reply: { tools: [tool("jobs_probe", { action: "finish_on_timer" })] } },
+		], default: { text: "Finished." } },
+		"worker-a": { rules: [
+			{ when: "You are `monitor`", reply: { tools: [tool("bash", { command: "touch ticking; sleep 2 &" })] } },
+		], default: { text: "Sleeping." } },
+	});
+	expect(rows.find(r => r.stage === "timer-ended"), diagnostic).toMatchObject({ status: "completed" });
+	expect(rows.find(r => r.stage === "finished"), diagnostic).toMatchObject({ details: { completion: "accepted" } });
+	expect(requests.filter(r => r.model === "worker-a" && r.rule !== -3), diagnostic).toHaveLength(2);
+	expect(outcome, diagnostic).toBe("complete");
+}, 60_000);
+
 async function checkProcessOwnership(source: "swarm kill" | "native tombstone"): Promise<void> {
 	const stop = source === "native tombstone" ? tool("jobs_probe", { action: "native_stop" }) : tool("swarm", { action: "kill", name: "alpha" });
 	const worker = (name: string): Script[string] => ({
 		rules: [{ when: `You are \`${name}\``, reply: { tools: [tool("bash", { command: `/usr/bin/python3 hold.py ${name} &`, timeout: 30 })] } }],
-		default: { tools: [tool("swarm_wait")] },
+		default: { text: "Waiting." },
 	});
 	const { rows, outcome, diagnostic, roster: members } = await probe({
 		coord: { rules: [

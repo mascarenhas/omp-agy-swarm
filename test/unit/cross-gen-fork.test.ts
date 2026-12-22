@@ -110,7 +110,6 @@ function makeOps(registry: SwarmRegistry, binding: PersistedBinding, deps: Runti
 		caps: fakeCaps,
 		toolCallId: `tc-${Math.random().toString(36).slice(2, 8)}`,
 		signal: undefined,
-		batch: undefined,
 		isWorker: !!workerName,
 	};
 }

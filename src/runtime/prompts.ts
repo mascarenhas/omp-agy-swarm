@@ -1,7 +1,7 @@
 // Worker contract, role block, first message and every runtime-authored text (§8.6, §6.5, §7).
 // PURE: node builtins and board types only.
 
-import type { BoardMessage, WakeMode, WorkspaceRecord } from "../board/types.ts";
+import type { BoardMessage, WorkspaceRecord } from "../board/types.ts";
 
 export interface ContractInput {
 	name: string;
@@ -11,9 +11,7 @@ export interface ContractInput {
 	baseDesc: string;
 	swarmDir: string;
 	backgroundJobs?: boolean;
-	/** The member's provider bills a turn only when it ends, so standby ends the turn (see waits.ts). */
-	turnEndStandby?: boolean;
-	/** Whether omp-autobio context folding is active (brief lives in Foundation Head or pinned fork marker; standby ends turns). */
+	/** Whether omp-autobio context folding is active (brief lives in Foundation Head or pinned fork marker). */
 	autobio?: boolean;
 	/** True when an autobio fork inherited its parent's Foundation Head & Core Identity Profile (contract + brief live in pinned fork marker). */
 	inheritedPrefix?: boolean;
@@ -75,28 +73,6 @@ export function forkPinMarker(input: {
 
 export function workerContract(c: ContractInput): string {
 	const by = c.addedBy || "coordinator";
-	const jobWoke = c.backgroundJobs ? `, or woke:"job" if omp has background work ready to deliver next` : "";
-	const standbyReason = c.autobio
-		? "with autobio enabled, default-mode standby ends the turn so completed turns can fold"
-		: "on your model, standby ends the turn";
-	const waitTool = c.turnEndStandby
-		? `- swarm_wait{mentions_only?, timeout_seconds}: wake yourself on a deadline: sleep until a post names you
-  (mentions_only:false: any post you can see) or timeout_seconds pass. It returns the new posts${jobWoke}.
-  Without timeout_seconds in your default wake mode (when nothing is pending), it returns woke:"end_turn" once per run:
-  ${standbyReason}. Call it on its own: it must be the only tool call of its response.`
-		: `- swarm_wait{mentions_only?, timeout_seconds?}: sleep until a post names you (mentions_only:false: any post you can
-  see; timeout_seconds: at the latest then). It returns the new posts${jobWoke}. Call it on its own:
-  it must be the only tool call of its response.`;
-	const standby = c.turnEndStandby
-		? `5. For standby after posting, end your turn: reply with one short line and no tool call. A post that names you${c.backgroundJobs ? " or your own managed background job finishing" : ""}
-   wakes you with a new message. Use swarm_wait with timeout_seconds only if you must wake yourself on a deadline.
-6. After a wake or swarm_wait result, read any remaining pages with read_board if the result says more posts
-   follow. Act on what is addressed to you, post the outcome, and end your turn again.`
-		: `5. For ordinary standby after posting, end your turn or use untimed swarm_wait{}. Set a timeout only if you must
-   wake yourself on a deadline.${c.backgroundJobs ? " Both directed board posts and the results of your own managed background jobs can wake you." : ""}
-6. After an ordinary wake or swarm_wait result, read any remaining pages with read_board if the result says more
-   posts follow. Act on what is addressed to you, post the outcome, and wait again.`;
-	const whileJobsRun = c.turnEndStandby ? "End your turn" : "End your turn or use swarm_wait{}";
 	return `<swarm_worker>
 You are \`${c.name}\`, a member of a swarm coordinated by \`coordinator\`. \`${by}\` added you. You are a full agent in
 your own conversation. The other members see only what you post on the shared message board.
@@ -106,9 +82,9 @@ Board tools
   a peer, a numbered group's prefix, or @#channel for a whole channel). @all wakes everyone: use it only for a rule
   or interface everyone needs. A post that names nobody may be read by nobody.
 - read_board{since?, limit?, channel?}: read posts after your read cursor (or after \`since\`).
-${waitTool}
 - swarm{action}: "status"; "add" a helper for your own piece (it reports to you and you stay responsible); "kill",
-  "revive", "merge" (for autobio helpers) or "model" a helper you added; "model" with no name to change your own model or effort.
+  "revive", "merge" (for autobio helpers) or "model" a helper you added; "model" with no name to change your own model or effort;
+  "channel" with op:"subscribe" to follow a channel{channel} or choose which posts wake you{wake_mode:"mentions"|"anything"}.
 
 How you work
 1. ${c.autobio
@@ -123,7 +99,10 @@ How you work
 3. Refer to earlier posts by number (#12). Never copy or summarize another member's post into yours.
 4. A mention is a doorbell: mention only who must act next. No thanks, no acknowledgements, no status nobody
    asked for.
-${standby}
+5. When you have posted and have nothing left to do, end your turn: reply with one short line and no tool call. Never
+   poll the board or wait in a tool call. A post that names you${c.backgroundJobs ? " or your own background job finishing" : ""} wakes you with a new message.
+6. After a wake, read any remaining pages with read_board if the message says more posts follow. Act on what is
+   addressed to you, post the outcome, and end your turn again.
 7. Addressed posts (@name, group prefix, @all, or @#channel you subscribe to) can arrive as swarm messages between
    tool batches or at the stop boundary. Handle them within your role and continue your current work unless the
    message changes it. Further addressed pages are pushed automatically; unaddressed posts still arrive through
@@ -136,7 +115,7 @@ ${c.autobio
 			? "Autobiographical context (omp-autobio) is active: you inherited your parent's Foundation Head and compiled memories (read-only profile), and your fork identity marker stays pinned across folds while new turns condense into first-person memory segments. End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
 			: "Autobiographical context (omp-autobio) is active: your brief is pinned in your Core Identity Profile in the Foundation Head across folds while completed turns condense into first-person memory segments (no part of turn 1 is locked). End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
 		: ""}\
-${c.backgroundJobs ? `For long or noisy commands, run them in the background via bash (\`cmd &\`) rather than blocking. Your jobs share your working copy while you edit. Use read proc:// to list your jobs, read proc://<id> to inspect one, or write proc://<id>/kill with empty content to cancel it. ${whileJobsRun} while work runs; omp delivers results, so do not poll.\n` : ""}\
+${c.backgroundJobs ? `For long or noisy commands, run them in the background via bash (\`cmd &\`) rather than blocking. Your jobs share your working copy while you edit. Use read proc:// to list your jobs, read proc://<id> to inspect one, or write proc://<id>/kill with empty content to cancel it. End your turn while work runs; omp delivers results, so do not poll. To check on something later, run \`sleep 180 &\` (beyond 300 s, also raise bash's \`timeout\`) and end your turn: it wakes you when it finishes.\n` : ""}\
 ${workspaceParagraph(c.workspace, c.cwd, c.baseDesc)}
 Swarm directory (shared files; save screenshots under its shots/ folder): ${c.swarmDir}
 </swarm_worker>`;
@@ -225,8 +204,6 @@ export interface WakeTextInput {
 	triggerSeq?: number;
 	nudge?: string;
 	midTurn?: boolean;
-	/** The reader stands by by ending its turn rather than with swarm_wait. */
-	turnEnd?: boolean;
 }
 
 export function wakeText(w: WakeTextInput): string {
@@ -246,15 +223,15 @@ export function wakeText(w: WakeTextInput): string {
 	if (w.posts.length) {
 		lines.push(w.midTurn
 			? "Handle these addressed posts within your role; continue your current work."
-			: `Act on the posts marked "→ @you", post the outcome, then ${w.turnEnd ? "end your turn" : "call swarm_wait"}.`);
+			: 'Act on the posts marked "→ @you", post the outcome, then end your turn.');
 	}
 	return lines.join("\n");
 }
 
-export function nudgeText(addedBy: string, turnEnd = false): string {
+export function nudgeText(addedBy: string): string {
 	return (
 		"[swarm] You were asked something and have not posted. Nobody reads your reply text. Post your result with " +
-		`post_message (start with @${addedBy || "coordinator"}; "[done]" if finished), or ${turnEnd ? "end your turn" : "call swarm_wait"} if there is ` +
+		`post_message (start with @${addedBy || "coordinator"}; "[done]" if finished), or end your turn if there is ` +
 		"truly nothing to report."
 	);
 }
@@ -266,22 +243,24 @@ export function foldResumeReminder(awaitingJobs = false): string {
 		: "Your staged memory fold published; continue your task, then post your result on the board and end your turn.";
 }
 
-/** swarm_wait's answer when standby ends the turn (see waits.ts). */
-export function endTurnNote(coordinator: boolean, mode: WakeMode, jobs: boolean): string {
-	if (coordinator) return "Nothing is waiting for you. End your turn now with a short status for the user; a post that names you wakes you.";
-	const waker = mode === "anything" ? "Any post you can see" : `A post that names you${jobs ? " or your background work finishing" : ""}`;
-	return `Nothing is waiting for you. End your turn now: reply with one short line and no tool call. ${waker} wakes you with a new message.`;
-}
-
 export function waitText(reasons: string[]): string {
-	return `[swarm] The swarm still has outstanding work: ${reasons.join(" ")} Call swarm_wait{} to wait for board activity or quiescence. When the work is finished, use swarm{action:"finish"} and give your final answer.`;
+	return `[swarm] The swarm still has outstanding work: ${reasons.join(" ")} You need not do anything until it reports: end your turn again, and you are told what happened. When the work is finished, use swarm{action:"finish"} and give your final answer.`;
 }
 
-export const STALL_NOTE =
-	"Every member is waiting and nothing is addressed to you. Hand out the next step by name, or finish.";
-export const QUIESCENT_NOTE = "Every member is waiting. These posts were not addressed to you; read them and decide.";
-export const INCOMPLETE_NOTE = "Stop waiting. Report what is unfinished and end your turn.";
-export const HEADLESS_HINT = "call swarm_wait to wait for members; a stop while they work is refused";
+export const QUIESCENT_NOTE = "Every worker is idle, and the posts below were not addressed to you; read them and decide.";
+export const FINISH_RETRY_NOTE = 'The work that blocked finish is over. Call swarm{action:"finish"} again if everything is done.';
+export const HEADLESS_HINT = "end your turn to wait for members; their posts wake you, and the run stays open while they work";
+
+export function stallNote(members: string[]): string {
+	return (
+		`${members.length ? `Every worker is idle and nothing is unread (${members.join("; ")})` : "No worker is left and nothing is unread"}. ` +
+		"Hand out the next step by name, finish, or say what you need."
+	);
+}
+
+export function incompleteNote(reason: string): string {
+	return `The run is ending as incomplete: ${reason}. Start nothing new; report what is unfinished and end your turn.`;
+}
 
 export function failureNotice(name: string, kind: string, text: string, model: string, effort: string): string {
 	return (

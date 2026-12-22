@@ -1,6 +1,6 @@
 // I7 model/effort switching with the SW-04 corrections (recovery by actual resulting state).
 
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,41 +17,29 @@ afterEach(async () => {
 	await h?.close();
 });
 
-const waits: Record<string, string[]> = {};
-function waiter(name: string) {
-	waits[name] = [];
-	return async (t: TurnCtx) => {
-		if (t.input.includes("You are `")) await t.call("post_message", { text: "ready" });
-		for (;;) {
-			const r = await t.call("swarm_wait", { timeout_seconds: 60 });
-			waits[name]?.push(String(r.details.woke));
-			if (r.details.woke !== "post" && r.details.woke !== "nudge" && r.details.woke !== "notice") return;
-			if (r.details.woke === "post") await t.call("post_message", { text: "@coordinator ack" });
-		}
-	};
-}
-
-async function parked(name: string, model = "mock/worker-a", effort = "low") {
-	h.factory.brains.set(name, waiter(name));
+async function idle(name: string, model = "mock/worker-a", effort = "low") {
+	h.factory.brains.set(name, async (t: TurnCtx) => {
+		await t.call("post_message", { text: t.input.includes("You are `") ? "ready" : "@coordinator ack" });
+	});
 	await h.swarm({ action: "add", name, brief: "x", model, effort });
-	await until(() => h.member(name).phase === "parked", 2000, `${name} parked`);
+	await until(() => h.member(name).phase === "idle", 2000, `${name} idle`);
 }
 
 describe("switch (I7, SW-04)", () => {
-	test("effort-only change on a parked worker is immediate and keeps it parked", async () => {
+	test("effort-only change on an idle worker is immediate and does not wake it", async () => {
 		h = new Harness();
-		await parked("w");
+		await idle("w");
 		const r = await h.swarm({ action: "model", name: "w", effort: "high" });
 		const sw = (r.details.switched as { effort: string; resumed: boolean }[])[0];
 		expect(sw?.effort).toBe("high");
 		expect(sw?.resumed).toBe(false);
-		expect(h.member("w").phase).toBe("parked");
+		expect(h.member("w").phase).toBe("idle");
 		expect(h.session("w").model?.id).toBe("worker-a");
 	});
 
-	test("parked worker: claim switch, abort, switch, exactly one resume carrying a post from meanwhile", async () => {
+	test("idle worker: the switch keeps its session, then exactly one wake carries a post from meanwhile", async () => {
 		h = new Harness();
-		await parked("w");
+		await idle("w");
 		const original = h.session("w");
 		const gen = h.member("w").gen;
 		h.factory.switchModes.set("w", "slow");
@@ -69,16 +57,15 @@ describe("switch (I7, SW-04)", () => {
 		expect(h.factory.created).toHaveLength(1);
 		expect(h.member("w").gen).toBe(gen);
 		expect(h.member("w").agentId).toBe(original.agentId);
-		await until(() => s.inputs.length === 2, 1000, "one resume");
-		expect(s.inputs[1]).toContain("Your model is now mock/worker-b (high)");
+		await until(() => s.inputs.length === 2, 1000, "one wake");
 		expect(s.inputs[1]).toContain("new info");
-		// The parked call returned woke:"switch" (recorded) before the run was aborted (H9).
-		expect(s.entries.some(e => e.message?.role === "toolResult" && JSON.stringify(e.message.content).includes('\\"woke\\":\\"switch\\"'))).toBe(true);
+		await settle(10);
+		expect(s.inputs).toHaveLength(2);
 	});
 
 	test("kill during a switch wins: no resume, no roster model change", async () => {
 		h = new Harness();
-		await parked("w");
+		await idle("w");
 		h.factory.switchModes.set("w", "slow");
 		const switching = h.swarm({ action: "model", name: "w", model: "mock/worker-b" });
 		await until(() => h.member("w").phase === "switching", 1000, "switching");
@@ -92,7 +79,7 @@ describe("switch (I7, SW-04)", () => {
 
 	test("an exception after the host switched reads back the actual model and restores a viable phase", async () => {
 		h = new Harness();
-		await parked("w");
+		await idle("w");
 		h.factory.switchModes.set("w", "throw-after");
 		const r = await h.swarm({ action: "model", name: "w", model: "mock/worker-b" });
 		const err = (r.details.errors as { error: string }[])[0]?.error ?? "";
@@ -100,9 +87,9 @@ describe("switch (I7, SW-04)", () => {
 		const m = h.member("w");
 		expect(m.model).toBe("mock/worker-b");
 		expect(m.op).toBeUndefined();
-		expect(["idle", "starting", "working", "parked"]).toContain(m.phase);
-		await until(() => h.session("w").inputs.length === 2, 1000, "resumed with the failure note");
-		expect(h.session("w").inputs[1]).toContain("you are on mock/worker-b");
+		expect(m.phase).toBe("idle");
+		await h.post("@w carry on");
+		await until(() => h.session("w").inputs.length === 2, 1000, "still wakes");
 	});
 
 	test("effort switch on a failed idle worker clears the failure and resumes it (resumed: true)", async () => {
@@ -124,10 +111,10 @@ describe("switch (I7, SW-04)", () => {
 	test("missing credentials leave the member untouched", async () => {
 		h = new Harness();
 		h.binding.models_ = [...MODELS, { provider: "mock", id: "noauth", reasoning: true }];
-		await parked("w");
+		await idle("w");
 		const r = await h.swarm({ action: "model", name: "w", model: "mock/noauth" });
 		expect(String((r.details.errors as { error: string }[])[0]?.error)).toContain("credentials");
-		expect(h.member("w").phase).toBe("parked");
+		expect(h.member("w").phase).toBe("idle");
 		expect(h.member("w").model).toBe("mock/worker-a");
 	});
 
@@ -150,7 +137,7 @@ describe("switch (I7, SW-04)", () => {
 
 	test("out-of-band model change is read back and reported", async () => {
 		h = new Harness();
-		await parked("w");
+		await idle("w");
 		const s = h.session("w");
 		s.model = MODELS[2];
 		s.emit({ type: "model_changed" });
@@ -201,13 +188,32 @@ describe("switch (I7, SW-04)", () => {
 		expect(h.binding.effort).toBe("high");
 	});
 
-	test("a coordinator with a scheduled self switch cannot park; a late interactive completion leaves effort alone (H4)", async () => {
+	for (const failed of [false, true]) {
+		test(`held headless run: ${failed ? "a failed turn applies no switch" : "a switch that does not finish starts no turn"}, and the run ends`, async () => {
+			h = new Harness();
+			const work = Promise.withResolvers<void>();
+			h.factory.brains.set("w", () => work.promise);
+			h.startTurn();
+			await h.swarm({ action: "add", name: "w", brief: "x" });
+			await until(() => h.binding.held, 1000, "held");
+			h.binding.setModelResult = "hang";
+			const setModel = spyOn(h.binding, "setModel");
+			await h.swarm({ action: "model", model: "mock/worker-a", effort: "low" });
+			h.endTurn(failed ? "error" : "stop");
+			await until(() => !h.binding.held, 1000, "released");
+			expect(setModel).toHaveBeenCalledTimes(failed ? 0 : 1);
+			expect(h.rt.outcome).toMatchObject(failed
+				? { value: "coordinator_failed", terminal: true }
+				: { value: "incomplete", terminal: true, reason: expect.stringContaining("model switch did not finish") });
+			expect(h.binding.wakes).toEqual([]);
+			work.resolve();
+		});
+	}
+
+	test("a late interactive completion of a coordinator self switch leaves effort alone (H4)", async () => {
 		h = new Harness({ mode: "tui" });
 		await h.post("x");
 		await h.swarm({ action: "model", model: "mock/worker-b", effort: "low" });
-		const w = await h.call("swarm_wait", {});
-		expect(w.details.woke).toBe("switch");
-		expect(h.rt.coordinator.phase).not.toBe("parked");
 		const slow = Promise.withResolvers<void>();
 		h.binding.setModelDelay = slow.promise;
 		h.rt.onMainAgentStart();
@@ -241,7 +247,6 @@ describe("before any swarm exists (M3)", () => {
 				caps: fakeCaps,
 				toolCallId: "t1",
 				signal: undefined,
-				batch: undefined,
 				isWorker: false,
 			};
 			const effort = await swarmOp(ctx, { action: "model", effort: "low" });
@@ -296,15 +301,15 @@ describe("before any swarm exists (M3)", () => {
 		expect(h.session("fable").opts.unsetEffort).toBe(true);
 		expect(String((unsupportedAdd.details.notes as string[])?.[0] ?? "")).toContain("'persistent' → default");
 
-		// Switching a parked worker from high to persistent on an unsupported model clears effort to default.
-		await parked("w", "mock/worker-limited", "high");
+		// Switching an idle worker from high to persistent on an unsupported model clears effort to default.
+		await idle("w", "mock/worker-limited", "high");
 		const sw = await h.swarm({ action: "model", name: "w", effort: "persistent" });
 		expect(sw.isError).toBeUndefined();
 		expect(h.session("w").thinkingLevel).toBeUndefined();
 		expect(h.member("w").effort).toBe("");
 
-		// Switching a parked worker from mock/worker-persistent:persistent to mock/worker-limited clears effort via inherit.
-		await parked("wp", "mock/worker-persistent", "persistent");
+		// Switching an idle worker from mock/worker-persistent:persistent to mock/worker-limited clears effort via inherit.
+		await idle("wp", "mock/worker-persistent", "persistent");
 		const swModel = await h.swarm({ action: "model", name: "wp", model: "mock/worker-limited" });
 		expect(swModel.isError).toBeUndefined();
 		expect(h.session("wp").model?.id).toBe("worker-limited");
@@ -312,7 +317,7 @@ describe("before any swarm exists (M3)", () => {
 		expect(h.member("wp").effort).toBe("");
 
 		// Second-generation add and fork from a differently configured source inherit the caller's unset effort explicitly.
-		await parked("hi", "mock/worker-a", "high");
+		await idle("hi", "mock/worker-a", "high");
 		const hiFile = join(h.dir, "sessions", h.member("hi").sessionFile!);
 		mkdirSync(join(h.dir, "sessions"), { recursive: true });
 		writeFileSync(hiFile, `${JSON.stringify({ type: "session", version: 3, id: h.member("hi").conversationId, timestamp: new Date().toISOString(), cwd: h.dir })}\n`);

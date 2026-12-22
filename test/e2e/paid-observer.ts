@@ -49,14 +49,10 @@ export default function observe(pi: ExtensionAPI): void {
 				const swarmArgs = args && { action: args.action, name: args.name, n: args.n, fork: args.fork,
 					tasks: Array.isArray(args.tasks) ? args.tasks.length : undefined,
 					channels: Array.isArray(args.channels) ? args.channels.length : undefined };
-				const timeout = (ev.toolName === "swarm_wait" ? ev.args as { timeout_seconds?: unknown } | undefined : undefined)?.timeout_seconds;
-				write({ ...base, tool: ev.toolName, callId: ev.toolCallId, swarmArgs, timeoutSeconds: typeof timeout === "number" ? timeout : undefined });
+				write({ ...base, tool: ev.toolName, callId: ev.toolCallId, swarmArgs });
 				break;
 			}
 			case "tool_execution_end":
-				// Snapshot exact owner work before recording Main's wait result, not
-				// only on the next periodic sample (which may be after a job ends).
-				if (id === "Main" && ev.toolName === "swarm_wait") sample();
 				write({ ...base, tool: ev.toolName, callId: ev.toolCallId, isError: ev.isError,
 					text: contentText(ev.result?.content).slice(0, 8000) });
 				break;
@@ -70,6 +66,9 @@ export default function observe(pi: ExtensionAPI): void {
 						if (marker) write({ kind: "response", id, text: marker });
 					}
 				} else if (m.role === "custom") {
+					// Snapshot exact owner work before recording what woke Main, not
+					// only on the next periodic sample (which may be after a job ends).
+					if (id === "Main" && m.customType === "swarm-wake") sample();
 					write({ ...base, customType: m.customType, text: contentText(m.content).slice(0, 8000) });
 				}
 				break;
@@ -111,7 +110,7 @@ export default function observe(pi: ExtensionAPI): void {
 			pi.events.on(TASK_SUBAGENT_PROGRESS_CHANNEL, (data: unknown) => {
 				const { progress: p } = data as SubagentProgressPayload;
 				if (p.id) write({ kind: "progress", id: p.id, agent: p.agent, status: p.status, tool: p.currentTool,
-					intent: p.currentToolIntent, model: p.resolvedModel, effort: p.resolvedThinkingLevel });
+					model: p.resolvedModel, effort: p.resolvedThinkingLevel });
 			}),
 			pi.events.on(TASK_SUBAGENT_EVENT_CHANNEL, (data: unknown) => {
 				const { id, event } = data as SubagentEventPayload;

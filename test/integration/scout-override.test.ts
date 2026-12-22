@@ -44,16 +44,15 @@ test("only the coordinator sets scout policy; reset and partial replacement pres
 	}
 });
 
-test("shutdown checkpoints late direct bills without rewriting the parked phase; reopen keeps spend evidence", async () => {
+test("shutdown checkpoints late direct bills ; reopen keeps spend evidence", async () => {
 	const h = new Harness({ mode: "tui", env: { maxCostUsd: 1 } });
 	const drain = Promise.withResolvers<void>();
 	try {
 		h.factory.brains.set("worker", async t => {
 			await t.call("post_message", { text: "Standing by." });
-			await t.call("swarm_wait", {});
 		});
 		await h.swarm({ action: "add", name: "worker", brief: "Park." });
-		await until(() => h.member("worker").phase === "parked", 1000, "worker parked");
+		await until(() => h.member("worker").phase === "idle", 1000, "worker idle");
 		const session = h.session("worker");
 		const before = h.member("worker").stats.cost;
 		const postCount = h.rt.board.head;
@@ -72,7 +71,6 @@ test("shutdown checkpoints late direct bills without rewriting the parked phase;
 		h.reopen();
 		expect(h.rt.coordinator.stats).toMatchObject({ tokens: 17, cost: 0.02 });
 		expect(h.member("worker").stats.cost).toBeCloseTo(before + 0.03, 10);
-		expect(h.member("worker").lastPark?.mode).toBe("mentions");
 		expect(h.rt.spendView().unknown).toMatch(/worker.*7 tokens without a price/);
 		expect(h.rt.spendExceeded()).toBe(true);
 		expect((await h.swarm({ action: "add", name: "denied", brief: "Never start." })).isError).toBe(true);

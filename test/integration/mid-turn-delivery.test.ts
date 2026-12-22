@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { LIMITS } from "../../src/env.ts";
 import { stopGate } from "../../src/runtime/gate.ts";
 import { readFileSync } from "node:fs";
@@ -7,7 +7,7 @@ import { fastTimers, Harness, settle, until } from "../helpers/harness.ts";
 import type { ScriptedSession, ToolOut, TurnCtx } from "../helpers/scripted-session.ts";
 
 let h: Harness;
-beforeAll(() => fastTimers());
+beforeEach(() => fastTimers());
 afterEach(async () => { await h?.close(); });
 
 function latch() {
@@ -64,18 +64,21 @@ function commit(text: string): number {
 	return result.msg.seq;
 }
 
-test("streaming workers get only addressed posts and notices at the next boundary; read/wait don't repeat them", async () => {
+test("streaming workers get only addressed posts and notices at the next boundary; a read or the next wake doesn't repeat them", async () => {
 	h = new Harness();
 	await h.swarm({ action: "channel", op: "create", channel: "parser" });
 	const a = latch();
 	const b = latch();
 	const read: ToolOut[] = [];
+	const later: string[] = [];
 	h.factory.brains.set("group-1", async t => {
-		if (!t.input.includes("You are `group-1`")) return;
+		if (!t.input.includes("You are `group-1`")) {
+			later.push(t.input);
+			return;
+		}
 		await t.call("post_message", { text: "ready-a" });
 		await hold(t, a);
 		read.push(await t.call("read_board"));
-		read.push(await t.call("swarm_wait", { timeout_seconds: 1 }));
 		await t.call("post_message", { text: "Handled the wake." });
 	});
 	const r = await h.swarm({ action: "add", name: "group-1", brief: "Work on the parser.", channels: ["parser"] });
@@ -112,11 +115,12 @@ test("streaming workers get only addressed posts and notices at the next boundar
 	expect(m.lastReadSeq).toBe(channel);
 	expect(m.addressedRead).toBeUndefined();
 	expect(m.notices).toEqual([]);
-	await until(() => m.phase === "parked", 1000, "nothing repeated when waiting");
-	const next = commit("@group-1 after it parked");
-	await until(() => read.length >= 2, 2000, "tool wake");
-	expect(read[1]?.details.woke).toBe("post");
-	expect(seqs(read[1])).toEqual([next]);
+	await until(() => m.phase === "idle", 1000, "idle");
+	const next = commit("@group-1 after it went idle");
+	await until(() => later.length >= 1, 2000, "idle wake");
+	const woken = [...later[0]!.matchAll(/^#(\d+) /gm)].map(match => Number(match[1]));
+	expect(woken).toContain(next);
+	for (const mid of [group, everyone, channel]) expect(woken).not.toContain(mid);
 });
 
 test("batches arriving while a page is pending stay bounded and don't refresh the stuck clock", async () => {
@@ -184,7 +188,7 @@ test("a dropped aside is replayed after a real run end and presented only once",
 	expect(h.rt.memberStatus(m).owed).toEqual([]);
 });
 
-test("read_board presents non-queued posts while swarm_wait does not park behind an aside", async () => {
+test("read_board presents only posts that no queued aside carries", async () => {
 	h = new Harness();
 	const ready = Promise.withResolvers<void>();
 	const go = Promise.withResolvers<void>();
@@ -206,25 +210,6 @@ test("read_board presents non-queued posts while swarm_wait does not park behind
 	expect(seqs(results[0])).not.toContain(queued);
 	expect(h.member("worker").lastReadSeq).toBe(readable);
 	expect(asideContent(h.session("worker"))[0]).toContain("read-collision");
-
-	const waiting = Promise.withResolvers<void>();
-	const arm = Promise.withResolvers<void>();
-	const waitResults: ToolOut[] = [];
-	h.factory.brains.set("waiter", async t => {
-		await t.call("post_message", { text: "ready" });
-		waiting.resolve();
-		await arm.promise;
-		waitResults.push(await t.call("swarm_wait"));
-	});
-	await h.swarm({ action: "add", name: "waiter", brief: "Work." });
-	await waiting.promise;
-	commit("@waiter wait-collision");
-	await until(() => sent("waiter").length === 1);
-	arm.resolve();
-	await until(() => waitResults.length === 1);
-	expect(waitResults[0]?.details.woke).toBe("interrupted");
-	expect(h.session("waiter").waitTransitions).toEqual([]);
-	expect(asideContent(h.session("waiter"))[0]).toContain("wait-collision");
 });
 
 test("a pre-existing tool delivery wins the slot; later mentions inject only after its receipt", async () => {
@@ -254,7 +239,7 @@ test("a pre-existing tool delivery wins the slot; later mentions inject only aft
 	worker.release.resolve();
 });
 
-test("coordinator streaming policy is identical in TUI/RPC, but print/JSON keep the stop gate", async () => {
+test("a busy coordinator gets addressed posts mid-turn in every mode, except while the stop-gate delivers for itself", async () => {
 	for (const mode of ["tui", "rpc", "print", "json"] as const) {
 		h = new Harness({ mode });
 		try {
@@ -266,15 +251,18 @@ test("coordinator streaming policy is identical in TUI/RPC, but print/JSON keep 
 			h.rt.onMainAgentStart();
 			h.rt.commitPost(m, "not addressed to the coordinator");
 			h.rt.commitPost(m, "@coordinator question for main");
-			await settle();
+			await until(() => h.binding.wakes.length === 1, 1000, "one aside");
+			expect(h.binding.wakes[0]?.content).toContain("question for main");
+			expect(h.binding.wakes[0]?.content).not.toContain("not addressed to the coordinator");
+			expect(c.delivery?.receiptTimer).toBeUndefined();
 			if (h.binding.headless) {
-				expect(h.binding.wakes).toEqual([]);
-				expect(c.delivery).toBeUndefined();
-			} else {
+				h.rt.onMainMessageEnd({ ...h.binding.wakes[0]!, role: "custom" });
+				await h.call("read_board", {});
+				const stop = stopGate(h.rt, { signal: new AbortController().signal, lastStopReason: "stop" });
+				await until(() => h.rt.gate.waiting, 1000, "gate is waiting");
+				h.rt.commitPost(m, "@coordinator reported during the stop");
+				expect((await stop)?.reason).toContain("reported during the stop");
 				expect(h.binding.wakes).toHaveLength(1);
-				expect(h.binding.wakes[0]?.content).toContain("question for main");
-				expect(h.binding.wakes[0]?.content).not.toContain("not addressed to the coordinator");
-				expect(c.delivery?.receiptTimer).toBeUndefined();
 			}
 			step.release.resolve();
 		} finally { await h.close(); }
@@ -299,7 +287,7 @@ test("a busy anything-mode narrator gets only addresses, not its idle wake set",
 	await until(() => sent("narrator").length === 1);
 	expect(sent("narrator")[0]?.content).not.toContain("narrator-visible-only");
 	expect(sent("narrator")[0]?.content).toContain("Handle these addressed posts within your role; continue your current work.");
-	expect(sent("narrator")[0]?.content).not.toMatch(/reply on the board|post the outcome|swarm_wait/);
+	expect(sent("narrator")[0]?.content).not.toMatch(/reply on the board|post the outcome/);
 	step.release.resolve();
 });
 
@@ -333,6 +321,7 @@ test("abandon detaches a worker with a queued aside; kill fences its late receip
 });
 
 test("abandon cancels an admitted aside before it can reach the host", async () => {
+	fastTimers({ routeQuietMs: 0 });
 	h = new Harness();
 	await addWorking("worker", latch());
 	const m = h.member("worker");
@@ -346,6 +335,7 @@ test("abandon cancels an admitted aside before it can reach the host", async () 
 });
 
 test("spend and a pending switch are checked again before transferring an admitted aside", async () => {
+	fastTimers({ routeQuietMs: 0 });
 	h = new Harness({ env: { maxCostUsd: 10 } });
 	const step = latch();
 	await addWorking("worker", step);
@@ -716,6 +706,7 @@ test("an RPC coordinator fences a failed run through resumed loops and awaiting 
 });
 
 test("the spend ceiling leaves Main's reporting wakes enabled both idle and mid-turn", async () => {
+	fastTimers({ routeQuietMs: 0 });
 	h = new Harness({ mode: "tui", env: { maxCostUsd: 5 } });
 	await addWorking("worker", latch());
 	const c = h.rt.coordinator;

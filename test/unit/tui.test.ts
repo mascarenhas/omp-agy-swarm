@@ -52,11 +52,10 @@ async function populated(posts = 40) {
 	h = new Harness({ mode: "tui" });
 	h.factory.brains.set("parser", async t => {
 		await t.call("post_message", { text: "@coordinator [done] fail case fixed\nScreenshot: /tmp/x.png | look" });
-		await t.call("swarm_wait", {});
 	});
 	await h.swarm({ action: "title", title: "parser \x1b[2J rewrite \x1b]0;pwn\x07" });
 	await h.swarm({ action: "add", name: "parser", brief: "fix the fail case" });
-	await until(() => h.member("parser").phase === "parked", 1000, "parked");
+	await until(() => h.member("parser").phase === "idle", 1000, "idle");
 	for (let i = 0; i < posts; i++) await h.post(i === 7 ? "evil \x1b[31mred\x1b[0m \u202edir post 7" : `note ${i} 宽`);
 	return new RuntimeReadModel(h.rt);
 }
@@ -162,13 +161,10 @@ describe("overlay", () => {
 		// The interactive coordinator was sent an aside for the worker's report; let it lapse.
 		await until(() => !h.rt.coordinator.delivery, 1000, "aside released");
 		await h.call("read_board", {});
-		h.rt.stall.interactiveStalled = true;
-		const w = h.call("swarm_wait", {});
-		await until(() => h.rt.coordinator.phase === "parked", 1000, "parked");
+		h.rt.stall.stalled = true;
 		expect(widgetLine(model)).toBe("swarm · stalled — waiting for you · /swarm");
 		expect(widgetLine(model, url)).toBe(`${label} · stalled — waiting for you · /swarm`);
-		h.rt.onSessionClear();
-		await w;
+		h.rt.stall.stalled = false;
 		h.member("parser").phase = "stopped";
 		h.rt.changed();
 		expect(widgetLine(model, url)).toMatch(/^swarm · http:\/\/127\.0\.0\.1:40593\/ · restored: 1 stopped, \d+ owed · \/swarm$/);
@@ -224,14 +220,13 @@ test("postedFrames includes coordinator and worker markdown updates, ignores bri
 		await t.call("post_message", {
 			text: "@coordinator [done] fixed\nProgress: Worker milestone\n- **tests**: 12/12 passing\nScreenshot: /tmp/after.png | clean UI",
 		});
-		await t.call("swarm_wait", {});
 	});
 	await h.swarm({
 		action: "add",
 		name: "parser",
 		brief: "Work on parser.\nProgress: this brief example must be ignored\nScreenshot: /tmp/brief.png | ignored",
 	});
-	await until(() => h.member("parser").phase === "parked", 1000, "parked");
+	await until(() => h.member("parser").phase === "idle", 1000, "idle");
 	await h.post("Progress: **Phase 1** kicked off\n- `@parser` owns `src/parser.ts`\n```\nProgress: ignored inside fence\nScreenshot: /tmp/fake.png | ignored\n```");
 	await h.post("Progress: Single-line **done**");
 	const model = new RuntimeReadModel(h.rt);
@@ -269,6 +264,31 @@ test("CoordinatorBinding.notify strips ANSI, OSC, and bidi escapes", () => {
 	const binding = new CoordinatorBinding({} as ExtensionAPI, ctx, undefined);
 	binding.notify("DM → @w: \x1b[2J\x1b]0;PWNED\x07ok\u202e\nnext", "info");
 	expect(seen).toEqual([{ text: "DM → @w: ok next", level: "info" }]);
+});
+
+test("CoordinatorBinding.holdRun reports the end of its job, whoever cancels it, and undefined when omp refuses one", () => {
+	const jobs: AbortController[] = [];
+	let full = false;
+	const ctx = {
+		startAsyncJob: (_label: string, run: (job: { signal: AbortSignal }) => Promise<string>) => {
+			if (full) throw new Error("running job limit reached");
+			const job = new AbortController();
+			run({ signal: job.signal }).catch(() => {});
+			return String(jobs.push(job) - 1);
+		},
+		cancelAsyncJob: (id: string) => jobs[Number(id)]?.abort(),
+	} as unknown as ExtensionContext;
+	const binding = new CoordinatorBinding({} as ExtensionAPI, ctx, undefined);
+	let ended = 0;
+	const hold = () => binding.holdRun(() => ended++);
+	hold();
+	jobs[0]?.abort();
+	expect(ended).toBe(1);
+	hold()?.();
+	expect(ended).toBe(2);
+	expect(jobs[1]?.signal.aborted).toBe(true);
+	full = true;
+	expect(hold()).toBeUndefined();
 });
 
 test("registerCommands.onSessionSwitch re-registers the swarm widget after omp 19.4.10 clears widgets on resume", async () => {

@@ -283,7 +283,7 @@ export class SwarmRegistry {
 			const o = owed(existing);
 			if (!opts.abandon && (live.length || busyOps.length || o.posts.length || o.notices)) {
 				const parts: string[] = [];
-				if (live.length) parts.push(live.map(m => liveWorkReason(m, true)).join(" "));
+				if (live.length) parts.push(live.map(liveWorkReason).join(" "));
 				if (busyOps.length) parts.push(busyOps.map(m => `${m.name} is ${m.op?.kind ?? "busy"}.`).join(" "));
 				if (o.posts.length || o.notices) {
 					const unread = [o.posts.length ? `posts ${o.posts.map(s => `#${s}`).join(", ")}` : "", o.notices ? `${o.notices} notices` : ""].filter(Boolean);

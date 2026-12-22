@@ -173,13 +173,15 @@ describe("package", () => {
 
 describe("prompts", () => {
 	const ws = { mode: "share" as const, path: "/s/workspaces/p", branch: "swarm/sid/p" };
-	test("worker contract names the member, adder, workspace and swarm dir; sole-call wait rule", () => {
+	test("worker contract names the member, adder, workspace and swarm dir, and says how to wait", () => {
 		const t = workerContract({ name: "parser", addedBy: "lead", workspace: ws, cwd: ws.path, baseDesc: "commit abc", swarmDir: "/s" });
 		expect(t).toStartWith("<swarm_worker>\nYou are `parser`");
 		expect(t).toContain("`lead` added you");
 		expect(t).toContain("default @lead");
 		expect(t).toContain("own git worktree at `/s/workspaces/p` on branch `swarm/sid/p`, started from commit abc");
-		expect(t).toContain("it must be the only tool");
+		expect(t).toContain("nothing left to do, end your turn");
+		expect(t).not.toContain("sleep 180 &");
+		expect(workerContract({ name: "parser", addedBy: "lead", workspace: ws, cwd: ws.path, baseDesc: "commit abc", swarmDir: "/s", backgroundJobs: true })).toContain("sleep 180 &");
 		expect(t).toContain("Swarm directory (shared files; save screenshots under its shots/ folder): /s");
 	});
 
@@ -199,7 +201,7 @@ describe("prompts", () => {
 		);
 		const w = wakeText({ name: "p", head: 44, reminders: ["Your context was compacted."], notices: ["lexer failed"], posts: [m], more: true, triggerSeq: 57 });
 		expect(w).toBe(
-			"[swarm] New on the board for you (p) — head #44\n(Your context was compacted.)\n! lexer failed\n#1 coordinator → @you · 21:04:10\n  @p take the tests\nMore posts follow: read_board until \"more\" is false. The post that woke you is #57.\nAct on the posts marked \"→ @you\", post the outcome, then call swarm_wait.",
+			"[swarm] New on the board for you (p) — head #44\n(Your context was compacted.)\n! lexer failed\n#1 coordinator → @you · 21:04:10\n  @p take the tests\nMore posts follow: read_board until \"more\" is false. The post that woke you is #57.\nAct on the posts marked \"→ @you\", post the outcome, then end your turn.",
 		);
 	});
 
@@ -223,11 +225,9 @@ describe("prompts", () => {
 			cwd: ws.path,
 			baseDesc: "commit abc",
 			swarmDir: "/s",
-			turnEndStandby: true,
 			autobio: true,
 		});
 		expect(contract).toContain("Core Identity Profile (Foundation Head above)");
-		expect(contract).toContain("with autobio enabled, default-mode standby ends the turn so completed turns can fold");
 		expect(contract).toContain("Autobiographical context (omp-autobio) is active");
 		expect(contract).toContain("skill://autobio");
 
@@ -247,7 +247,6 @@ describe("prompts", () => {
 			cwd: ws.path,
 			baseDesc: "commit abc",
 			swarmDir: "/s",
-			turnEndStandby: true,
 			autobio: true,
 			inheritedPrefix: true,
 		});

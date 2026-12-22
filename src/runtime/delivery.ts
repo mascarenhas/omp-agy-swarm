@@ -1,12 +1,12 @@
-// Deliveries (§6.5): one pushed delivery per member, bound to its generation. One explicit
-// read can be receipted alongside a host-queued aside without consuming the aside's posts.
-// Cursors advance only on host receipts; unacknowledged work stays pending for replay.
+// The board router (§6.5): bursts of posts coalesce into one pushed delivery per member, bound
+// to its generation. One explicit read can be receipted alongside a host-queued aside without
+// consuming the aside's posts. Cursors advance only on host receipts; nothing is buffered, so
+// unacknowledged work stays pending on the board for replay.
 
 import type { BoardMessage, Page, PageMessage } from "../board/types.ts";
 import { LIMITS, TIMING } from "../env.ts";
-import { type Delivery, type Member, nextDeliveryId, type ReminderKey, roleDefaultMode } from "./member.ts";
+import { type Delivery, type Member, nextDeliveryId, type ReminderKey } from "./member.ts";
 import { firstMessage, nudgeText, wakeText } from "./prompts.ts";
-import { standsByAtTurnEnd } from "./waits.ts";
 import type { SwarmRuntime } from "./runtime.ts";
 import { settleRun, startCycle } from "./settle.ts";
 
@@ -44,59 +44,8 @@ export function briefFromPost(text: string, name: string): string {
 	return /^\s/.test(rest) ? rest.replace(/^[ \t]+/, "") : text;
 }
 
-export function wakePendingFor(rt: SwarmRuntime, m: Member, mode = roleDefaultMode(m.role), limit = Infinity): BoardMessage[] {
+export function wakePendingFor(rt: SwarmRuntime, m: Member, mode = m.idleWakeMode, limit = Infinity): BoardMessage[] {
 	return rt.board.wakePending(m.name, mode, pageFloor(m), m.addressedRead, limit);
-}
-
-export interface PresentedPage {
-	page: Page;
-	notices: string[];
-	reminders: string[];
-	triggerSeq?: number;
-}
-
-/** Builds a wake page and registers a `tool` delivery for the returning swarm_wait / read_board call. */
-export function presentToolResult(
-	rt: SwarmRuntime,
-	m: Member,
-	toolCallId: string,
-	cause: Delivery["cause"],
-	opts: { triggerSeq?: number } = {},
-): PresentedPage {
-	const page = rt.board.page(m.name, m.role, pageFloor(m), { ...LIMITS.wakePage, exclude: m.addressedRead });
-	const notices = m.notices.slice();
-	const reminderEntries = Object.entries(m.reminders) as [ReminderKey, string][];
-	const d: Delivery = {
-		id: nextDeliveryId(),
-		gen: m.gen,
-		kind: "tool",
-		status: "dispatched",
-		since: page.since,
-		through: page.next_since,
-		noticeIds: notices.map(n => n.id),
-		reminderKeys: reminderEntries.map(([k]) => k),
-		toolCallId,
-		carriesPosts: page.messages.length > 0,
-		carriesBrief: false,
-		addressed: hasAddressedPost(m, page.messages),
-		direct: namesDirectly(rt, m, page.messages),
-		cause,
-		runIdAtDispatch: m.runId,
-		dispatchedAt: Date.now(),
-		nudge: false,
-	};
-	m.delivery = d;
-	m.lastDeliveredThrough = d.through;
-	rt.changed();
-	const out: PresentedPage = {
-		page,
-		notices: notices.map(n => n.text),
-		reminders: reminderEntries.map(([, t]) => t),
-	};
-	if (m.droppedNotices > 0) out.notices.unshift(`${m.droppedNotices} earlier notices dropped`);
-	const trigger = opts.triggerSeq;
-	if (trigger !== undefined && !page.messages.some(p => p.seq === trigger)) out.triggerSeq = trigger;
-	return out;
 }
 
 /** Registers a plain own-view read as a `tool` delivery (cursor moves on its receipt). */
@@ -176,7 +125,6 @@ export function acknowledge(rt: SwarmRuntime, m: Member, d: Delivery): void {
 	m.delivery = d.duringAsideRead;
 	m.redeliveryAttempts = 0;
 	m.redeliveryExhausted = false;
-	if (d.kind === "tool" && m.phase === "resuming") m.phase = "working";
 	if (d.carriesBrief) rt.flushStructural();
 	else rt.scheduleFlush();
 	rt.changed();
@@ -214,14 +162,16 @@ export function release(rt: SwarmRuntime, m: Member, why: string, preserveRead =
 	m.delivery = preserveRead ? d.duringAsideRead : undefined;
 	if (m.phase === "starting" && !m.op) m.phase = m.hostWorking ? "working" : "idle";
 	if (d.kind === "aside" || d.kind === "prompt") {
-		if (m.role === "coordinator" && !d.addressedSeqs) {
+		if (m.role === "coordinator" && !d.addressedSeqs && !rt.binding.headless) {
 			m.redeliveryExhausted = true;
 		} else {
 			m.redeliveryAttempts++;
 			const backoff = TIMING.redeliveryMs[m.redeliveryAttempts - 1];
 			if (backoff === undefined) {
 				m.redeliveryExhausted = true;
-				if (m.role !== "coordinator") rt.noticeToCoordinator(
+				if (m.role === "coordinator") {
+					if (!d.addressedSeqs) rt.coordinatorUnreachable(why);
+				} else rt.noticeToCoordinator(
 					m,
 					"delivery",
 					`${m.name} did not receive its wake after ${m.redeliveryAttempts} attempts (${why}); post to it by name or swarm{action:"revive", name:"${m.name}"} to retry.`,
@@ -242,16 +192,21 @@ function streamingAside(rt: SwarmRuntime, m: Member): boolean {
 }
 
 function deliveryAllowed(rt: SwarmRuntime, m: Member, midTurn: boolean): boolean {
-	if (rt.closing || m.killed || m.op || m.waiter || m.phase === "switching") return false;
+	if (rt.closing || m.killed || m.op || m.phase === "switching") return false;
 	if (midTurn && (m.pendingSwitch || (m.role === "coordinator" && rt.coordinatorSwitch))) return false;
 	// omp can continue a failed loop with an aside it already owns. Unless host retry
 	// succeeds, block new wakes in that run, including while it awaits background work.
 	if (m.runSawError && (midTurn || m.awaiting)) return false;
 	if (rt.finishing && (midTurn || m.role === "worker")) return false;
-	// Interactive and RPC Main can still receive reports and wrap up at the ceiling.
+	// The coordinator can still receive reports and wrap up at the ceiling.
 	// Idle wakes and mid-turn asides use the same policy: the ceiling gates non-coordinator wakes.
-	if (m.role === "coordinator") return !rt.binding.headless;
-	return !rt.spendExceeded();
+	if (m.role !== "coordinator") return !rt.spendExceeded();
+	if (!rt.binding.headless) return true;
+	// The stop-gate delivers for itself. An idle headless run can be woken only while it is held
+	// open, and after a terminal outcome only to be told so.
+	if (rt.gate.waiting) return false;
+	if (midTurn) return !rt.outcome?.terminal;
+	return rt.held && (!rt.outcome?.terminal || m.reminders.swarm !== undefined);
 }
 
 function needsBrief(m: Member): boolean {
@@ -259,8 +214,43 @@ function needsBrief(m: Member): boolean {
 }
 
 /** Startup can owe earlier context even though the brief itself has a receipt. */
-export function hasBriefBacklog(m: Member): boolean {
+function hasBriefBacklog(m: Member): boolean {
 	return m.briefPresented && m.addressedRead?.has(m.briefSeq) === true;
+}
+
+/**
+ * A post or notice for `m` opens its coalescing window or extends an open one. Returns whether
+ * it is on its way: queued now, or due when the window (or a redelivery backoff) ends.
+ */
+export function route(rt: SwarmRuntime, m: Member): boolean {
+	const now = Date.now();
+	// While a delivery is in flight there is no timer, but the posts it holds back share a window.
+	if (now >= m.routeAt && (!m.reconcileTimer || !m.routeAt)) m.routeSince = now;
+	m.routeAt = Math.min(now + TIMING.routeQuietMs, m.routeSince + TIMING.routeMaxMs);
+	const before = m.delivery;
+	reconcile(rt, m);
+	return m.reconcileTimer !== undefined || m.delivery !== before;
+}
+
+/** Drops the open window; what it was waiting for stays pending on the board. */
+export function cancelRoute(m: Member): void {
+	clearTimeout(m.reconcileTimer);
+	m.reconcileTimer = undefined;
+	m.routeAt = 0;
+}
+
+function reconcileAt(rt: SwarmRuntime, m: Member, at: number): void {
+	if (m.reconcileTimer && m.reconcileDue === at) return;
+	const opened = !m.reconcileTimer;
+	clearTimeout(m.reconcileTimer);
+	m.reconcileDue = at;
+	m.reconcileTimer = setTimeout(() => {
+		cancelRoute(m);
+		reconcile(rt, m);
+		// An open window is live work, so its end can complete the swarm.
+		if (!m.delivery && !m.reconcileTimer) rt.changed();
+	}, at - Date.now());
+	if (opened) rt.changed(); // its state is now "waking"
 }
 
 /** Starts at most one wake or non-interrupting streaming aside. */
@@ -269,27 +259,19 @@ export function reconcile(rt: SwarmRuntime, m: Member): void {
 	const midTurn = streamingAside(rt, m);
 	if (!deliveryAllowed(rt, m, midTurn)) return;
 	if (midTurn ? needsBrief(m) : m.phase !== "idle" || m.hostWorking || isStreaming(rt, m)) return;
-	const need =
-		m.notices.length > 0 ||
-		(!midTurn &&
-			(needsBrief(m) ||
-				hasBriefBacklog(m) ||
-				m.nudgePending ||
-				m.reminders.resume !== undefined ||
-				m.reminders.fold !== undefined)) ||
-		wakePendingFor(rt, m, midTurn ? "mentions" : roleDefaultMode(m.role), 1).length > 0;
-	if (!need) return;
-	const now = Date.now();
-	if (now < m.notBefore) {
-		if (!m.reconcileTimer) {
-			m.reconcileTimer = setTimeout(() => {
-				m.reconcileTimer = undefined;
-				reconcile(rt, m);
-			}, m.notBefore - now);
-		}
-		return;
-	}
-	admitDelivery(rt, m);
+	// The runtime's own messages are single events: only posts and notices wait for a burst to end.
+	const immediate =
+		!midTurn &&
+		(needsBrief(m) ||
+			hasBriefBacklog(m) ||
+			m.nudgePending ||
+			m.reminders.resume !== undefined ||
+			m.reminders.fold !== undefined ||
+			m.reminders.swarm !== undefined);
+	if (!immediate && m.notices.length === 0 && wakePendingFor(rt, m, midTurn ? "mentions" : m.idleWakeMode, 1).length === 0) return;
+	const at = immediate ? m.notBefore : Math.max(m.notBefore, m.routeAt);
+	if (Date.now() < at) reconcileAt(rt, m, at);
+	else admitDelivery(rt, m);
 }
 
 export function admitDelivery(rt: SwarmRuntime, m: Member): boolean {
@@ -316,6 +298,7 @@ export function admitDelivery(rt: SwarmRuntime, m: Member): boolean {
 		nudge: !midTurn && m.nudgePending,
 		addressedSeqs: midTurn ? [] : undefined,
 	};
+	cancelRoute(m);
 	m.delivery = d;
 	if (!midTurn) m.phase = "starting";
 	rt.changed();
@@ -392,11 +375,9 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 		const reminderEntries: [ReminderKey, string][] = midTurn
 			? m.reminders.compacted === undefined ? [] : [["compacted", m.reminders.compacted]]
 			: Object.entries(m.reminders) as [ReminderKey, string][];
-		// The monitor rearms a timed wait, so it keeps the swarm_wait wording.
-		const turnEnd = m.role !== "monitor" && standsByAtTurnEnd(rt, m);
-		const nudge = d.nudge && m.role === "worker" ? nudgeText(m.addedBy, turnEnd) : undefined;
+		const nudge = d.nudge && m.role === "worker" ? nudgeText(m.addedBy) : undefined;
 		if (!page.messages.length && !notices.length && !reminderEntries.length && !nudge) return cancel(rt, m, d);
-		const trigger = midTurn ? undefined : wakePendingFor(rt, m, roleDefaultMode(m.role), 1)[0]?.seq;
+		const trigger = midTurn ? undefined : wakePendingFor(rt, m, m.idleWakeMode, 1)[0]?.seq;
 		const noticeTexts = notices.map(n => n.text);
 		if (m.droppedNotices > 0) noticeTexts.unshift(`${m.droppedNotices} earlier notices dropped`);
 		text = wakeText({
@@ -409,7 +390,6 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 			triggerSeq: trigger,
 			midTurn,
 			nudge,
-			turnEnd,
 		});
 		d.through = page.next_since;
 		if (d.addressedSeqs) for (const p of page.messages) d.addressedSeqs.push(p.seq);
@@ -435,7 +415,9 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 		rt.binding.sendWake({ customType: "swarm-wake", content: text, display: true, details: { delivery_id: d.id } });
 		if (!midTurn && m.delivery === d) {
 			d.receiptTimer = setTimeout(() => {
-				if (m.delivery === d && m.phase === "starting") release(rt, m, "no receipt");
+				if (m.delivery !== d || m.phase !== "starting") return;
+				release(rt, m, "no receipt");
+				reconcile(rt, m);
 			}, TIMING.coordinatorReceiptMs);
 		}
 		return;

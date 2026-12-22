@@ -1,4 +1,4 @@
-// Session events → steps, activity line, last response's tool-call ids (batch rule) and spend.
+// Session events → steps, activity line and spend.
 // No transcript polling: everything comes from host events (§3.6).
 
 import { LIMITS } from "../env.ts";
@@ -43,39 +43,22 @@ export function messageText(m: HostMessage | undefined): string {
 		.join("");
 }
 
-export function toolCallIds(m: HostMessage): string[] {
-	if (!Array.isArray(m.content)) return [];
-	return m.content.filter((c: ContentBlock) => c.type === "toolCall" && typeof c.id === "string").map(c => c.id as string);
-}
-
 export class ActivityTracker {
 	steps = 0;
 	activity = "";
 	activityKind: "" | "tool" | "thinking" = "";
 	lastEventAt = 0;
-	/** Tool-call ids of the newest assistant response, in emitted order (H12). */
-	lastResponse: string[] = [];
-	/** Recent responses (id → its call list) so a late lookup still finds its batch. */
-	readonly #responses = new Map<string, string[]>();
 
 	touch(now = Date.now()): void {
 		this.lastEventAt = now;
 	}
 
 	onAssistant(message: HostMessage): void {
-		const ids = toolCallIds(message);
-		this.lastResponse = ids;
-		for (const id of ids) this.#responses.set(id, ids);
-		if (this.#responses.size > 256) {
-			const drop = [...this.#responses.keys()].slice(0, this.#responses.size - 256);
-			for (const k of drop) this.#responses.delete(k);
-		}
-		if (ids.length === 0 && Array.isArray(message.content)) {
-			const thinking = message.content.find((c: ContentBlock) => c.type === "thinking" && typeof c.thinking === "string");
-			if (thinking?.thinking) {
-				this.activity = oneLine(thinking.thinking.split("\n")[0] ?? "", LIMITS.activityChars);
-				this.activityKind = "thinking";
-			}
+		if (!Array.isArray(message.content) || message.content.some((c: ContentBlock) => c.type === "toolCall")) return;
+		const thinking = message.content.find((c: ContentBlock) => c.type === "thinking" && typeof c.thinking === "string");
+		if (thinking?.thinking) {
+			this.activity = oneLine(thinking.thinking.split("\n")[0] ?? "", LIMITS.activityChars);
+			this.activityKind = "thinking";
 		}
 	}
 
@@ -92,10 +75,5 @@ export class ActivityTracker {
 	onRunEnd(): void {
 		this.activity = "";
 		this.activityKind = "";
-	}
-
-	/** The batch (tool-call ids in emitted order) a call belongs to, if known. */
-	batchOf(toolCallId: string): string[] | undefined {
-		return this.#responses.get(toolCallId);
 	}
 }

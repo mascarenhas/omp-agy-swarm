@@ -42,7 +42,11 @@ export interface BoardRecord {
 export interface RingSets {
 	/** Members (other than the author, not killed at the post) the post calls on. */
 	readonly mentions: ReadonlySet<string>;
-	/** Members (other than the author, not killed at the post) that can see the post. */
+	/**
+	 * Members (other than the author, not killed at the post) that can see the post, which wakes
+	 * those with wake mode `anything`. A coordinator's `[done]` that calls on nobody ends the work,
+	 * so it holds only narrators.
+	 */
 	readonly sees: ReadonlySet<string>;
 }
 
@@ -85,7 +89,8 @@ export interface FailureRecord {
 	count: number;
 }
 
-export type WakeMode = "working" | "mentions" | "anything";
+/** Which posts wake an idle member: those that call on it, or any it can see. */
+export type WakeMode = "mentions" | "anything";
 
 export interface PendingDeliveryRecord {
 	id: string;
@@ -127,15 +132,13 @@ export interface MemberRecord {
 	session_file: string | null;
 	workspace: WorkspaceRecord;
 	wake_mode: WakeMode;
-	wait_since: number;
-	wait_until?: number | null;
-	last_park?: { mode: WakeMode; since: number; until: number | null } | null;
 	last_read_seq: number;
 	/** Receipted mid-turn posts above the contiguous read cursor. */
 	addressed_read_seqs?: number[];
 	wake_floor?: number;
 	last_nudged_seq: number;
-	last_park_blocked_seq: number;
+	/** Only in rosters written while members could park; their `wake_mode` was that wait's, not a setting. */
+	last_park_blocked_seq?: number;
 	pending_delivery: PendingDeliveryRecord | null;
 	killed: boolean;
 	killed_at?: string | null;

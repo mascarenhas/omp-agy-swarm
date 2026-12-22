@@ -1,21 +1,19 @@
-// Completion, the headless stop-gate, the stall/quiescence guard and the progress budgets (§7,
+// Completion, the headless stop-gate, the one quiescence wake and the progress budgets (§7,
 // SW-03). Completion is derived from the board each time; nothing is stored separately.
 
 import { channelMentions, mentionsOf } from "../board/channels.ts";
-import { TIMING } from "../env.ts";
+import { LIMITS, TIMING } from "../env.ts";
+import { pageFloor, reconcile, release } from "./delivery.ts";
 import { type Delivery, type Member, nextDeliveryId, type ReminderKey } from "./member.ts";
 import { applyCoordinatorSwitch } from "./models.ts";
-import { INCOMPLETE_NOTE, waitText, wakeText } from "./prompts.ts";
+import { FINISH_RETRY_NOTE, incompleteNote, QUIESCENT_NOTE, stallNote, waitText, wakeText } from "./prompts.ts";
 import type { Outcome, SwarmRuntime } from "./runtime.ts";
-import { claim } from "./waits.ts";
-import { pageFloor, release } from "./delivery.ts";
-import { LIMITS } from "../env.ts";
 
 export function isTask(m: Member): boolean {
 	return m.role === "worker" && !m.killed;
 }
 
-/** §7.1: active work, including waiting for a timer or for native background work. */
+/** §7.1: active work, including an open routing window and native background work. */
 export function liveTaskWork(rt: SwarmRuntime): Member[] {
 	const out: Member[] = [];
 	for (const m of rt.members.values()) {
@@ -23,37 +21,21 @@ export function liveTaskWork(rt: SwarmRuntime): Member[] {
 		const live =
 			m.phase === "starting" ||
 			(m.phase === "working" || (m.phase === "idle" && m.hostWorking)) ||
-			m.phase === "resuming" ||
 			m.phase === "switching" ||
 			!!m.op ||
 			!!m.delivery ||
 			m.pendingSteers > 0 ||
 			!!m.session?.hasPendingSteering ||
 			m.reconcileTimer !== undefined ||
-			(m.phase === "parked" && m.waiter?.deadline !== undefined) ||
 			m.awaiting || !!m.session?.wakeSources;
 		if (live) out.push(m);
 	}
 	return out;
 }
 
-export function liveWorkReason(m: Member, finish = false, absoluteTime?: { hour12?: boolean }): string {
-	const deadline = m.waiter?.deadline;
-	if (m.phase === "parked" && deadline !== undefined) {
-		if (absoluteTime) {
-			const time = new Date(deadline).toLocaleTimeString(undefined, { hour12: absoluteTime.hour12, hour: "numeric", minute: "2-digit", second: "2-digit" });
-			return `${m.name} is parked in a timed swarm_wait (wakes at ${time}).`;
-		}
-		const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-		const eta = seconds >= 3600 ? `${Math.ceil(seconds / 3600)}h` : seconds >= 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`;
-		const reason = `${m.name} is parked in a timed swarm_wait (wakes in ~${eta}).`;
-		return finish ? `${reason} Post \`@${m.name} end your turn without rearming the timer\`, wait if the wake is wanted, or use \`finish{abandon:true}\` only to cancel outstanding work intentionally.` : reason;
-	}
+export function liveWorkReason(m: Member): string {
 	if (m.awaiting || m.session?.wakeSources) return `${m.name} is ${m.state === "waiting" ? "waiting on" : "working with pending"} background work.`;
-	if (m.phase === "working" && m.runId > m.settledRun && m.stats.posts > m.postsAtLoopStart) {
-		const reason = `${m.name} posted, but its turn is still open.`;
-		return finish ? `${reason} Call \`swarm_wait{}\`; when it wakes, retry \`finish\` without \`abandon:true\`.` : reason;
-	}
+	if (m.phase === "working" && m.runId > m.settledRun && m.stats.posts > m.postsAtLoopStart) return `${m.name} posted, but its turn is still open.`;
 	return `${m.name} is ${m.detail}.`;
 }
 
@@ -108,19 +90,18 @@ export function completionCurrent(rt: SwarmRuntime): boolean {
 	return isOwedEmpty(owed(rt, d.abandoned ? d.seq : 0));
 }
 
-/** "accepted" or "pending: parser working; unread #41, #44; notices: 1". */
-export function completionLabel(rt: SwarmRuntime, absoluteTime?: { hour12?: boolean }): string {
+/** "accepted" or "pending: parser working; unread #41, #44; notices: 1". `compact` counts instead of listing. */
+export function completionLabel(rt: SwarmRuntime, compact = false): string {
 	if (completionCurrent(rt)) return "accepted";
 	const parts: string[] = [];
 	const live = liveTaskWork(rt);
 	if (live.length) {
-		if (!absoluteTime) parts.push(live.map(m => liveWorkReason(m)).join(" "));
-		else if (live.length === 1) parts.push(liveWorkReason(live[0]!, false, absoluteTime));
-		else parts.push(`${live.length} task workers active`);
+		if (compact && live.length > 1) parts.push(`${live.length} task workers active`);
+		else parts.push(live.map(liveWorkReason).join(" "));
 	}
 	const d = doneMarker(rt);
 	const o = owed(rt, d?.abandoned ? d.seq : 0);
-	if (o.posts.length) parts.push(absoluteTime ? `${o.posts.length} unread` : `unread ${o.posts.map(s => `#${s}`).join(", ")}`);
+	if (o.posts.length) parts.push(compact ? `${o.posts.length} unread` : `unread ${o.posts.map(s => `#${s}`).join(", ")}`);
 	if (o.notices) parts.push(`notices: ${o.notices}`);
 	if (!d) parts.push("no [done] yet");
 	else if (!parts.length) parts.push(`activity after #${d.seq}`);
@@ -144,7 +125,7 @@ export function recordOutcome(rt: SwarmRuntime, value: Outcome["value"], reason:
 	rt.changed();
 }
 
-/** §7.4 declareIncomplete: durable terminal outcome, one stderr line, a parked coordinator is told. */
+/** §7.4 declareIncomplete: durable terminal outcome, one stderr line, a waiting coordinator is told. */
 export function declareIncomplete(rt: SwarmRuntime, reason: string): void {
 	if (rt.outcome?.terminal) return;
 	recordOutcome(rt, "incomplete", reason, true);
@@ -152,7 +133,9 @@ export function declareIncomplete(rt: SwarmRuntime, reason: string): void {
 	const unread = owed(rt).posts.map(s => `#${s}`);
 	rt.log(`omp-agy-swarm: outcome=incomplete (${reason}); live: ${live.join(", ") || "none"}; unread: ${unread.join(", ") || "none"}`);
 	const c = rt.coordinator;
-	if (c.waiter) claim(rt, c, c.waiter.id, "incomplete");
+	if (!rt.held || c.phase !== "idle") return;
+	c.reminders.swarm = incompleteNote(reason);
+	reconcile(rt, c);
 }
 
 function budgetExceeded(rt: SwarmRuntime): boolean {
@@ -246,6 +229,10 @@ export async function stopGate(rt: SwarmRuntime, ev: GateEvent): Promise<GateRes
 			const v = rt.version;
 			switch (decide(rt)) {
 				case "ALLOW":
+					if (rt.stall.armed === "finish" && !rt.outcome?.terminal && !completionCurrent(rt) && !budgetExceeded(rt)) {
+						rt.stall.armed = undefined;
+						return block(rt, `[swarm] ${FINISH_RETRY_NOTE}`);
+					}
 					recordGateCompletion(rt);
 					return undefined;
 				case "DELIVER":
@@ -266,7 +253,7 @@ export async function stopGate(rt: SwarmRuntime, ev: GateEvent): Promise<GateRes
 							declareIncomplete(rt, `the coordinator stopped ${rt.gate.refusals} times while members worked`);
 							return undefined;
 						}
-						return block(rt, waitText(liveTaskWork(rt).map(m => liveWorkReason(m))));
+						return block(rt, waitText(liveTaskWork(rt).map(liveWorkReason)));
 					}
 					await rt.changedSince(v, deadline, ev.signal);
 					if (ev.signal.aborted) return undefined;
@@ -293,88 +280,62 @@ function block(rt: SwarmRuntime, reason: string): GateResult {
 }
 
 // ---------------------------------------------------------------------------
-// Quiescence and the stall guard (§7.4 with SW-03). Evaluated after every state change.
+// Quiescence (§7.4 with SW-03). Evaluated after every state change.
 // ---------------------------------------------------------------------------
 
-function fingerprint(rt: SwarmRuntime): string {
-	const parts: string[] = [];
-	for (const m of rt.members.values()) {
-		if (!isTask(m)) continue;
-		const last = rt.board.postsBy(m.name);
-		parts.push(`${m.name}:${m.state}:${m.failure?.kind ?? ""}:${last[last.length - 1] ?? 0}`);
-	}
-	let headNonRole = 0;
-	for (let i = rt.board.messages.length - 1; i >= 0; i--) {
-		const msg = rt.board.messages[i];
-		const a = msg && rt.members.get(msg.agent);
-		if (msg && !msg.control && (!a || !a.isRoleWorker)) {
-			headNonRole = msg.seq;
-			break;
-		}
-	}
-	return `${parts.join(",")}|${headNonRole}|${rt.coordinator.lastReadSeq}`;
-}
-
-export function stallPayload(rt: SwarmRuntime): Record<string, unknown> {
-	const members = [...rt.members.values()]
-		.filter(isTask)
-		.map(m => {
-			const last = rt.board.postsBy(m.name);
-			const row: Record<string, unknown> = { name: m.name, state: m.state };
-			if (last.length) row.last_post_seq = last[last.length - 1];
-			if (m.failure) row.error = `${m.failure.kind}: ${m.failure.text}`;
-			return row;
-		});
-	return { members };
+/**
+ * The coordinator's turn ended. Running work or unread results arm one wake for when everything
+ * is over; with neither it stays asleep (it may have asked the user something).
+ */
+export function coordinatorStopped(rt: SwarmRuntime): void {
+	const s = rt.stall;
+	const complete = completionCurrent(rt);
+	if (complete) s.armed = undefined;
+	else if (liveTaskWork(rt).length || owed(rt).posts.length) s.armed ??= "work";
+	s.stalled = s.told && !s.armed && !complete;
+	s.told = false;
 }
 
 /**
- * At task quiescence with the coordinator parked: first claim it with a page of unread results
- * or notices (a result addressed to nobody must not stall the run); only an empty board arms the
- * stall timer.
+ * Wakes a sleeping coordinator once the work it left is over: with results nobody addressed to
+ * it, to retry a refused finish, or after `stallMs` because every worker went quiet.
  */
-export function evaluateQuiescence(rt: SwarmRuntime): void {
+export function evaluateQuiescence(rt: SwarmRuntime, settled = false): void {
 	const c = rt.coordinator;
 	const s = rt.stall;
-	const parked = c.phase === "parked" && !!c.waiter;
-	const revivalInFlight = [...rt.members.values()].some(m => m.op?.kind === "revive");
-	if (!parked || rt.closing || liveTaskWork(rt).length || revivalInFlight) {
-		clearTimeout(s.timer);
-		s.timer = undefined;
+	const asleep = c.phase === "idle" && !c.delivery && !c.reconcileTimer && !rt.binding.isStreaming();
+	const over =
+		s.armed !== undefined &&
+		!rt.closing &&
+		!rt.outcome?.terminal &&
+		asleep &&
+		(!rt.binding.headless || rt.held) &&
+		liveTaskWork(rt).length === 0 &&
+		![...rt.members.values()].some(m => m.op?.kind === "revive");
+	const unread = over && owed(rt).posts.length > 0;
+	if (over && !unread && s.armed === "work" && !settled) {
+		s.timer ??= setTimeout(() => {
+			s.timer = undefined;
+			evaluateQuiescence(rt, true);
+		}, TIMING.stallMs);
 		return;
 	}
-	const o = owed(rt);
-	if (!isOwedEmpty(o)) {
-		clearTimeout(s.timer);
-		s.timer = undefined;
-		const w = c.waiter;
-		if (w) claim(rt, c, w.id, o.posts.length ? "post" : "notice", { quiescent: true });
-		return;
+	clearTimeout(s.timer);
+	s.timer = undefined;
+	if (!over) return;
+	if (unread) c.reminders.swarm = QUIESCENT_NOTE;
+	else if (s.armed === "finish") c.reminders.swarm = FINISH_RETRY_NOTE;
+	else {
+		s.told = true;
+		rt.metrics.stall_wakes++;
+		c.reminders.swarm = stallNote(
+			[...rt.members.values()].filter(isTask).map(m => {
+				const last = rt.board.postsBy(m.name).at(-1);
+				return `${m.name} ${m.detail}${last === undefined ? "" : `, last post #${last}`}`;
+			}),
+		);
 	}
-	if (s.timer) return;
-	s.timer = setTimeout(() => {
-		s.timer = undefined;
-		fireStall(rt);
-	}, TIMING.stallMs);
+	s.armed = undefined;
+	c.redeliveryExhausted = false;
+	reconcile(rt, c);
 }
-
-function fireStall(rt: SwarmRuntime): void {
-	const c = rt.coordinator;
-	const w = c.waiter;
-	if (!w || rt.closing || liveTaskWork(rt).length || !isOwedEmpty(owed(rt))) return;
-	const f = fingerprint(rt);
-	const n = rt.stall.counts.get(f) ?? 0;
-	rt.stall.counts.set(f, n + 1);
-	if (n >= 2) {
-		if (rt.binding.headless) declareIncomplete(rt, "stalled twice with no progress");
-		else {
-			rt.stall.interactiveStalled = true;
-			rt.changed();
-		}
-		return;
-	}
-	rt.metrics.stall_wakes++;
-	claim(rt, c, w.id, "stall", { ...stallPayload(rt), ...(n === 1 ? { final: true } : {}) });
-}
-
-export const INCOMPLETE_RESULT = { woke: "incomplete", terminal: true, note: INCOMPLETE_NOTE } as const;

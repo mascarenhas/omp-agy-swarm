@@ -8,8 +8,8 @@ import type { AttentionItem, MemberView, SwarmReadModel, TranscriptSource, ViewF
 import { FileTranscript, LiveTranscript } from "../ui/transcript.ts";
 import { ViewFilesReader } from "../ui/view-files.ts";
 import { pageFloor, wakePendingFor } from "./delivery.ts";
-import { completionLabel } from "./gate.ts";
-import { type Member, roleDefaultMode } from "./member.ts";
+import { completionLabel, liveTaskWork } from "./gate.ts";
+import type { Member } from "./member.ts";
 import type { SwarmRuntime } from "./runtime.ts";
 
 export class RuntimeReadModel implements SwarmReadModel {
@@ -53,7 +53,7 @@ export class RuntimeReadModel implements SwarmReadModel {
 		const rt = this.rt;
 		const posts = rt.board.postsBy(m.name);
 		const last = posts[posts.length - 1];
-		const mode = roleDefaultMode(m.role);
+		const mode = m.idleWakeMode;
 		const owed = m.killed || m.role === "coordinator" ? 0 : rt.board.wakePendingCount(m.name, mode, pageFloor(m), m.addressedRead);
 		return {
 			name: m.name,
@@ -73,7 +73,7 @@ export class RuntimeReadModel implements SwarmReadModel {
 				reason: m.workspace.retained_reason,
 				cleanup: m.workspace.cleanup,
 			},
-			wakeMode: m.phase === "parked" ? m.wakeMode : m.role === "narrator" ? "anything" : "mentions",
+			wakeMode: m.wakeMode,
 			lastReadSeq: m.lastReadSeq,
 			unread: rt.board.uiUnread(m.name, m.role, m.lastReadSeq, m.addressedRead),
 			owed,
@@ -115,8 +115,8 @@ export class RuntimeReadModel implements SwarmReadModel {
 		return this.rt.attention();
 	}
 
-	completion(absoluteTime?: { hour12?: boolean }): string {
-		return completionLabel(this.rt, absoluteTime);
+	completion(compact?: boolean): string {
+		return completionLabel(this.rt, compact);
 	}
 
 	outcome(): { value: string; reason: string } | null {
@@ -168,7 +168,7 @@ export class RuntimeReadModel implements SwarmReadModel {
 	}
 
 	stalled(): boolean {
-		return this.rt.stall.interactiveStalled && this.rt.coordinator.phase === "parked";
+		return this.rt.stall.stalled && liveTaskWork(this.rt).length === 0;
 	}
 
 	coordinatorCursor(): number {

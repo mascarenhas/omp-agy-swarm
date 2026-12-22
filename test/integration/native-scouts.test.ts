@@ -47,7 +47,6 @@ async function compiled(script: Script, options: {
 	highCostModel?: boolean;
 	mockPersistent?: boolean;
 	wideFanout?: boolean;
-	gateWaitSeconds?: number;
 	captureMainLedger?: boolean;
 }) {
 	const root = mkdtempSync(join(tmpdir(), "omp-native-scouts-"));
@@ -68,7 +67,6 @@ async function compiled(script: Script, options: {
 			args: ["--max-time", options.wideFanout ? "80" : "23", "--approval-mode", "yolo"],
 			env: {
 				SWARM_SCOUT_LOG: log, HOME: home, PI_CONFIG_DIR: ".omp", OMP_PROFILE: "", PI_PROFILE: "",
-				OMP_SWARM_GATE_WAIT_SECONDS: options.gateWaitSeconds?.toString(),
 				OMP_SWARM_MAX_COST_USD: options.ceiling, OMP_SWARM_WORKER_TOOLS: undefined,
 				SWARM_SCOUT_EARLY_BILL: options.earlyBill ? "1" : undefined,
 				SWARM_SCOUT_HIGH_COST: options.highCostModel ? "1" : undefined,
@@ -156,7 +154,8 @@ for (const selector of ["operator", "smol", "smol-unsuffixed", "operator-cap", "
 				{ when: "SCOUT-EFFORT-DONE", reply: { tools: [probe("settled")] } },
 				{ when: "^tool: SCOUTS-PROBE-settled$", reply: { tools: [finish] } },
 				{ when: '"completion":"accepted"', reply: { text: "Verified scout effort." } },
-				{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+				{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+				{ when: "^tool:", reply: { text: "Waiting." } },
 			] },
 			"worker-a": { rules: [
 				{ when: "You are `worker`", reply: { tools: [batch(...assignments)] } },
@@ -217,7 +216,8 @@ test("compiled worker scout effort off refuses native per-call model pins", asyn
 			{ when: "SCOUT-OFF-DONE", reply: { tools: [probe("settled")] } },
 			{ when: "^tool: SCOUTS-PROBE-settled$", reply: { tools: [finish] } },
 			{ when: '"completion":"accepted"', reply: { text: "Verified scout effort off." } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [tool("eval", { language: "js", title: "Try a pinned scout with effort off",
@@ -256,7 +256,8 @@ console.log("JUDGE-AUX-RESULT", judgement.ok.bool);
 			{ when: '"killed":\\["worker"\\]', reply: { tools: [probe("retired")] } },
 			{ when: "SCOUTS-PROBE-retired", reply: { tools: [finish] } },
 			{ when: '"completion":"accepted"', reply: { text: "FINISHED-SCOUTS" } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [batch(scout("block-task", "REFUSED-NATIVE-SCOUT", "task"))] } },
@@ -360,7 +361,8 @@ test("compiled scoped scout overrides preserve native profile discovery, setting
 			{ when: '"reviving":\\["worker"\\]', reply: { tools: [tool("post_message", { text: "@worker Run the revived scout REVIVED-REQUEST." })] } },
 			{ when: "PROJECT-REVIVED", whenNot: "Cannot finish", reply: { tools: [finish] } },
 			{ when: '"completion":"accepted"', reply: { text: "ROUTING-FINISHED" } },
-			{ when: "^tool:|^user:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:|^user:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `fresh`", reply: { tools: [batch(scout("New", "NEW-SCOUT"))] } },
@@ -369,7 +371,7 @@ test("compiled scoped scout overrides preserve native profile discovery, setting
 			{ when: "PROJECT-OLD", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator PROJECT-OLD" })] } },
 			{ when: "PROJECT-NEW", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator PROJECT-NEW" })] } },
 			{ when: "PROJECT-REVIVED", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator PROJECT-REVIVED" })] } },
-		], default: { tools: [tool("swarm_wait")] } },
+		], default: { text: "Waiting." } },
 		"worker-b": { rules: [
 			{ when: "OLD-SCOUT", reply: { text: "PROJECT-OLD" } },
 			{ when: "NEW-SCOUT", reply: { text: "PROJECT-NEW" } },
@@ -430,11 +432,12 @@ test("compiled effort-only scout follows a worker model switch and preserves app
 			{ when: "EVAL-SCOUT-DONE", times: 1, reply: { tools: [probe("settled")] } },
 			{ when: "SCOUTS-PROBE-settled", reply: { tools: [finish] } },
 			{ when: '"completion":"accepted"', reply: { text: "Switched scout verified." } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [tool("post_message", { text: "@coordinator READY-FOR-SWITCH" })] } },
-		], default: { tools: [tool("swarm_wait")] } },
+		], default: { text: "Waiting." } },
 		"worker-b": { rules: [
 			{ when: "SWITCHED-EVAL-CHILD", reply: { text: "EVAL-CHILD-RESULT" } },
 			{ when: "RUN-EVAL-SCOUT", reply: { tools: [tool("eval", { language: "js", title: "Use a native scout",
@@ -444,7 +447,7 @@ const pinned = await agent("PINNED-EVAL-CHILD", { agent: "scout", label: "Pinned
 console.log(await pinned.wait());` })] } },
 			{ when: "PINNED-CHILD-RESULT", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator EVAL-SCOUT-DONE" })] } },
 			{ when: '^tool: \\{"seq":', reply: { text: "Waiting after reporting." } },
-		], default: { tools: [tool("swarm_wait")] } },
+		], default: { text: "Waiting." } },
 		"worker-limited": { rules: [{ when: "PINNED-EVAL-CHILD", reply: { text: "PINNED-CHILD-RESULT" } }] },
 	}, {
 		config: concurrentConfig.replace("    scout: [mock/worker-b:low, mock/plain]\n", "")
@@ -474,7 +477,8 @@ test("compiled operator revive bills only new scout journal entries from the reo
 			{ when: "SCOUTS-PROBE-revive-child", reply: { tools: [probe("settled")] } },
 			{ when: "SCOUTS-PROBE-settled", reply: { tools: [finish] } },
 			{ when: '"completion":"accepted"', reply: { text: "Revived scout verified." } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [batch(scout("Warm", "SCOUT-WARM-FIRST"))] } },
@@ -509,7 +513,8 @@ test("compiled worker scout cold revival cannot bypass a spent swarm cap", async
 			{ when: "^user:.*start-native-scouts$", reply: { tools: [add("worker", "Run the cold-revival scout.")] } },
 			{ when: "COLD-SCOUT-DONE", times: 1, reply: { tools: [probe("cold-child")] } },
 			{ when: "SCOUTS-PROBE-cold-child", reply: { text: "Cold revival checked." } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [batch(scout("Cold", "COLD-SCOUT-FIRST"), scout("Parked", "COLD-SCOUT-FIRST"))] } },
@@ -538,7 +543,7 @@ for (const parent of ["worker", "main"] as const) {
 				{ when: '^tool: \\{"title":"Remote Main scouts"\\}$', reply: { tools: [fanout] } },
 				{ when: "Spawned 10 background agents|\"added\"", reply: { tools: [collect] } },
 				{ when: "^tool: SCOUTS-PROBE-remote-(worker|main)$", reply: { tools: [tool("swarm", { action: "status" })] } },
-				{ when: "The swarm still has outstanding work: worker is waiting on background work.", times: 1, reply: { tools: [probe("remote-drain")] } },
+				{ when: "Every worker is idle", times: 1, reply: { tools: [probe("remote-drain")] } },
 				{ whenAny: '"unknown":"coordinator.s mock-remote/worker-b', times: 1, reply: { tools: [probe("remote-drain")] } },
 			], default: { text: "Threaded billing checked." } },
 			"worker-a": { rules: [{ when: "You are `worker`", reply: { tools: [fanout] } }], default: { text: "Waiting for scouts." } },
@@ -546,8 +551,7 @@ for (const parent of ["worker", "main"] as const) {
 		}, {
 			config: threadedConfig, held,
 			wideFanout: true,
-			releaseAt: parent === "main" ? "remote-status" : "remote-stop-blocked",
-			gateWaitSeconds: parent === "worker" ? 1 : undefined,
+			releaseAt: parent === "main" ? "remote-status" : "remote-main-waiting",
 			ceiling: parent === "main" ? "1" : undefined, captureWorkerLedger: parent === "worker",
 		});
 		const bill = rows.find(row => row.stage === "remote-billed");
@@ -577,7 +581,7 @@ for (const parent of ["worker", "main"] as const) {
 			expect(stats?.tokens, diagnostic).toBe(workerLedger.reduce((sum, usage) => sum + usage.totalTokens, 0));
 			expect(stats?.scout_tokens, diagnostic).toBe(raw.reduce((sum, row) => sum + Number(row.tokens), 14));
 			expect(rows.find(row => row.stage === "remote-drained")?.received, diagnostic).toBe(count);
-			expect(rows.filter(row => row.stage === "remote-stop-blocked"), diagnostic).toHaveLength(1);
+			expect(rows.filter(row => row.stage === "remote-main-waiting"), diagnostic).toHaveLength(1);
 			expect(metrics?.outcome.value, diagnostic).toBe("quiescent_no_done");
 			expect(metrics?.spend.unknown, diagnostic).toBeUndefined();
 		}
@@ -706,7 +710,8 @@ for (const mode of ["role-persistent", "shadow-persistent", "literal-persistent"
 				{ when: "^user:.*start-native-scouts$", reply: { tools: [add("worker", "Run persistent scout guard check.")] } },
 				{ when: "SCOUT-PERS-DONE", reply: { tools: [finish] } },
 				{ when: '"completion":"accepted"', reply: { text: "Verified persistent exclusion." } },
-				{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+				{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+				{ when: "^tool:", reply: { text: "Waiting." } },
 			] },
 			"worker-a": { rules: [
 				{ when: "You are `worker`", reply: { tools: [batch(scout("Check", "NATIVE-SCOUT-PERS-GUARD"))] } },
@@ -754,7 +759,8 @@ test("compiled unset caller effort stays unset across fresh add, second-generati
 			] } },
 			{ whenAny: "(?=.*W2-READY)(?=.*FORK-READY)", times: 1, reply: { tools: [finish] } },
 			{ when: '"completion":"accepted"', reply: { text: "Verified unset effort inheritance." } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "The work that blocked finish is over", reply: { tools: [finish] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 		"worker-a": { rules: [
 			{ when: "You are `hi`", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator HI-READY" })] } },

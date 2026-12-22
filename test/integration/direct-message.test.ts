@@ -1,5 +1,5 @@
 // Direct user-to-participant steering (@handle <message>): parsing and runtime delivery
-// across working, parked (swarm_wait), idle, and refused states.
+// across working, idle, and refused states.
 
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { directMessageText, parseDirectMessage } from "../../src/runtime/prompts.ts";
@@ -33,36 +33,6 @@ describe("parseDirectMessage", () => {
 });
 
 describe("steerMember", () => {
-	test("steers a parked worker out of swarm_wait without posting to the board or moving cursors", async () => {
-		h = new Harness({ mode: "tui" });
-		const waitResults: unknown[] = [];
-		const seenInputs: string[] = [];
-		h.factory.brains.set("parser", async t => {
-			seenInputs.push(t.input);
-			if (seenInputs.length === 1) {
-				await t.call("post_message", { text: "@coordinator ready" });
-				const r = await t.call("swarm_wait", {});
-				waitResults.push(r.details.woke);
-			}
-		});
-		await h.swarm({ action: "add", name: "parser", brief: "initial brief" });
-		await until(() => h.member("parser").phase === "parked", 2000, "parked");
-		const headBefore = h.rt.board.head;
-		const cursorBefore = h.member("parser").lastReadSeq;
-		const wakesBefore = h.binding.wakes.length;
-
-		const res = await h.rt.steerMember("parser", "focus on recursion edge cases");
-		expect(res.ok).toBe(true);
-		if (res.ok) expect(res.mode).toBe("steered");
-
-		await until(() => seenInputs.length === 2, 2000, "worker received steering turn");
-		expect(waitResults).toEqual(["interrupted"]);
-		expect(seenInputs[1]).toBe(directMessageText("focus on recursion edge cases"));
-		expect(h.rt.board.head).toBe(headBefore);
-		expect(h.member("parser").lastReadSeq).toBe(cursorBefore);
-		expect(h.binding.wakes.length).toBe(wakesBefore);
-	});
-
 	test("starts a turn on an idle worker and forwards image attachments", async () => {
 		h = new Harness({ mode: "tui" });
 		const seen: string[] = [];
@@ -72,6 +42,8 @@ describe("steerMember", () => {
 		});
 		await h.swarm({ action: "add", name: "ui", brief: "start" });
 		await until(() => h.member("ui").phase === "idle", 2000, "idle");
+		const headBefore = h.rt.board.head;
+		const cursorBefore = h.member("ui").lastReadSeq;
 
 		const img = [{ type: "image" as const, data: "AAAA", mimeType: "image/png", sourcePath: "/tmp/shot.png" }];
 		const res = await h.rt.steerMember("ui", "check spacing", img);
@@ -84,6 +56,9 @@ describe("steerMember", () => {
 		expect(h.session("ui").steers[0]?.text).toBe(directMessageText("check spacing"));
 		// Preserve exact attachment object identity and extra metadata for host attachment-source notices.
 		expect(h.session("ui").steers[0]?.images?.[0]).toBe(img[0]);
+		// A DM is private: nothing on the board, no cursor moved.
+		expect(h.rt.board.head).toBe(headBefore);
+		expect(h.member("ui").lastReadSeq).toBe(cursorBefore);
 	});
 
 	test("steers a busy working worker mid-turn at the next boundary", async () => {
@@ -132,34 +107,6 @@ describe("steerMember", () => {
 		h.member("b").phase = "idle";
 		h.member("b").stats.cost = 2;
 		expect(await h.rt.steerMember("b", "hi")).toMatchObject({ ok: false, error: expect.stringContaining("spend ceiling") });
-	});
-
-	test("DM queued right before swarm_wait wakes immediately instead of parking indefinitely", async () => {
-		h = new Harness({ mode: "tui" });
-		const beforeWait = Promise.withResolvers<void>();
-		const waitResults: unknown[] = [];
-		const seenInputs: string[] = [];
-		h.factory.brains.set("parser", async t => {
-			seenInputs.push(t.input);
-			if (seenInputs.length === 1) {
-				await t.call("post_message", { text: "@coordinator ready" });
-				await beforeWait.promise;
-				const r = await t.call("swarm_wait", {});
-				waitResults.push(r.details.woke);
-			}
-		});
-		await h.swarm({ action: "add", name: "parser", brief: "start" });
-		await until(() => h.rt.board.head >= 2 && h.member("parser").phase === "working", 2000, "posted and still working");
-		expect(h.member("parser").waiter).toBeUndefined();
-
-		const res = await h.rt.steerMember("parser", "do not park");
-		expect(res.ok).toBe(true);
-		expect(h.session("parser").hasPendingSteering).toBe(true);
-
-		beforeWait.resolve();
-		await until(() => seenInputs.length === 2, 2000, "worker drained DM without parking");
-		expect(waitResults).toEqual(["interrupted"]);
-		expect(seenInputs[1]).toBe(directMessageText("do not park"));
 	});
 
 	test("dropped or rejected DM returns failure instead of a false receipt", async () => {
@@ -222,7 +169,6 @@ describe("steerMember", () => {
 				return;
 			}
 			await t.call("post_message", { text: "@coordinator [done] handled delayed DM" });
-			await t.call("swarm_wait", {});
 		});
 		await h.swarm({ action: "add", name: "ui", brief: "start" });
 		await until(() => h.member("ui").phase === "idle", 2000, "idle");
@@ -237,14 +183,14 @@ describe("steerMember", () => {
 			if (pending.ok) expect(pending.mode).toBe("pending");
 			expect(h.member("ui").pendingSteers).toBe(1);
 
-			// Release dispatch after confirmation timed out; worker runs DM and then parks in untimed swarm_wait.
+			// Release dispatch after confirmation timed out; the worker runs the DM and goes idle.
 			gate.resolve();
-			await until(() => turns === 2 && h.member("ui").phase === "parked", 2000, "worker handled DM and parked");
+			await until(() => turns === 2 && h.member("ui").phase === "idle", 2000, "worker handled DM and idle");
 			expect(h.member("ui").pendingSteers).toBe(0);
 			await until(() => !h.rt.coordinator.delivery, 1000, "aside released");
 			await h.call("read_board", {});
 
-			// Normal finish must now succeed even though the idle prompt promise stays open while parked.
+			// Normal finish must now succeed after the late confirmation.
 			const fin = await h.swarm({ action: "finish", summary: "all done" });
 			expect(fin.isError).toBeUndefined();
 		} finally {

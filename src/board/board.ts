@@ -44,6 +44,8 @@ export interface MemberDirectory {
 }
 
 const EMPTY: ReadonlySet<string> = new Set();
+
+const isDone = (msg: BoardMessage): boolean => msg.agent === "coordinator" && msg.text.trimStart().startsWith("[done]");
 const NO_RING: RingSets = { mentions: EMPTY, sees: EMPTY };
 
 export function boardTime(ms: number): string {
@@ -166,7 +168,7 @@ export class Board {
 
 	#indexAuthor(msg: BoardMessage): void {
 		pushTo(this.#byAuthor, msg.agent, msg.seq);
-		if (msg.agent === "coordinator" && msg.text.trimStart().startsWith("[done]")) this.#done.push(msg.seq);
+		if (isDone(msg)) this.#done.push(msg.seq);
 	}
 
 	#fixRing(msg: BoardMessage): void {
@@ -259,6 +261,7 @@ export class Board {
 			if (mentionsIn(msg.text, m.name, set, active)) mentionSet.add(m.name);
 			if (seesIn(m.name, set, msg, active)) seeSet.add(m.name);
 		}
+		if (isDone(msg) && mentionSet.size === 0) for (const m of this.#dir.boardMembers()) if (m.role !== "narrator") seeSet.delete(m.name);
 		return { mentions: mentionSet, sees: seeSet };
 	}
 
@@ -303,7 +306,6 @@ export class Board {
 	/** Posts after `floor` that ring `name` under `mode` (decided at each post). */
 	wakePending(name: string, mode: WakeMode, floor: number, exclude?: ReadonlySet<number>, limit = Infinity): BoardMessage[] {
 		const out: BoardMessage[] = [];
-		if (mode === "working") return out;
 		const seqs = (mode === "mentions" ? this.#rung.mentions : this.#rung.sees).get(name) ?? [];
 		for (let i = firstAfter(seqs, floor); i < seqs.length && out.length < limit; i++) {
 			const seq = seqs[i]!;
@@ -314,7 +316,6 @@ export class Board {
 
 	/** How many posts `wakePending` would return, without visiting them. */
 	wakePendingCount(name: string, mode: WakeMode, floor: number, exclude?: ReadonlySet<number>): number {
-		if (mode === "working") return 0;
 		const seqs = (mode === "mentions" ? this.#rung.mentions : this.#rung.sees).get(name) ?? [];
 		let n = seqs.length - firstAfter(seqs, floor);
 		if (n && exclude) for (const seq of exclude) if (seq > floor && seqs[firstAfter(seqs, seq - 1)] === seq) n--;

@@ -24,7 +24,6 @@ import {
 	postMessageOp,
 	readBoardOp,
 	swarmOp,
-	swarmWaitOp,
 	type ToolResult,
 } from "../../src/tools/ops.ts";
 import { buildSchemas, type Zod } from "../../src/tools/schemas.ts";
@@ -88,6 +87,9 @@ export class FakeBinding implements CoordinatorPort {
 	wakes: CustomWakeMessage[] = [];
 	notes: string[] = [];
 	streaming = false;
+	/** Whether the runtime holds the headless run open; `refuseHold` emulates the host's job cap. */
+	held = false;
+	refuseHold = false;
 	pendingSelfSwitch: PendingSwitch | undefined;
 	setModelResult: boolean | "throw" | "hang" = true;
 	/** When set, setModel completes only after this promise resolves (a slow host switch). */
@@ -159,6 +161,17 @@ export class FakeBinding implements CoordinatorPort {
 	sendWake(message: CustomWakeMessage): void {
 		this.wakes.push(message);
 		this.onWake?.(message);
+	}
+	/** Cancels the hold as anyone can through `proc://<id>/kill`. */
+	cancelHold: (() => void) | undefined;
+	holdRun(onEnded: () => void): (() => void) | undefined {
+		if (this.refuseHold) return undefined;
+		this.held = true;
+		this.cancelHold = () => {
+			this.held = false;
+			onEnded();
+		};
+		return this.cancelHold;
 	}
 	activeTools(): string[] {
 		return this.tools;
@@ -235,7 +248,7 @@ export class Harness {
 		return this.rt;
 	}
 
-	#ctx(id: string, signal?: AbortSignal, batch?: string[]): OpsContext {
+	#ctx(id: string, signal?: AbortSignal): OpsContext {
 		return {
 			rt: this.rt,
 			caller: this.rt.coordinator,
@@ -250,18 +263,15 @@ export class Harness {
 			caps: fakeCaps,
 			toolCallId: id,
 			signal,
-			batch,
 			isWorker: false,
 		};
 	}
 	/** A coordinator tool call with the host's receipts (message_end before, tool_execution_end after). */
-	async call(tool: "swarm" | "post_message" | "read_board" | "swarm_wait", params: Record<string, unknown>, opts: { signal?: AbortSignal; batch?: string[]; id?: string } = {}): Promise<ToolResult> {
+	async call(tool: "swarm" | "post_message" | "read_board", params: Record<string, unknown>, opts: { signal?: AbortSignal; id?: string } = {}): Promise<ToolResult> {
 		const id = opts.id ?? `ccall_${++callSeq}`;
-		const batch = opts.batch ?? [id];
-		this.rt.onMainMessageEnd({ role: "assistant", content: batch.map(b => ({ type: "toolCall", id: b, name: tool })) });
-		const ctx = this.#ctx(id, opts.signal, batch);
-		const op =
-			tool === "swarm" ? swarmOp : tool === "post_message" ? postMessageOp : tool === "read_board" ? readBoardOp : swarmWaitOp;
+		this.rt.onMainMessageEnd({ role: "assistant", content: [{ type: "toolCall", id, name: tool }] });
+		const ctx = this.#ctx(id, opts.signal);
+		const op = tool === "swarm" ? swarmOp : tool === "post_message" ? postMessageOp : readBoardOp;
 		const res = await (op as (c: OpsContext, p: unknown) => Promise<ToolResult> | ToolResult)(ctx, params);
 		this.rt.onMainToolEnd(id, !!res.isError);
 		return res;
@@ -273,6 +283,29 @@ export class Harness {
 
 	post(text: string, channel?: string): Promise<ToolResult> {
 		return this.call("post_message", channel ? { text, channel } : { text });
+	}
+
+	/** The coordinator's run starts: the user's prompt, or the host handing it a wake. */
+	startTurn(wake?: CustomWakeMessage): void {
+		this.binding.streaming = true;
+		this.rt.onMainAgentStart();
+		if (wake) this.rt.onMainMessageEnd({ role: "custom", customType: wake.customType, content: wake.content, details: wake.details });
+	}
+
+	/** Its turn ends as the host reports it: paused while the run is held open, else for good. */
+	endTurn(stopReason = "stop"): void {
+		this.rt.onMainMessageEnd({ role: "assistant", content: [{ type: "text", text: "turn end" }], stopReason });
+		this.binding.streaming = false;
+		this.rt.onMainAgentEnd(this.binding.held ? { willContinue: true, awaitingAsyncWork: true } : {});
+	}
+
+	/** Waits for the next wake, delivers it, and returns its text. */
+	async nextWake(ms = 3000): Promise<string> {
+		const n = this.binding.wakes.length;
+		await until(() => this.binding.wakes.length > n || this.rt.coordinator.delivery?.status === "dispatched", ms, "a coordinator wake");
+		const wake = this.binding.wakes.at(-1)!;
+		this.startTurn(wake);
+		return wake.content;
 	}
 
 	session(name: string) {
@@ -322,5 +355,7 @@ export function fastTimers(overrides: Partial<Record<keyof typeof TIMING, unknow
 	t.keepAliveMs = 50;
 	t.metricsDebounceMs = 20;
 	t.shutdownDisposeMs = 100;
+	t.routeQuietMs = 5;
+	t.routeMaxMs = 20;
 	Object.assign(t, overrides);
 }

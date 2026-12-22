@@ -70,11 +70,8 @@ export default function scoutProbe(pi: ExtensionAPI): void {
 		if (ctx.agent.kind !== "main") return;
 		if (lastWorker) log("shutdown", { refs: [...childIds].filter(id => registry.get(id)), disposed: lastWorker.isDisposed });
 	});
-	pi.on("message_end", (event, ctx) => {
-		const message = event.message;
-		if (ctx.agent.kind === "main" && message.role === "custom" && message.customType === "session-stop-continuation"
-			&& typeof message.content === "string" && message.content.includes("The swarm still has outstanding work: worker is waiting on background work."))
-			log("remote-stop-blocked");
+	pi.on("agent_end", (event, ctx) => {
+		if (ctx.agent.kind === "main" && event.awaitingAsyncWork && threadJobs.has("swarm~worker")) log("remote-main-waiting");
 	});
 	pi.on("session_stop", (_event, ctx) => {
 		if (ctx.agent.kind === "main" && threadJobs.has(MAIN_AGENT_ID))

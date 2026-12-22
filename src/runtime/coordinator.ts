@@ -141,6 +141,27 @@ export class CoordinatorBinding implements CoordinatorPort {
 		this.pi.sendMessage(message, { deliverAs: "aside" });
 	}
 
+	holdRun(onEnded: () => void): (() => void) | undefined {
+		const held = Promise.withResolvers<string>();
+		let id: string | undefined;
+		try {
+			id = this.#ctx.startAsyncJob?.("swarm: waiting for members", ({ signal }) => {
+				signal.addEventListener("abort", () => {
+					held.reject(new Error("released"));
+					onEnded();
+				}, { once: true });
+				return held.promise;
+			});
+		} catch {} // at the running-job cap, or the session is closing
+		if (id === undefined) return undefined;
+		const job = id;
+		return () => {
+			try {
+				this.#ctx.cancelAsyncJob(job);
+			} catch {} // a disposed session has no job left to cancel
+		};
+	}
+
 	activeTools(): string[] {
 		return this.pi.getActiveTools();
 	}

@@ -3,7 +3,7 @@
 
 export const SUPPORTED_HOST: readonly string[] = ["19.8.4"];
 
-export const MEMBER_TOOL_NAMES = ["swarm", "post_message", "read_board", "swarm_wait"] as const;
+export const MEMBER_TOOL_NAMES = ["swarm", "post_message", "read_board"] as const;
 export type SwarmToolName = (typeof MEMBER_TOOL_NAMES)[number];
 export const HARD_EXCLUDED_TOOLS: Readonly<Record<string, true>> = {
 	wait: true,
@@ -16,7 +16,6 @@ export const HARD_EXCLUDED_TOOLS: Readonly<Record<string, true>> = {
 	swarm: true,
 	post_message: true,
 	read_board: true,
-	swarm_wait: true,
 };
 
 export const DEFAULT_WORKER_TOOLS = [
@@ -35,6 +34,8 @@ export const DEFAULT_WORKER_TOOLS = [
 	"ast_edit",
 ] as const;
 export const NARRATOR_TOOLS = ["read", "write", "edit", "bash", "glob", "grep"] as const;
+/** The monitor ticks on its own background `sleep`. */
+export const MONITOR_TOOLS = ["bash"] as const;
 export const DEFAULT_SCOUT_EFFORT = "high";
 
 export const LIMITS = {
@@ -79,6 +80,9 @@ export const TIMING = {
 	/** The one ref'd keep-alive interval (also runs the stuck, no-progress and deadline checks). */
 	keepAliveMs: 5_000,
 	flushDebounceMs: 250,
+	/** The router delivers a member's posts once none has arrived for routeQuietMs, at most routeMaxMs after the first. */
+	routeQuietMs: 400,
+	routeMaxMs: 2_000,
 	redeliveryMs: [2_000, 8_000, 30_000] as readonly number[],
 	failureRetryMs: 2_000,
 	coordinatorReceiptMs: 5_000,
