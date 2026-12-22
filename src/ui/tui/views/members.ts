@@ -104,7 +104,7 @@ export class MembersView implements View {
 			return item(`member:${id(m.name)}`, [span(m.name, "strong"), span(` · ${state}`, stateTone(state))],
 				[span(`${m.role === "worker" && indent && m.addedBy !== "coordinator" ? `Helper of ${m.addedBy} · ` : ""}${m.role} · `, "muted"),
 					span(`${m.model || "?"}${m.effort ? ` · ${m.effort}` : ""}`, "mono"),
-					span(` · ${m.unread} unread · ${m.owed.length} owed`, "num")], stateTone(state));
+					span(` · ${m.unread} unread · ${m.owed} owed`, "num")], stateTone(state));
 		});
 		const left = list("roster", nodes, selected ? `member:${id(selected.name)}` : undefined, "No members.",
 			(pick, activate) => this.#host.interact(this, () => {
@@ -138,11 +138,11 @@ export class MembersView implements View {
 		// Failure and stopped lines carry their own colour; only the plain lines are muted.
 		let second: string;
 		if (m.failure) second = theme.fg("error", `${pre}  failed (${m.failure.kind}): ${sanitizeLine(m.failure.text)}`);
-		else if (m.state === "stopped") second = theme.fg("warning", `${pre}  stopped — swarm revive brings it back${m.owed.length ? ` (${m.owed.length} owed)` : ""}`);
+		else if (m.state === "stopped") second = theme.fg("warning", `${pre}  stopped — swarm revive brings it back${m.owed ? ` (${m.owed} owed)` : ""}`);
 		else if (m.state === "working") second = theme.fg("muted", `${pre}  ${sanitizeLine(m.activity) || m.detail}`);
 		else if (m.killed) second = theme.fg("muted", `${pre}  killed${m.workspace.state === "retained" ? " · workspace retained (see reason)" : ""}`);
 		else second = theme.fg("muted", `${pre}  ${m.detail} · wakes on ${m.wakeMode === "anything" ? "any post" : "@mention"}`);
-		const counts = `${m.steps} steps · ${m.posts} posts · ${m.unread} unread · ${m.owed.length} owed`;
+		const counts = `${m.steps} steps · ${m.posts} posts · ${m.unread} unread · ${m.owed} owed`;
 		return [fit(head, width), fit(second, width), fit(theme.fg("dim", `${pre}  ${counts}`), width)];
 	}
 
@@ -160,7 +160,7 @@ export class MembersView implements View {
 		if (m.workspace.reason) lines.push(kv("kept", m.workspace.reason));
 		if (m.workspace.cleanup) lines.push(kv("cleanup", m.workspace.cleanup));
 		lines.push(
-			kv("cursor", `#${m.lastReadSeq} · ${m.unread} unread · owed ${m.owed.map(s => `#${s}`).join(" ") || "none"}`),
+			kv("cursor", `#${m.lastReadSeq} · ${m.unread} unread · ${m.owed} owed${m.owed ? `: ${m.owedSeqs.map(s => `#${s}`).join(" ")}` : ""}`),
 			kv("posts", `${m.posts}${m.lastPostSeq ? ` · last #${m.lastPostSeq}` : ""}`),
 			kv("spend", spendText(m)),
 			kv("brief", m.briefSeq ? `#${m.briefSeq}` : "—"),

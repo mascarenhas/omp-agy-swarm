@@ -3,12 +3,13 @@
 
 import { basename, join } from "node:path";
 import type { BoardMessage } from "../board/types.ts";
+import { LIMITS } from "../env.ts";
 import type { AttentionItem, MemberView, SwarmReadModel, TranscriptSource, ViewFiles } from "../ui/model.ts";
 import { FileTranscript, LiveTranscript } from "../ui/transcript.ts";
 import { ViewFilesReader } from "../ui/view-files.ts";
-import { wakePendingFor } from "./delivery.ts";
+import { pageFloor, wakePendingFor } from "./delivery.ts";
 import { completionLabel } from "./gate.ts";
-import type { Member } from "./member.ts";
+import { type Member, roleDefaultMode } from "./member.ts";
 import type { SwarmRuntime } from "./runtime.ts";
 
 export class RuntimeReadModel implements SwarmReadModel {
@@ -52,6 +53,8 @@ export class RuntimeReadModel implements SwarmReadModel {
 		const rt = this.rt;
 		const posts = rt.board.postsBy(m.name);
 		const last = posts[posts.length - 1];
+		const mode = roleDefaultMode(m.role);
+		const owed = m.killed || m.role === "coordinator" ? 0 : rt.board.wakePendingCount(m.name, mode, pageFloor(m), m.addressedRead);
 		return {
 			name: m.name,
 			role: m.role,
@@ -73,7 +76,8 @@ export class RuntimeReadModel implements SwarmReadModel {
 			wakeMode: m.phase === "parked" ? m.wakeMode : m.role === "narrator" ? "anything" : "mentions",
 			lastReadSeq: m.lastReadSeq,
 			unread: rt.board.uiUnread(m.name, m.role, m.lastReadSeq, m.addressedRead),
-			owed: m.killed || m.role === "coordinator" ? [] : wakePendingFor(rt, m).map(p => p.seq),
+			owed,
+			owedSeqs: owed ? rt.board.wakePending(m.name, mode, pageFloor(m), m.addressedRead, LIMITS.listedSeqs).map(p => p.seq) : [],
 			posts: posts.length,
 			lastPostSeq: last,
 			lastPostTs: last !== undefined ? rt.board.messages[last - 1]?.ts : undefined,
@@ -160,7 +164,7 @@ export class RuntimeReadModel implements SwarmReadModel {
 	restored(): { stopped: number; owed: number } | null {
 		const stopped = [...this.rt.members.values()].filter(m => m.phase === "stopped");
 		if (!stopped.length) return null;
-		return { stopped: stopped.length, owed: stopped.filter(m => wakePendingFor(this.rt, m).length > 0).length };
+		return { stopped: stopped.length, owed: stopped.filter(m => wakePendingFor(this.rt, m, undefined, 1).length > 0).length };
 	}
 
 	stalled(): boolean {

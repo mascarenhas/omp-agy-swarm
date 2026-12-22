@@ -73,6 +73,8 @@ export interface CommitOptions {
 	channel?: string;
 	control?: Control;
 	finish?: FinishMeta;
+	/** The post is this new member's brief. */
+	briefFor?: Member;
 }
 
 export interface CommitResult {
@@ -744,6 +746,8 @@ export class SwarmRuntime {
 			return { error: `board storage failed: ${msg}; nothing was posted` };
 		}
 		const posted = this.board.append(record);
+		// Before anyone hears of the post: a view that takes a brief for a report would keep it.
+		if (opts.briefFor) opts.briefFor.briefSeq = posted.seq;
 		if (!posted.control) {
 			author.stats.posts++;
 			if (author.cycle) author.cycle.posted = true;
@@ -1182,9 +1186,8 @@ export class SwarmRuntime {
 			this.#attachSession(m, session, op.gen);
 			const brief = `@${m.name} ${group.brief}${m.task ? `\n\nYour slice: ${m.task}` : ""}`;
 			const channel = Array.isArray(m.channels) ? m.channels.find(c => c !== "*") : undefined;
-			const r = this.commitPost(caller, brief, { channel });
+			const r = this.commitPost(caller, brief, { channel, briefFor: m });
 			if ("error" in r) throw new Error(r.error);
-			m.briefSeq = r.msg.seq;
 			this.flushStructural();
 			handoffPrompt(this, m);
 			return true;
@@ -1903,6 +1906,8 @@ export class SwarmRuntime {
 
 	onMainMessageEnd(msg: HostMessage): void {
 		const c = this.coordinator;
+		c.tracker.touch();
+		this.changedActivity();
 		if (msg.role === "assistant") {
 			if (!this.binding.headless && msg.stopReason === "error") c.runSawError = true;
 			c.tracker.onAssistant(msg);
@@ -1928,6 +1933,8 @@ export class SwarmRuntime {
 	}
 
 	onMainToolEnd(toolCallId: string, isError: boolean): void {
+		this.coordinator.tracker.touch();
+		this.changedActivity();
 		settleToolDelivery(this, this.coordinator, toolCallId, isError);
 	}
 
@@ -1953,6 +1960,7 @@ export class SwarmRuntime {
 		c.awaiting = false;
 		if (c.runId > c.settledRun || endedWithoutResult) {
 			c.settledRun = c.runId;
+			c.tracker.touch();
 			c.tracker.onRunEnd();
 			if (c.delivery) release(this, c, "the run ended before the wake was received");
 			if (c.phase !== "parked" && c.phase !== "switching") c.phase = "idle";
@@ -1997,6 +2005,7 @@ export class SwarmRuntime {
 	}
 
 	onMainCompact(): void {
+		this.coordinator.tracker.touch();
 		this.coordinator.reminders.compacted = compactedReminder(this.coordinator);
 		this.changed();
 	}
@@ -2004,6 +2013,8 @@ export class SwarmRuntime {
 	/** A new transcript can supersede a failed run without emitting its final agent_end. */
 	onMainTranscriptReset(): void {
 		this.coordinator.runSawError = false;
+		this.coordinator.tracker.touch();
+		this.changedActivity();
 	}
 
 	/** session_clear keeps the session id (19.0.1): retain the runtime, invalidate the delivery/UI epoch. */

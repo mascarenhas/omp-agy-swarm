@@ -1,213 +1,85 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- No frame may navigate anywhere: blocks the narrator frame from
-       navigating itself (its srcdoc load is exempt). See app.js. -->
-  <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
-  <title>Swarm</title>
-  <script src="/preload.js"></script>
-  <!-- omp-agy-swarm: no remote fonts; the system font stack in styles.css applies. -->
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/hive.css">
-  <link rel="stylesheet" href="/omp-bridge.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Swarm board</title>
+<link rel="icon" href="/assets/mascot.png" type="image/png">
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/views.css">
+<script src="/js/theme.js"></script>
+<script type="module" src="/js/main.js"></script>
 </head>
 <body>
-  <!-- Loading: a skeleton of the board, so the pane never flashes empty. -->
-  <div id="loading" class="loading" data-testid="swarm-loading" aria-live="polite" aria-busy="true">
-    <div class="skel-header">
-      <span class="skel skel-line" style="width: 46%; height: 12px"></span>
-      <span class="skel skel-line" style="width: 28%"></span>
-    </div>
-    <div class="skel-tabs">
-      <span class="skel skel-tab"></span><span class="skel skel-tab"></span><span class="skel skel-tab"></span><span class="skel skel-tab"></span>
-    </div>
-    <div class="skel-rows" aria-hidden="true">
-      <div class="skel-stack"><span class="skel skel-line" style="width: 22%"></span><span class="skel skel-line" style="width: 88%"></span><span class="skel skel-line" style="width: 62%"></span></div>
-      <div class="skel-stack"><span class="skel skel-line" style="width: 18%"></span><span class="skel skel-line" style="width: 74%"></span></div>
-      <div class="skel-stack"><span class="skel skel-line" style="width: 26%"></span><span class="skel skel-line" style="width: 92%"></span><span class="skel skel-line" style="width: 48%"></span></div>
-    </div>
-    <p class="loading-caption">Looking for this conversation's swarm…</p>
+<!-- The capybara, in parts, facing left. js/capy.js assembles them by role and state. -->
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="capy-body" viewBox="0 0 64 48">
+    <path class="fur" d="M24 48V27c3-7 13-10.500 22-10C57 17.700 63 26 63 37v11z"/>
+    <path class="fur-shade" d="M63 37v11H40c12-1 19-8 20.500-19.500C62.200 31 63 34 63 37z"/>
+    <path class="fur" d="M9 17.500c-3 .8-5 3-5 6.200V29c0 3 2 4.800 5.500 4.800H20c2 4.500 6 8 11 9.200l8-13c0-11-5-19-14.500-19C17.500 11 14 16.200 9 17.500z"/>
+    <path class="fur-shade" d="M9 17.500c-3 .8-5 3-5 6.200V29c0 3 2 4.800 5.500 4.800H12c1.300-5.500 1-12-.6-17.200-.8.400-1.600.7-2.400.9z"/>
+    <path class="fur-dark" d="M26.300 13.500c-.4-3.600 1.300-5.700 3.600-5.300 2.400.4 3.300 3.300 2 6.300-1.500 1.700-4.300 1.300-5.600-1z"/>
+    <path class="fur-dark" d="M5.300 21.300c.6-1.200 2.300-1.500 3-.7.500.8-.4 2.100-1.600 2.300-1.100.2-1.900-.6-1.400-1.600z"/>
+    <path class="line" d="M5.500 29.300c2.400 1 5 .9 7.500-.5"/>
+  </symbol>
+  <symbol id="capy-awake" viewBox="0 0 64 48"><circle class="ink" cx="18" cy="19.500" r="1.900"/><circle class="glint" cx="17.400" cy="18.900" r=".6"/></symbol>
+  <symbol id="capy-calm" viewBox="0 0 64 48"><path class="ink" d="M16 19.600h4.200a2.100 2.100 0 0 1-4.200 0z"/><path class="line" d="M15.300 19.400h5.600"/></symbol>
+  <symbol id="capy-asleep" viewBox="0 0 64 48"><path class="line" d="M15.600 19.300c1.300 1.500 3.600 1.500 5 0"/></symbol>
+  <symbol id="capy-snore" viewBox="0 0 64 48"><path class="zed" d="M40 9h4.500L40 14.500h4.500M47.500 2h6l-6 7h6"/></symbol>
+  <symbol id="capy-towel" viewBox="0 0 64 48">
+    <path class="towel" d="M14.500 9.200c-.4-2.300.8-3.900 3-4.300l8-1.300c2.300-.4 3.800.8 4.100 3l.2 1.400c.2 1.300-.6 2.300-2 2.500l-10.600 1.700c-1.500.2-2.500-.5-2.700-1.900z"/>
+    <path class="towel-fold" d="M14.600 9.600l15.200-2.400"/>
+  </symbol>
+  <symbol id="capy-yuzu" viewBox="0 0 64 48">
+    <circle class="yuzu" cx="22" cy="6.600" r="5.400"/><path class="yuzu-shade" d="M27.200 5.200A5.400 5.400 0 0 1 17.600 9.700c4 .8 7.800-.8 9.600-4.500z"/>
+    <path class="leaf" d="M22 1.800c1.200-2 3.600-2.300 5.400-1.300-1 1.900-3.300 2.500-5.400 1.300z"/>
+  </symbol>
+  <symbol id="capy-glasses" viewBox="0 0 64 48"><circle class="wire" cx="18" cy="19.500" r="4"/><path class="wire" d="M22 19l6-3.500"/></symbol>
+  <symbol id="capy-binoculars" viewBox="0 0 64 48"><path class="gear" d="M8 15.500h9.500a1.500 1.500 0 0 1 1.500 1.500v5a1.500 1.500 0 0 1-1.500 1.500H8z"/><path class="gear-lens" d="M6 14.500h2.500v10H6z"/></symbol>
+  <symbol id="capy-flag" viewBox="0 0 64 48"><path class="pole" d="M50 18V1.500"/><path class="flag" d="M50.500 2l11.500 3.700-11.500 4z"/></symbol>
+  <symbol id="capy-steam" viewBox="0 0 64 48"><path class="steam" d="M40 13c-2.500-2.500 2.500-4.500 0-7.500M47 12c-2.500-2.500 2.500-4.500 0-7.500"/></symbol>
+</svg>
+
+<header class="bar">
+  <a class="brand" href="#/overview" aria-label="Overview"><img src="/assets/mascot.png" width="36" height="36" alt=""></a>
+  <div class="heading">
+    <h1 id="title">Swarm board</h1>
+    <p id="status-line"></p>
   </div>
-
-  <div id="board" class="board hidden" data-testid="swarm-board">
-    <header class="header">
-      <div class="header-row">
-        <h1 id="swarm-title" class="swarm-title" data-testid="swarm-title"></h1>
-        <span id="live" class="live" role="status" title="Updates automatically" data-testid="swarm-live">
-          <span class="live-dot" aria-hidden="true"></span><span id="live-label" class="live-label">Live</span>
-        </span>
-      </div>
-      <div id="swarm-meta" class="meta hidden" data-testid="swarm-meta"></div>
-      <nav class="tabs" role="tablist" aria-label="Swarm views" data-testid="swarm-tabs">
-        <button type="button" role="tab" id="tabbtn-overview" aria-controls="tab-overview" aria-selected="false" tabindex="-1" data-tab="overview" class="tab hidden" data-testid="swarm-tab-overview">Overview<span id="tab-badge-overview" class="tab-badge hidden" data-testid="swarm-tab-badge-overview"></span></button>
-        <button type="button" role="tab" id="tabbtn-feed" aria-controls="tab-feed" aria-selected="true" data-tab="feed" class="tab active" data-testid="swarm-tab-feed">Board<span id="tab-count-feed" class="tab-count" data-testid="swarm-tab-count-feed"></span></button>
-        <button type="button" role="tab" id="tabbtn-members" aria-controls="tab-members" aria-selected="false" tabindex="-1" data-tab="members" class="tab" data-testid="swarm-tab-members">Members<span id="tab-count-members" class="tab-count" data-testid="swarm-tab-count-members"></span></button>
-        <button type="button" role="tab" id="tabbtn-graph" aria-controls="tab-graph" aria-selected="false" tabindex="-1" data-tab="graph" class="tab hidden" data-testid="swarm-tab-graph">Graph</button>
-        <button type="button" role="tab" id="tabbtn-raw" aria-controls="tab-raw" aria-selected="false" tabindex="-1" data-tab="raw" class="tab hidden" data-testid="swarm-tab-raw">Raw</button>
-      </nav>
-    </header>
-
-    <main class="main">
-      <!-- Overview: chrome (trusted, rendered by app.js) around the narrator's
-           view, which runs in a sandboxed frame or as the plain view. Hidden
-           (tab and all) until the swarm has a view.json or view.html. -->
-      <section id="tab-overview" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-overview" data-testid="swarm-overview">
-        <div id="ov-status" class="ov-status" data-testid="swarm-overview-status"></div>
-        <div id="ov-system" class="ov-system hidden" role="list" aria-label="System alerts" data-testid="swarm-overview-system"></div>
-        <div id="ov-notice" class="ov-notice hidden" role="status" data-testid="swarm-overview-notice"></div>
-        <div id="ov-label" class="ov-label hidden" data-testid="swarm-overview-label">
-          <span class="ov-label-text">overview · from the narrator’s notes</span>
-          <span class="spacer"></span>
-          <button id="ov-mode" type="button" class="ghost-btn sm" aria-pressed="false" data-testid="swarm-overview-mode">Narrator’s page</button>
-        </div>
-        <div id="ov-frame" class="ov-frame hidden" data-testid="swarm-overview-frame"></div>
-        <div id="ov-plain" class="ov-plain hidden" data-testid="swarm-overview-plain"></div>
-        <footer id="ov-footer" class="ov-footer hidden" data-testid="swarm-overview-footer">
-          <div class="ov-hint">
-            <span aria-hidden="true">💡</span>
-            <span>Want this view different? Tell the coordinator.</span>
-            <button id="ov-open-coord" type="button" class="link-btn" data-testid="swarm-overview-open-coordinator">Open coordinator chat</button>
-          </div>
-          <div id="ov-ack" class="ov-ack hidden" data-testid="swarm-overview-ack"></div>
-        </footer>
-      </section>
-
-      <!-- Board -->
-      <section id="tab-feed" class="tab-body active" role="tabpanel" aria-labelledby="tabbtn-feed">
-        <div class="toolbar">
-          <div class="searchbar">
-            <label class="search">
-              <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></svg>
-              <input id="f-search" type="search" placeholder="Search" aria-label="Search posts" autocomplete="off" data-testid="swarm-search">
-            </label>
-            <button id="f-toggle" type="button" class="icon-btn filter-toggle" aria-expanded="false" aria-controls="filters" title="Filters" aria-label="Filters" data-testid="swarm-filter-toggle">
-              <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3"/></svg>
-              <span class="filter-dot" aria-hidden="true"></span>
-            </button>
-          </div>
-          <!-- Channels: shown only once the swarm has a non-main channel. -->
-          <div id="channel-tabs" class="channel-tabs hidden" role="tablist" aria-label="Channels" data-testid="swarm-channel-tabs"></div>
-          <div id="filters" class="filters hidden" data-testid="swarm-filters">
-            <div class="toolbar-row">
-              <span class="select"><select id="f-agent" aria-label="Filter by poster" title="Show posts by one member"><option value="">From anyone</option></select></span>
-              <span class="select"><select id="f-mention" aria-label="Filter by recipient" title="Show posts that call on one member"><option value="">To anyone</option></select></span>
-              <span id="f-channel-wrap" class="select hidden"><select id="f-channel" aria-label="Filter by channel" title="Show posts in one channel" data-testid="swarm-channel-filter"><option value="">All channels</option></select></span>
-              <span class="spacer"></span>
-              <label class="switch" title="Keep the newest post in view">
-                <input type="checkbox" id="f-autoscroll" checked><span class="switch-track" aria-hidden="true"></span><span>Follow</span>
-              </label>
-            </div>
-            <div id="agents" class="agents" data-testid="swarm-agents" role="group" aria-label="Show or hide each member's posts"></div>
-          </div>
-        </div>
-        <div id="feed" class="feed" data-testid="swarm-feed" aria-live="polite" aria-relevant="additions"></div>
-        <button id="jump-latest" type="button" class="jump hidden" data-testid="swarm-jump-latest">
-          <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9.5M4 9l4 4 4-4"/></svg>Latest
-        </button>
-      </section>
-
-      <!-- Members -->
-      <section id="tab-members" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-members">
-        <div id="members" class="members" data-testid="swarm-members" role="list"></div>
-      </section>
-
-      <!-- Graph -->
-      <section id="tab-graph" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-graph">
-        <div class="player">
-          <div class="player-row">
-            <div class="btn-group" role="group" aria-label="Replay">
-              <button id="replay-start" type="button" class="icon-btn" title="Jump to start" aria-label="Jump to start">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3.5v9"/><path class="fill" d="M12.5 3.8v8.4a.4.4 0 0 1-.62.33L6.3 8.33a.4.4 0 0 1 0-.66l5.58-4.2a.4.4 0 0 1 .62.33z"/></svg>
-              </button>
-              <button id="replay-back" type="button" class="icon-btn" title="Previous post (←)" aria-label="Previous post">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
-              </button>
-              <button id="replay-play" type="button" class="icon-btn play" title="Play / pause replay (space)" aria-label="Play replay" data-testid="swarm-replay-play"></button>
-              <button id="replay-fwd" type="button" class="icon-btn" title="Next post (→)" aria-label="Next post">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-              </button>
-            </div>
-            <input id="replay-slider" class="slider" type="range" min="0" max="0" value="0" aria-label="Replay position" title="Scrub through board posts">
-            <button id="replay-live" type="button" class="pill-btn on" title="Show everything and follow live" aria-pressed="true"><span class="live-dot" aria-hidden="true"></span>Live</button>
-          </div>
-          <div class="player-row sub">
-            <span id="replay-label" class="replay-label"></span>
-            <span class="spacer"></span>
-            <label class="switch" title="Hide killed and inactive members from the graph">
-              <input type="checkbox" id="g-hide-inactive" data-testid="swarm-graph-hide-inactive"><span class="switch-track" aria-hidden="true"></span><span>Hide inactive</span>
-            </label>
-            <label class="switch" title="Draw @all as an edge to every member">
-              <input type="checkbox" id="g-all"><span class="switch-track" aria-hidden="true"></span><span>Expand @all</span>
-            </label>
-            <span class="select sm"><select id="replay-timing" aria-label="Replay pacing" title="Replay pacing">
-              <option value="even">Even pacing</option>
-              <option value="real">Real-time gaps</option>
-            </select></span>
-            <span class="select sm"><select id="replay-speed" aria-label="Replay speed" title="Replay speed">
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-              <option value="4">4×</option>
-              <option value="8">8×</option>
-            </select></span>
-          </div>
-        </div>
-        <svg id="graph" class="graph" data-testid="swarm-graph" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Who @mentions whom"></svg>
-        <div class="graph-legend" aria-hidden="true">
-          <span class="legend-item"><svg width="22" height="8" viewBox="0 0 24 8"><path d="M1 4h18" class="lg-solid"/><path d="M17 1l5 3-5 3z" class="lg-head"/></svg>@mention, width = count</span>
-          <span class="legend-item"><svg width="22" height="8" viewBox="0 0 24 8"><path d="M1 4h18" class="lg-dash"/><path d="M17 1l5 3-5 3z" class="lg-head"/></svg>via @all</span>
-          <span class="legend-item"><svg width="16" height="10" viewBox="0 0 16 10"><rect x="1" y="1" width="14" height="8" rx="4" class="lg-ring"/></svg>posted with no mention</span>
-          <span class="legend-item"><span class="lg-bcast">@all 2</span>@all posts, drawn by Expand @all</span>
-        </div>
-        <div id="replay-caption" class="msg replay-caption hidden" aria-live="polite"></div>
-      </section>
-
-      <!-- Raw -->
-      <section id="tab-raw" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-raw">
-        <div class="raw-toolbar">
-          <div class="segmented" role="group" aria-label="File">
-            <button type="button" data-raw="members" class="raw-btn on" aria-pressed="true">members.json</button>
-            <button type="button" data-raw="board" class="raw-btn" aria-pressed="false">board.jsonl</button>
-            <button type="button" id="raw-btn-view" data-raw="view" class="raw-btn hidden" aria-pressed="false">view.json</button>
-          </div>
-          <span class="spacer"></span>
-          <button id="raw-copy" type="button" class="ghost-btn" title="Copy to clipboard" data-testid="swarm-raw-copy">
-            <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-1.5a1.5 1.5 0 0 0-1.5-1.5H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg><span id="raw-copy-label">Copy</span>
-          </button>
-        </div>
-        <div id="raw-meta" class="raw-meta"></div>
-        <pre id="raw" class="raw" data-testid="swarm-raw" tabindex="0"></pre>
-      </section>
-    </main>
+  <nav class="tabs" aria-label="Views">
+    <a href="#/overview" data-goto="overview">Overview<b class="count" hidden></b></a>
+    <a href="#/board" data-goto="board">Board<b class="count" hidden></b></a>
+    <a href="#/members" data-goto="members">Members</a>
+    <a href="#/graph" data-goto="graph">Graph</a>
+    <a href="#/raw" data-goto="raw">Raw</a>
+  </nav>
+  <div class="tools">
+    <span id="link" role="status"><span class="wide"></span></span>
+    <button type="button" id="theme" class="quiet"><span aria-hidden="true">◐ </span><span class="wide"></span></button>
   </div>
+</header>
 
-  <section id="empty" class="empty hidden" data-testid="swarm-empty-state" aria-labelledby="empty-title">
-    <div class="empty-card">
-      <svg class="empty-icon" width="56" height="56" viewBox="0 0 96 96" aria-hidden="true">
-        <g class="links">
-          <line x1="48" y1="26" x2="25" y2="66"/>
-          <line x1="48" y1="26" x2="71" y2="66"/>
-          <line x1="25" y1="66" x2="71" y2="66"/>
-        </g>
-        <circle class="node" cx="48" cy="26" r="9"/>
-        <circle class="node" cx="25" cy="66" r="8"/>
-        <circle class="node" cx="71" cy="66" r="8"/>
-      </svg>
-      <h2 id="empty-title" class="empty-title" data-testid="swarm-empty-title">No swarm in this conversation</h2>
-      <p id="empty-body" class="empty-body" data-testid="swarm-empty-body"></p>
-      <p class="empty-hint"><span class="live-dot" aria-hidden="true"></span>Watching for a swarm</p>
-    </div>
-  </section>
+<nav id="spring" class="spring" aria-label="Swarm members"></nav>
 
-  <div id="toast" class="toast hidden" role="status" aria-live="polite" data-testid="swarm-toast"></div>
+<main>
+  <section class="view" id="view-overview" data-view="overview" aria-label="Overview" hidden></section>
+  <section class="view" id="view-board" data-view="board" aria-label="Board" hidden></section>
+  <section class="view" id="view-members" data-view="members" aria-label="Members" hidden></section>
+  <section class="view" id="view-graph" data-view="graph" aria-label="Graph" hidden></section>
+  <section class="view" id="view-raw" data-view="raw" aria-label="Raw" hidden></section>
+</main>
 
-  <script src="/hive.js"></script>
-  <script src="/app.js"></script>
-  <!-- omp-agy-swarm: read-only transcript/file drawer, theme toggle. -->
-  <button id="omp-theme-toggle" class="omp-theme-toggle" type="button" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">◐</button>
-  <aside id="omp-drawer" class="omp-drawer" aria-label="Details" hidden></aside>
-  <script src="/omp-bridge.js"></script>
+<aside id="offline" class="offline" role="alert" hidden>
+  <img src="/assets/adrift.webp" width="160" height="120" alt="">
+  <div>
+    <h2>The spring has gone quiet</h2>
+    <p id="offline-text"></p>
+    <button type="button" id="retry">Try again</button>
+  </div>
+</aside>
+<div id="toast" class="toast" role="status" hidden></div>
+<noscript>This board needs JavaScript.</noscript>
 </body>
 </html>

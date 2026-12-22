@@ -64,6 +64,7 @@ export async function runOmp(c: Ctx, run: RunSpec, noSwarmDirEnv: boolean): Prom
 		PI_CODING_AGENT_DIR: c.agent,
 		MOCK_PORT: String(c.mock.port),
 		OMP_SWARM_DIR: noSwarmDirEnv ? undefined : c.swarm,
+		OMP_SWARM_UI_TAILSCALE: "0", // Never touch the host's own Tailscale routes.
 		NO_COLOR: "1",
 		...(typeof run.env === "function" ? run.env(c) : run.env),
 	};

@@ -8,6 +8,7 @@
 import {
 	type ActiveTest,
 	channelMentions,
+	channelOf,
 	controlOf,
 	effectiveChannels,
 	MAIN,
@@ -60,6 +61,24 @@ export function utf8Bytes(s: string): number {
 	return Buffer.byteLength(s, "utf8");
 }
 
+/** Index of the first element of ascending `seqs` that is greater than `floor`. */
+function firstAfter(seqs: readonly number[], floor: number): number {
+	let lo = 0;
+	let hi = seqs.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if ((seqs[mid] ?? 0) <= floor) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+function pushTo(index: Map<string, number[]>, key: string, seq: number): void {
+	const list = index.get(key);
+	if (list) list.push(seq);
+	else index.set(key, [seq]);
+}
+
 export class Board {
 	readonly messages: BoardMessage[] = [];
 	readonly #dir: MemberDirectory;
@@ -72,6 +91,12 @@ export class Board {
 	readonly #archived = new Map<string, number>();
 	/** Seqs of non-control posts per author, ascending (for last-post and post counts). */
 	readonly #byAuthor = new Map<string, number[]>();
+	/** Seqs of the posts whose ring sets hold each member, ascending. */
+	readonly #rung = { mentions: new Map<string, number[]>(), sees: new Map<string, number[]>() };
+	/** Seqs of the coordinator's posts that start with `[done]`, ascending. */
+	readonly #done: number[] = [];
+	/** Per member: how many posts in (from, through] it sees and counts as unread. */
+	readonly #unread = new Map<string, { from: number; through: number; count: number }>();
 
 	constructor(dir: MemberDirectory) {
 		this.#dir = dir;
@@ -92,6 +117,7 @@ export class Board {
 	/** Seeds a member's stored set (roster value at load, or the initial `channels` of an add). */
 	seedStoredSet(name: string, set: StoredSet): void {
 		this.#stored.set(name, set ? [...set] : null);
+		this.#unread.delete(name); // A name can be reserved again with another role or set.
 	}
 
 	storedSet(name: string): StoredSet {
@@ -106,6 +132,11 @@ export class Board {
 		return this.#byAuthor.get(name) ?? [];
 	}
 
+	/** Seqs of the coordinator's posts that start with `[done]`, whoever they mention. */
+	donePosts(): readonly number[] {
+		return this.#done;
+	}
+
 	/**
 	 * Commits a record that is already durable on disk: assigns it to memory, applies its control
 	 * and fixes its ring sets. `seq` must equal head + 1.
@@ -117,7 +148,7 @@ export class Board {
 		this.#applyControl(msg);
 		if (!msg.control) {
 			this.#indexAuthor(msg);
-			msg.ring = this.#ringAt(msg);
+			this.#fixRing(msg);
 		}
 		return msg;
 	}
@@ -130,13 +161,18 @@ export class Board {
 			this.#applyControl(msg);
 			if (!msg.control) this.#indexAuthor(msg);
 		}
-		for (const msg of this.messages) if (!msg.control) msg.ring = this.#ringAt(msg);
+		for (const msg of this.messages) if (!msg.control) this.#fixRing(msg);
 	}
 
 	#indexAuthor(msg: BoardMessage): void {
-		let list = this.#byAuthor.get(msg.agent);
-		if (!list) this.#byAuthor.set(msg.agent, (list = []));
-		list.push(msg.seq);
+		pushTo(this.#byAuthor, msg.agent, msg.seq);
+		if (msg.agent === "coordinator" && msg.text.trimStart().startsWith("[done]")) this.#done.push(msg.seq);
+	}
+
+	#fixRing(msg: BoardMessage): void {
+		msg.ring = this.#ringAt(msg);
+		for (const name of msg.ring.mentions) pushTo(this.#rung.mentions, name, msg.seq);
+		for (const name of msg.ring.sees) pushTo(this.#rung.sees, name, msg.seq);
 	}
 
 	#applyControl(msg: BoardMessage): void {
@@ -228,6 +264,7 @@ export class Board {
 
 	/** memberView visibility of one message for member `name` with role `role`. */
 	visibleTo(name: string, role: Role, msg: BoardMessage): boolean {
+		if (channelOf(msg) === MAIN || msg.agent === name) return true; // seesIn needs no set for these.
 		const set = effectiveChannels(role, this.setAt(name, msg.seq), name);
 		return seesIn(name, set, msg, this.activeFor(msg.seq));
 	}
@@ -267,37 +304,45 @@ export class Board {
 	wakePending(name: string, mode: WakeMode, floor: number, exclude?: ReadonlySet<number>, limit = Infinity): BoardMessage[] {
 		const out: BoardMessage[] = [];
 		if (mode === "working") return out;
-		for (let i = Math.max(0, floor); i < this.messages.length; i++) {
-			const msg = this.messages[i];
-			if (!msg || msg.control || msg.agent === name || exclude?.has(msg.seq)) continue;
-			const ring = mode === "mentions" ? msg.ring.mentions : msg.ring.sees;
-			if (ring.has(name)) {
-				out.push(msg);
-				if (out.length >= limit) break;
-			}
+		const seqs = (mode === "mentions" ? this.#rung.mentions : this.#rung.sees).get(name) ?? [];
+		for (let i = firstAfter(seqs, floor); i < seqs.length && out.length < limit; i++) {
+			const seq = seqs[i]!;
+			if (!exclude?.has(seq)) out.push(this.messages[seq - 1]!);
 		}
 		return out;
+	}
+
+	/** How many posts `wakePending` would return, without visiting them. */
+	wakePendingCount(name: string, mode: WakeMode, floor: number, exclude?: ReadonlySet<number>): number {
+		if (mode === "working") return 0;
+		const seqs = (mode === "mentions" ? this.#rung.mentions : this.#rung.sees).get(name) ?? [];
+		let n = seqs.length - firstAfter(seqs, floor);
+		if (n && exclude) for (const seq of exclude) if (seq > floor && seqs[firstAfter(seqs, seq - 1)] === seq) n--;
+		return n;
 	}
 
 	/** Posts visible to the coordinator after `floor`, not control, not its own ("a result went to nobody"). */
 	gateUnread(floor: number, exclude?: ReadonlySet<number>): BoardMessage[] {
-		const out: BoardMessage[] = [];
-		for (let i = Math.max(0, floor); i < this.messages.length; i++) {
-			const msg = this.messages[i];
-			if (!msg || msg.control || msg.agent === "coordinator" || exclude?.has(msg.seq)) continue;
-			if (this.visibleTo("coordinator", "coordinator", msg)) out.push(msg);
-		}
-		return out;
+		return this.wakePending("coordinator", "anything", floor, exclude);
 	}
 
-	/** visibleUnread exactly as upstream: visible, not control, own posts included, seq > lastRead. */
+	/**
+	 * visibleUnread exactly as upstream: visible, not control, own posts included, seq > lastRead.
+	 * Whether a member sees a given post never changes, so the count is carried forward: a call
+	 * visits only the posts that arrived, or that the cursor passed, since the previous one.
+	 */
 	uiUnread(name: string, role: Role, lastRead: number, exclude?: ReadonlySet<number>): number {
-		let n = 0;
-		for (let i = Math.max(0, lastRead); i < this.messages.length; i++) {
-			const msg = this.messages[i];
-			if (!msg || msg.control || exclude?.has(msg.seq)) continue;
-			if (this.visibleTo(name, role, msg)) n++;
-		}
+		const from = Math.max(0, lastRead);
+		const counts = (seq: number): boolean => {
+			const msg = this.messages[seq - 1];
+			return !!msg && !msg.control && this.visibleTo(name, role, msg);
+		};
+		let u = this.#unread.get(name);
+		if (!u || from < u.from || from > u.through) this.#unread.set(name, (u = { from, through: from, count: 0 }));
+		while (u.from < from) if (counts(++u.from)) u.count--;
+		while (u.through < this.head) if (counts(++u.through)) u.count++;
+		let n = u.count;
+		if (exclude) for (const seq of exclude) if (seq > from && counts(seq)) n--;
 		return n;
 	}
 

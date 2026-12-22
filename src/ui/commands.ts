@@ -12,8 +12,9 @@ import { project, type SwarmReadModel } from "./model.ts";
 import { renderDirectMessage, renderWakeMessage, renderWebBoardMessage } from "./tui/custom-message.ts";
 import { EmptyOverlay, SwarmOverlay } from "./tui/overlay.ts";
 import type { ViewId } from "./tui/view.ts";
-import { createWidgetLink, widgetComponent, widgetLine, type WidgetLink } from "./tui/widget.ts";
+import { createWidgetLink, type WebLinks, widgetComponent, widgetLine, type WidgetLink } from "./tui/widget.ts";
 import { WebBoard } from "./web/server.ts";
+import { type Shared, type TailscaleCli, tailscaleCli, TailnetShare } from "./web/tailscale.ts";
 
 export interface UiHost {
 	runtime(sid: string): SwarmRuntime | undefined;
@@ -21,6 +22,8 @@ export interface UiHost {
 	bind(ctx: ExtensionContext): CoordinatorBinding;
 	env: SwarmEnv;
 	packageDir: string;
+	/** How the web board reaches Tailscale; the installed CLI unless a test replaces it. */
+	tailscale?: TailscaleCli;
 }
 
 export interface CommandsHandle {
@@ -43,6 +46,7 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 	const models = new Map<string, RuntimeReadModel>();
 	const boards = new Map<string, WebBoard>();
 	const widgets = new Map<string, WidgetLink>();
+	const tailnet = host.env.uiTailscale ? new TailnetShare(host.tailscale ?? tailscaleCli) : undefined;
 
 	pi.registerMessageRenderer("swarm-wake", renderWakeMessage);
 	pi.registerMessageRenderer("swarm-ui", renderWebBoardMessage);
@@ -55,6 +59,21 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 			models.set(rt.sid, m);
 		}
 		return m;
+	};
+
+	const linksOf = (sid: string): WebLinks | undefined => {
+		const board = boards.get(sid);
+		const local = board?.link();
+		return board?.port === undefined || local === undefined ? undefined : { local, tailnet: tailnet?.url(board.port) };
+	};
+
+	const stopBoard = (sid: string): void => {
+		const board = boards.get(sid);
+		const port = board?.port;
+		if (!board || port === undefined) return;
+		tailnet?.close(port);
+		board.stop();
+		widgets.get(sid)?.set(undefined);
 	};
 
 	const startBoard = (rt: SwarmRuntime, port: number): { board?: WebBoard; error?: string } => {
@@ -73,26 +92,43 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 			} catch (err) {
 				return { error: `could not listen on 127.0.0.1:${port}: ${(err as Error).message}` };
 			}
-			widgets.get(rt.sid)?.set(board.link());
+			widgets.get(rt.sid)?.set(linksOf(rt.sid));
 		}
 		return { board };
 	};
 
-	const announce = (b: CoordinatorBinding, board: WebBoard): string | undefined => {
+	/** The persistent notice, posted once it is known whether the board is also on the tailnet. */
+	const postLinks = async (rt: SwarmRuntime, link: string, port: number, sharing: Promise<Shared | undefined> | undefined): Promise<void> => {
+		const shared = sharing ? await sharing : { reason: "" };
+		if (!shared) return; // Stopped meanwhile.
+		widgets.get(rt.sid)?.set(linksOf(rt.sid));
+		const lines = [link];
+		if (shared.url) lines.push(shared.url);
+		else {
+			if (shared.reason) lines.push(`Not shared on your tailnet: ${shared.reason}`);
+			lines.push(`tailscale serve ${port}`);
+		}
+		lines.push(
+			`ssh -L ${port}:127.0.0.1:${port} <host>`,
+			shared.url ? "Read-only. Anyone who can reach this machine on your tailnet can read it." : "Read-only. Anyone who can reach the board can read it.",
+		);
+		// The host queues context-excluded transcript rows until a live turn ends.
+		pi.sendMessage({ customType: "swarm-ui", content: lines.join("\n"), display: true, excludeFromContext: true }, { triggerTurn: false });
+	};
+
+	/** `share`: also put the board on the tailnet, or try again; otherwise only report whether it is. */
+	const announce = (rt: SwarmRuntime, b: CoordinatorBinding, board: WebBoard, share: boolean): string | undefined => {
 		const port = board.port;
 		const link = board.link();
 		if (port === undefined || link === undefined) return;
-		// The host queues context-excluded transcript rows until a live turn ends.
 		b.notify(`Web board: ${link}`, "info");
-		pi.sendMessage(
-			{
-				customType: "swarm-ui",
-				content: `${link}\ntailscale serve ${port}\nssh -L ${port}:127.0.0.1:${port} <host>\nRead-only. Anyone who can reach the board can read it.`,
-				display: true,
-				excludeFromContext: true,
-			},
-			{ triggerTurn: false },
-		);
+		const sharing = share
+			? tailnet?.open(port, () => {
+				widgets.get(rt.sid)?.set(linksOf(rt.sid));
+				b.notify("Tailscale stopped sharing the web board; /swarm-ui start shares it again.", "warning");
+			})
+			: tailnet?.status(port);
+		postLinks(rt, link, port, sharing).catch((err: unknown) => b.notify(`could not post the web board's address: ${err instanceof Error ? err.message : String(err)}`, "warning"));
 		return link;
 	};
 
@@ -100,7 +136,7 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 		const b = rt.binding as CoordinatorBinding;
 		if (b.mode !== "tui" || (!force && widgets.has(rt.sid))) return;
 		const ctx = b.ctx;
-		const link = createWidgetLink(boards.get(rt.sid)?.link());
+		const link = createWidgetLink(linksOf(rt.sid));
 		widgets.set(rt.sid, link);
 		try {
 			ctx.ui.setWidget(
@@ -155,14 +191,13 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 			const [sub = "status", portArg] = args.trim().split(/\s+/).filter(Boolean);
 			const existing = rt ? boards.get(rt.sid) : undefined;
 			if (sub === "status") {
-				if (existing?.running) announce(b, existing);
+				if (rt && existing?.running) announce(rt, b, existing, false);
 				else ctx.ui.notify("Web board is off. /swarm-ui start starts a read-only board on 127.0.0.1.", "info");
 				return;
 			}
 			if (sub === "stop") {
 				if (rt && existing?.running) {
-					existing.stop();
-					widgets.get(rt.sid)?.set(undefined);
+					stopBoard(rt.sid);
 					ctx.ui.notify("Web board stopped.", "info");
 				} else ctx.ui.notify("Web board is not running.", "info");
 				return;
@@ -185,7 +220,7 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 				ctx.ui.notify(r.error ?? "could not start the web board", "error");
 				return;
 			}
-			const link = announce(b, r.board);
+			const link = announce(rt, b, r.board, true);
 			if (sub === "open" && link) {
 				try {
 					Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", link], { stdout: "ignore", stderr: "ignore" });
@@ -204,7 +239,7 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 			if (restored) b.notify(`swarm restored: ${restored.stopped} members stopped, ${restored.owed} with unread posts — swarm{action:"revive"} brings them back`, "info");
 			if (host.env.ui && (b.mode === "tui" || b.mode === "rpc") && !boards.get(rt.sid)?.running) {
 				const r = startBoard(rt, host.env.uiPort);
-				if (r.board) announce(b, r.board);
+				if (r.board) announce(rt, b, r.board, true);
 				else if (r.error) b.notify(r.error, "warning");
 			}
 		},
@@ -215,7 +250,7 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 			installWidget(rt, true);
 		},
 		onShutdown(rt: SwarmRuntime): void {
-			boards.get(rt.sid)?.stop();
+			stopBoard(rt.sid);
 			boards.delete(rt.sid);
 			if (widgets.has(rt.sid)) {
 				try {

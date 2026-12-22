@@ -203,7 +203,8 @@ export class Harness {
 		mkdirSync(cwd, { recursive: true });
 		this.binding = new FakeBinding(opts.sid ?? "01a1fc2e-701b-741a-8abd-a6061302517d", opts.mode ?? "print", cwd);
 		this.factory = new ScriptedFactory();
-		const env: SwarmEnv = { ...readEnv({}), dir: this.dir, ...opts.env };
+		// Off, so that no test can add a route to the host's own Tailscale by starting a web board.
+		const env: SwarmEnv = { ...readEnv({}), uiTailscale: false, dir: this.dir, ...opts.env };
 		this.deps = {
 			makeFactory: () => this.factory,
 			caps: fakeCaps,

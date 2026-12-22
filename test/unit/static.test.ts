@@ -1,9 +1,8 @@
-// §2 dependency rules, vendored file hashes vs NOTICE.md, and the worker prompt contract texts.
+// §2 dependency rules, web asset hygiene, package pins, and the worker prompt contract texts.
 
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { extname, join, relative } from "node:path";
 import { Board } from "../../src/board/board.ts";
 import { SUPPORTED_HOST } from "../../src/env.ts";
 import { autobioProfileMarkdown, autobioProfileName, firstMessage, forkPinMarker, roleBlock, skillBody, wakeText, workerContract } from "../../src/runtime/prompts.ts";
@@ -11,12 +10,12 @@ import { REPO } from "../helpers/harness.ts";
 
 const SRC = join(REPO, "src");
 
-function files(dir: string): string[] {
+function files(dir: string, ext?: string): string[] {
 	const out: string[] = [];
 	for (const e of readdirSync(dir)) {
 		const p = join(dir, e);
-		if (statSync(p).isDirectory()) out.push(...files(p));
-		else if (p.endsWith(".ts")) out.push(p);
+		if (statSync(p).isDirectory()) out.push(...files(p, ext));
+		else if (!ext || p.endsWith(ext)) out.push(p);
 	}
 	return out;
 }
@@ -43,7 +42,7 @@ const rel = (f: string) => relative(SRC, f);
 const isBuiltin = (s: string) => s.startsWith("node:") || s.startsWith("bun:");
 
 describe("dependency rules (§2)", () => {
-	const all = files(SRC);
+	const all = files(SRC, ".ts");
 
 	test("pure modules import builtins and each other only (value imports)", () => {
 		const pure = all.filter(f => {
@@ -110,18 +109,50 @@ describe("dependency rules (§2)", () => {
 	});
 });
 
-describe("vendored files", () => {
-	test("hashes match NOTICE.md; the package stays private while web/vendor exists", () => {
-		const notice = readFileSync(join(REPO, "NOTICE.md"), "utf8");
-		const vendor = join(REPO, "web", "vendor");
-		const names = readdirSync(vendor).sort();
-		expect(names).toEqual(["app.js", "hive.css", "hive.js", "narrator_bootstrap.js", "styles.css"]);
-		for (const n of names) {
-			const sha = createHash("sha256").update(readFileSync(join(vendor, n))).digest("hex");
-			expect(notice).toContain(`\`web/vendor/${n}\` | \`${sha}\``);
+describe("web files", () => {
+	const web = join(REPO, "web");
+	const all = files(web);
+	const texts = all.filter(f => /\.(?:html|css|js|svg)$/.test(f));
+
+	test("web/ holds only file types the board serves, and nothing vendored", () => {
+		const served: Record<string, true> = { ".html": true, ".js": true, ".css": true, ".svg": true, ".png": true, ".webp": true };
+		for (const f of all) {
+			expect([relative(web, f), Object.hasOwn(served, extname(f))]).toEqual([relative(web, f), true]);
+			expect(relative(web, f)).not.toMatch(/(?:^|\/)(?:vendor|node_modules)\//);
 		}
+		expect(all.filter(f => f.endsWith(".html")).map(f => relative(web, f))).toEqual(["index.html"]);
+		// Images are preloaded into memory with the scripts.
+		expect(all.reduce((bytes, f) => bytes + statSync(f).size, 0)).toBeLessThan(1024 * 1024);
+	});
+
+	test("no web file loads anything remote or carries an HTML-string or code-string sink", () => {
+		for (const f of texts) {
+			const text = readFileSync(f, "utf8").replaceAll("http://www.w3.org/", ""); // XML namespaces are names, not requests.
+			const name = relative(web, f);
+			// The two hosts a narrator may link to are compared as host names, never as URLs.
+			expect([name, text.match(/(?:https?:)?\/\/[a-z0-9-]+\.[a-z0-9.-]+/gi)]).toEqual([name, null]);
+			expect([name, /@import|\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|srcdoc)\b|\beval\(|new Function\(/.exec(text)?.[0]]).toEqual([name, undefined]);
+		}
+	});
+
+	test("index.html has no inline script, style or handler, and every file it names exists", () => {
+		const html = readFileSync(join(web, "index.html"), "utf8");
+		expect(html).not.toMatch(/<style|\sstyle=|\son[a-z]+=|javascript:/i);
+		for (const [tag] of html.matchAll(/<script\b[^>]*>/g)) expect(tag).toMatch(/\ssrc="\//);
+		const named = [...html.matchAll(/\s(?:src|href)="(\/[^"#?]+)/g)].map(m => m[1]!);
+		expect(named.length).toBeGreaterThan(0);
+		const present = new Set(all.map(f => `/${relative(web, f)}`));
+		for (const path of named) expect([path, present.has(path)]).toEqual([path, true]);
+	});
+});
+
+describe("package", () => {
+	test("stays private while NOTICE.md lists files derived from Antigravity", () => {
+		const notice = readFileSync(join(REPO, "NOTICE.md"), "utf8");
 		const pkg = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
-		if (existsSync(vendor)) expect(pkg.private).toBe(true);
+		for (const derived of ["src/board/channels.ts", "skills/"]) expect(notice).toContain(derived);
+		expect(notice).not.toContain("web/vendor");
+		expect(pkg.private).toBe(true);
 		expect(pkg.omp.extensions).toEqual(["./src/index.ts"]);
 		expect(pkg.pi.extensions).toEqual(["./src/index.ts"]);
 	});
@@ -137,14 +168,6 @@ describe("vendored files", () => {
 		expect([...pinned].length).toBe(1);
 		const [version] = [...pinned];
 		expect(SUPPORTED_HOST).toContain(version!);
-	});
-
-	test("index.html loads preload first, bridge last, and no remote URL", () => {
-		const html = readFileSync(join(REPO, "web", "index.html"), "utf8");
-		const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map(m => m[1]);
-		expect(scripts).toEqual(["/preload.js", "/hive.js", "/app.js", "/omp-bridge.js"]);
-		expect(/https?:\/\//.test(html)).toBe(false);
-		expect(html).toContain(`content="frame-src 'none'; child-src 'none'"`);
 	});
 });
 

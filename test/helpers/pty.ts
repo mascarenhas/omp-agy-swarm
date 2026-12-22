@@ -274,6 +274,7 @@ export class PtyOmp {
 			XDG_STATE_HOME: join(home, "state"),
 			XDG_CACHE_HOME: join(home, "cache"),
 			OMP_SWARM_DIR: this.swarm,
+			OMP_SWARM_UI_TAILSCALE: "0", // Never touch the host's own Tailscale routes.
 			...isolatedDaemonEnv(daemonDir!),
 			...env,
 		};

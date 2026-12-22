@@ -120,7 +120,7 @@ export function memberFacts(m: MemberView, swarmDir: string): UiNode {
 		...(m.role === "coordinator" ? [["Swarm directory", swarmDir, "path"] as const] : []),
 		...(m.workspace.reason ? [["Retained", m.workspace.reason] as const] : []),
 		...(m.workspace.cleanup ? [["Cleanup", m.workspace.cleanup] as const] : []),
-		["Read cursor", `#${m.lastReadSeq} · ${m.unread} unread · ${m.owed.length} owed${m.owed.length ? `: ${m.owed.map(s => `#${s}`).join(" ")}` : ""}`, "num"],
+		["Read cursor", `#${m.lastReadSeq} · ${m.unread} unread · ${m.owed} owed${m.owed ? `: ${m.owedSeqs.map(s => `#${s}`).join(" ")}${m.owed > m.owedSeqs.length ? ` and ${m.owed - m.owedSeqs.length} more` : ""}` : ""}`, "num"],
 		["Work", `${m.steps} steps · ${m.posts} posts${m.lastPostSeq ? ` · last #${m.lastPostSeq}` : ""}`, "num"],
 		["Spend", spendText(m), "num"],
 		...(m.briefSeq ? [["Brief", `#${m.briefSeq}`, "num"] as const] : []),
