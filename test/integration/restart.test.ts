@@ -20,7 +20,6 @@ function waitingWorker(inputs: string[]) {
 	return async (t: TurnCtx) => {
 		inputs.push(t.input);
 		await t.call("post_message", { text: "@coordinator ok" });
-		await t.call("swarm_wait", {});
 	};
 }
 
@@ -57,13 +56,12 @@ describe("restart and revival (I10, SW-09)", () => {
 		const inputs: string[] = [];
 		h.factory.brains.set("lexer", waitingWorker(inputs));
 		await h.swarm({ action: "add", name: "lexer", brief: "x" });
-		await until(() => h.member("lexer").phase === "parked", 1000, "parked");
+		await until(() => h.member("lexer").phase === "idle", 1000, "idle");
 		const conv = h.member("lexer").conversationId;
 		await h.rt.shutdown();
 		const rt = h.reopen();
 		const m = rt.members.get("lexer");
 		expect(m?.phase).toBe("stopped");
-		expect(m?.lastPark?.mode).toBe("mentions");
 		expect(rt.coordinator.reminders.restored).toContain("1 members stopped");
 		const p = await h.post("@lexer please continue");
 		expect(p.details.woke).toEqual([]);
@@ -95,7 +93,7 @@ describe("restart and revival (I10, SW-09)", () => {
 		await h.swarm({ action: "add", name: "a", brief: "x" });
 		await h.swarm({ action: "add", name: "b", brief: "x" });
 		await h.swarm({ action: "add", name: "c", brief: "x", model: "mock/worker-b" });
-		await until(() => ["a", "b", "c"].every(n => h.member(n).phase === "parked"), 2000, "parked");
+		await until(() => ["a", "b", "c"].every(n => h.member(n).phase === "idle"), 2000, "idle");
 		await h.rt.shutdown();
 		const roster = JSON.parse(readFileSync(join(h.dir, "members.json"), "utf8"));
 		roster.members.b.workspace.path = "/nonexistent/swarm-test";
@@ -124,7 +122,7 @@ describe("restart and revival (I10, SW-09)", () => {
 		h = new Harness();
 		h.factory.brains.set("r", waitingWorker([]));
 		await h.swarm({ action: "add", name: "r", brief: "x" });
-		await until(() => h.member("r").phase === "parked", 1000, "parked");
+		await until(() => h.member("r").phase === "idle", 1000, "idle");
 		await h.rt.shutdown();
 		h.reopen();
 		const gate = Promise.withResolvers<void>();
@@ -163,16 +161,12 @@ describe("restart and revival (I10, SW-09)", () => {
 });
 
 describe("kill fence and shutdown (I11, SW-06)", () => {
-	for (const phase of ["working", "parked", "idle"] as const) {
+	for (const phase of ["working", "idle"] as const) {
 		test(`native stop fences ${phase} immediately and never reenters worker disposal`, async () => {
 			h = new Harness();
 			const releaseBrain = Promise.withResolvers<void>();
-			h.factory.brains.set("native", async t => {
+			h.factory.brains.set("native", async () => {
 				if (phase === "working") await releaseBrain.promise;
-				if (phase === "parked") {
-					await t.call("post_message", { text: "ready to park" });
-					await t.call("swarm_wait", {});
-				}
 			});
 			await h.swarm({ action: "add", name: "native", brief: "x" });
 			const m = h.member("native");
@@ -185,11 +179,6 @@ describe("kill fence and shutdown (I11, SW-06)", () => {
 			expect(m.state).toBe("killed");
 			expect(m.session).toBeUndefined();
 			expect(s.disposed).toBe(false);
-			if (phase === "parked") {
-				expect(s.waitTransitions).toHaveLength(2);
-				expect(s.waitTransitions[1]?.id).toBe(s.waitTransitions[0]?.id);
-				expect(s.waitTransitions.map(w => w.waiting)).toEqual([true, false]);
-			}
 			const tool = s.tools.get("post_message");
 			const late = await tool?.execute("late", { text: "@coordinator late" }, undefined, undefined, { sessionManager: { getSessionId: () => s.sessionId } });
 			expect(late?.details.error).toBe(NOT_A_MEMBER);
@@ -259,31 +248,29 @@ describe("kill fence and shutdown (I11, SW-06)", () => {
 		expect(h.rt.outcome).toBeNull();
 	});
 
-	test("clear and normal host removal preserve parks and revivable ids", async () => {
+	test("clear and normal host removal preserve idle workers and revivable ids", async () => {
 		h = new Harness({ mode: "tui" });
 		h.factory.brains.set("root", async t => {
-			await t.call("post_message", { text: "ready to park" });
-			await t.call("swarm_wait", { timeout_seconds: 60 });
+			await t.call("post_message", { text: "ready" });
 		});
 		h.factory.resolvedIds.set("root", "swarm~root~2");
 		await h.swarm({ action: "add", name: "root", brief: "x" });
 		const m = h.member("root");
 		const old = h.session("root");
-		await until(() => m.phase === "parked", 1000, "parked");
+		await until(() => m.phase === "idle", 1000, "idle");
 		h.rt.onSessionClear();
 		expect(m.session).toBe(old);
-		expect(m.phase).toBe("parked");
+		expect(m.phase).toBe("idle");
 		await old.hostRelease(false);
 		expect(m.phase).toBe("stopped");
 		expect(m.killed).toBe(false);
-		expect(m.lastPark?.mode).toBe("mentions");
 		await h.rt.shutdown();
 		expect(h.rt.outcome).toBeNull();
 		expect(old.teardown).toEqual(["dispose", "hostRelease"]);
 		h.reopen();
 		h.factory.resolvedIds.clear();
 		await h.swarm({ action: "revive", name: "root" });
-		await until(() => h.member("root").phase === "parked", 1000, "revived and parked");
+		await until(() => h.member("root").phase === "idle", 1000, "revived and idle");
 		const revived = h.session("root");
 		expect(revived).not.toBe(old);
 		expect(revived.agentId).toBe("swarm~root~2");
@@ -303,11 +290,10 @@ describe("kill fence and shutdown (I11, SW-06)", () => {
 				expect(r.isError).toBeUndefined();
 			}
 			await t.call("post_message", { text: "@coordinator ok" });
-			await t.call("swarm_wait", {});
 		});
 		h.factory.brains.set("helper", waitingWorker([]));
 		await h.swarm({ action: "add", name: "lead", brief: "x" });
-		await until(() => h.rt.members.get("helper")?.phase === "parked" && h.member("lead").phase === "parked", 2000, "both parked");
+		await until(() => h.rt.members.get("helper")?.phase === "idle" && h.member("lead").phase === "idle", 2000, "both idle");
 		const leadTools = h.session("lead").tools;
 		await h.swarm({ action: "kill", name: "lead" });
 		const r = await leadTools.get("post_message")?.execute("x1", { text: "still here?" }, undefined, undefined, { sessionManager: { getSessionId: () => h.session("lead").sessionId, getBranch: () => [] } });
@@ -335,7 +321,7 @@ describe("kill fence and shutdown (I11, SW-06)", () => {
 		h = new Harness();
 		h.factory.brains.set("hang", waitingWorker([]));
 		await h.swarm({ action: "add", name: "hang", brief: "x" });
-		await until(() => h.member("hang").phase === "parked", 1000, "parked");
+		await until(() => h.member("hang").phase === "idle", 1000, "idle");
 		h.factory.disposeHangs.add("hang");
 		const t0 = performance.now();
 		await h.rt.shutdown();
@@ -353,7 +339,7 @@ describe("kill fence and shutdown (I11, SW-06)", () => {
 		h.factory.brains.set("wt", waitingWorker([]));
 		const r = await h.swarm({ action: "add", name: "wt", brief: "x", workspace: "branch" });
 		expect(r.isError).toBeUndefined();
-		await until(() => h.member("wt").phase === "parked", 1000, "parked");
+		await until(() => h.member("wt").phase === "idle", 1000, "idle");
 		h.factory.disposeHangs.add("wt");
 		const k = await h.swarm({ action: "kill", name: "wt" });
 		const ws = (k.details.workspaces as { state: string; reason: string; cleanup: string }[])[0];

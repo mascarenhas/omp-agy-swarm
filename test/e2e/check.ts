@@ -73,7 +73,6 @@ export interface RosterMember {
 	killed: boolean;
 	killed_at?: string | null;
 	killed_seq?: number;
-	last_park?: { until: number | null } | null;
 	failure?: { kind: string } | null;
 	last_read_seq: number;
 	workspace: { mode: string; path: string; root?: string; branch?: string; state?: string; retained_reason?: string };

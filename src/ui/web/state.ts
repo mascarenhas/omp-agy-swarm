@@ -92,7 +92,7 @@ export class WebState {
 		if (!files.viewHtml) this.#page = undefined;
 		else if (files.viewHtml !== this.#page?.html) this.#page = { html: files.viewHtml, key: String(rev) };
 
-		const projected = project(model, files, {});
+		const projected = project(model, files, true);
 		const core = JSON.stringify({
 			title: model.title,
 			mode: model.mode,

@@ -63,7 +63,8 @@ const hs: Harness[] = [];
 const boards: WebBoard[] = [];
 
 beforeAll(() => {
-	fastTimers({ webTickMs: 10, uiFilePollMs: 25 });
+	// No wake here gets a receipt; a long wait for one keeps the coordinator's state still.
+	fastTimers({ webTickMs: 10, uiFilePollMs: 25, coordinatorReceiptMs: 60_000 });
 	outside = mkdtempSync(join(tmpdir(), "swarm-web-"));
 	web = join(outside, "web");
 	mkdirSync(join(web, "assets", ".hidden"), { recursive: true });
@@ -79,7 +80,7 @@ beforeAll(() => {
 	symlinkSync(outside, join(web, "linked-dir"));
 });
 afterAll(() => {
-	Object.assign(TIMING, { webTickMs: timing.webTickMs, uiFilePollMs: timing.uiFilePollMs });
+	Object.assign(TIMING, { webTickMs: timing.webTickMs, uiFilePollMs: timing.uiFilePollMs, coordinatorReceiptMs: timing.coordinatorReceiptMs });
 	rmSync(outside, { recursive: true, force: true });
 });
 afterEach(async () => {
@@ -127,10 +128,9 @@ async function board() {
 	h.factory.brains.set("ui", async t => {
 		if (!reported) await t.call("post_message", { text: `@coordinator [done]\nScreenshot: ${shot} | first` });
 		reported = true;
-		await t.call("swarm_wait", {});
 	});
 	await h.swarm({ action: "add", name: "ui", brief: "x" });
-	await until(() => h.member("ui").phase === "parked", 1000, "parked");
+	await until(() => h.member("ui").phase === "idle" && h.binding.wakes.length === 1, 1000, "ui idle and its report on the way");
 	view(h, { attention: [{ id: "a", title: "t", actions: [{ type: "file", target: notes }, { type: "file", target: "/etc/passwd" }] }] });
 	return { h, b: serve(h), shot, unlisted, notes };
 }

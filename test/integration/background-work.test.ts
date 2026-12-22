@@ -53,35 +53,13 @@ test("an awaiting worker is board-idle, never nudged while awaiting, and a cance
 	await until(() => h.rt.gate.waiting, 1000, "gate is waiting");
 	s.wakeSources = undefined;
 	s.endRun();
-	expect(await stop).toBeUndefined();
+	// Its refused finish is worth one more turn; the next stop ends the run.
+	expect((await stop)?.reason).toContain("The work that blocked finish is over");
 	expect(m.awaiting).toBe(false);
 	expect(m.stats.nudges).toBe(0);
+	expect(await stopGate(h.rt, { signal: new AbortController().signal, lastStopReason: "stop" })).toBeUndefined();
 	expect(h.rt.outcome?.value).toBe("quiescent_no_done");
 });
-
-for (const queuedAtEntry of [false, true]) {
-	test(`swarm_wait returns job only for queued work ${queuedAtEntry ? "at entry" : "on the keep-alive tick"}`, async () => {
-		h = new Harness();
-		const read = Promise.withResolvers<{ woke: unknown; cursor: number }>();
-		h.factory.brains.set("job", async t => {
-			t.session.wakeSources = { ...held, queued: queuedAtEntry };
-			const result = await t.call("swarm_wait", {});
-			read.resolve({ woke: result.details.woke, cursor: h.member("job").lastReadSeq });
-			t.session.wakeSources = undefined;
-		});
-		await h.swarm({ action: "add", name: "job", brief: "Wait for the job." });
-		const m = h.member("job");
-		if (!queuedAtEntry) {
-			await until(() => !!m.waiter, 1000, "running job did not make swarm_wait spin");
-			m.tracker.touch(Date.now() - TIMING.stuckMs - 1_000);
-			h.session("job").wakeSources = { jobs: [], agents: [], queued: true };
-		}
-		expect(await read.promise).toEqual({ woke: "job", cursor: m.briefSeq });
-		await until(() => m.phase === "idle", 1000, "job-only wake left no resuming phase");
-		expect(h.rt.coordinator.notices.some(n => n.kind === "stuck")).toBe(false);
-		expect(h.session("job").waitTransitions.map(w => w.waiting)).toEqual(queuedAtEntry ? [] : [true, false]);
-	});
-}
 
 test("an actively running tool with no events for ten minutes still raises a stuck notice", async () => {
 	h = new Harness();
@@ -105,19 +83,21 @@ test("an actively running tool with no events for ten minutes still raises a stu
 	}
 });
 
-test("abandon fences an untimed waiter with pending async work and revives without its jobs", async () => {
+test("abandon fences a worker with pending async work and revives without its jobs", async () => {
 	h = new Harness();
 	const finished = Promise.withResolvers<void>();
 	h.factory.brains.set("job", async t => {
-		t.session.wakeSources = held;
-		await t.call("swarm_wait", {});
+		if (t.session.inputs.length === 1) {
+			t.session.wakeSources = held;
+			return;
+		}
 		await finished.promise;
 		await t.call("post_message", { text: "must never appear" });
 	});
 	await h.swarm({ action: "add", name: "job", brief: "You own a job." });
 	const m = h.member("job");
 	const old = h.session("job");
-	await until(() => m.phase === "parked", 1000, "untimed waiter");
+	await until(() => m.awaiting, 1000, "paused on its job");
 	const abandon = await h.swarm({ action: "finish", abandon: true, summary: "Cancel outstanding work." });
 	expect(abandon.details.abandoned).toMatchObject([{ name: "job", was: expect.stringContaining("session detached") }]);
 	expect(m.phase).toBe("stopped");
@@ -224,26 +204,26 @@ test("completed attach skips print wake; new work reacquires it and a rejected f
 	close.resolve();
 });
 
-test("a day-long standby timer is live and its refusal is actionable; a board wake lets finish succeed", async () => {
+test("a worker's own timer is live and its refusal is actionable; a board wake lets finish succeed", async () => {
 	h = new Harness();
 	h.factory.brains.set("probe", async t => {
-		await t.call("post_message", { text: "standby" });
-		await t.call("swarm_wait", { timeout_seconds: 86_400 });
-		await t.call("post_message", { text: "timer stopped" });
+		const first = t.session.inputs.length === 1;
+		await t.call("post_message", { text: first ? "standby" : "timer stopped" });
+		t.session.wakeSources = first ? held : undefined;
 	});
 	await h.swarm({ action: "add", name: "probe", brief: "wait" });
-	await until(() => h.member("probe").phase === "parked", 1000);
+	await until(() => h.member("probe").awaiting, 1000);
 	await h.call("read_board", {});
 	const rejected = await h.swarm({ action: "finish", summary: "done" });
-	expect(rejected.details.error).toContain("probe is parked in a timed swarm_wait (wakes in ~24h)");
-	expect(rejected.details.error).toContain("@probe end your turn without rearming the timer");
+	expect(rejected.details.error).toContain("probe is waiting on background work");
+	expect(rejected.details.error).toContain("post to a worker by name to cut it short");
 	expect(rejected.details.error).not.toContain("Read unread");
-	await h.post("@probe end your turn without rearming the timer");
-	await until(() => h.member("probe").phase === "idle", 1000);
+	await h.post("@probe stop your timer");
+	await until(() => h.member("probe").detail === "idle", 1000);
 	await finish();
 });
 
-test("finish distinguishes a current-loop post from a settled turn and does not recommend abandonment", async () => {
+test("finish distinguishes a current-loop post from a settled turn and recommends waiting over abandonment", async () => {
 	h = new Harness();
 	const posted = Promise.withResolvers<void>();
 	const settle = Promise.withResolvers<void>();
@@ -256,7 +236,7 @@ test("finish distinguishes a current-loop post from a settled turn and does not 
 	await posted.promise;
 	await h.call("read_board", {});
 	const rejected = await h.swarm({ action: "finish", summary: "done" });
-	expect(rejected.details.error).toBe("Cannot finish: probe posted, but its turn is still open. Call `swarm_wait{}`; when it wakes, retry `finish` without `abandon:true`.");
+	expect(rejected.details.error).toBe("Cannot finish: probe posted, but its turn is still open. End your turn; you are woken when that work is over, then retry (post to a worker by name to cut it short). Pass abandon:true only to cancel it.");
 	settle.resolve();
 	await until(() => h.member("probe").phase === "idle", 1000);
 	await finish();

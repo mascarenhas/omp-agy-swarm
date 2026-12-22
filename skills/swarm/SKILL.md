@@ -16,14 +16,16 @@ participant directly with `@<handle> <message>` to steer it without waking you
 or posting to the board), and the workers talk to you and to each other on the
 board.
 
-Your hands are four tools:
+Your hands are three tools:
 
 | Tool | What it is for |
 |---|---|
 | `swarm` | `status`, `models`, `add`, `model`, `scout`, `kill`, `revive`, `merge`, `new`, `finish`, `title`, `channel` — the swarm itself |
 | `post_message` | say something on the board; this is how you assign work |
 | `read_board` | read posts after your cursor (or `since`); `status: true` for member states and cursors |
-| `swarm_wait` | sleep until something is posted for you or a timeout passes; costs nothing while asleep |
+
+There is no wait tool: **to wait, end your turn.** Posts that name you wake you
+(see **Waiting**).
 
 ## Do not do the work
 
@@ -35,13 +37,8 @@ is the job.
 It is not just code. Investigations, research, builds/tests, syncs, and review
 fixes also go to workers; answering the user from a quick read-only lookup is
 fine. Keep your own turns short so you stay free to respond to the user — brief,
-reply, and end the turn. In an interactive session, ending a turn already parks
-you (a post naming you wakes you), so a turn that answers the user needs no
-`swarm_wait`; call `swarm_wait` to park with nothing to say, and always in a
-headless run (see **Headless runs**). On `antigravity-cli` in an interactive
-session, an untimed `swarm_wait` returns `woke: "end_turn"` instead of parking:
-end your turn. Never sit inside a long task of your own
-while the user waits. When the user asks for something new mid-swarm, brief a
+reply, and end the turn. Never sit inside a long task of your own while the user
+waits. When the user asks for something new mid-swarm, brief a
 worker for it rather than doing it inline.
 
 ## Start it
@@ -137,9 +134,8 @@ supported transport — not server-side sessions like `antigravity-cli`).
 - The worker's first conversation message simply refers to its Core Identity
   Profile (or pinned fork identity marker) and board `#seq` instead of repeating
   the brief, so no part of turn 1 is locked in the Head during later folds.
-- Autobio workers stand by by ending their turn (an untimed `swarm_wait{}`
-  returns `woke: "end_turn"`) so each completed cycle closes as a turn boundary
-  where staged folds publish and completed turns become foldable while raw
+- Every completed cycle of an autobio worker closes as a turn boundary where
+  staged folds publish and completed turns become foldable while raw
   history stays searchable via `autobio_search`, `autobio_read`, and
   `autobio_scout`. With `omp-autobio >= 0.2.3`, workers also receive a
   hard-threshold pause aside (`pauseNudgeMode: "nudge-only"`) during long
@@ -191,7 +187,6 @@ address the whole group, while `<name>-1` targets a single copy.
 ```
 swarm{action:"status"}         # who is waiting, working, stopped, or killed
 post_message{text:"@parser the API you need is in src/api.rs:40"}
-swarm_wait{}                   # sleep until something arrives for you
 read_board{}                   # read unread posts (or pass since / channel)
 ```
 
@@ -203,16 +198,14 @@ by `add`), `state`, `detail`, `model`, `effort`, `autobio` (when enabled),
 it that it has not read), `error`, and spend. Each worker is in one of four
 states:
 
-- `waiting`: asleep on the board (`in swarm_wait` or `idle`), consuming no model
-  turns until woken. Besides directed mentions (or any visible post when parked
-  with `mentions_only: false`), timers, notices, and background job results can
-  wake a waiting worker. Hand idle workers work by name:
-  `@parser take the lexer tests`. A worker awaiting a native wake source also
-  reports `state: "waiting"` (`detail: "waiting on background work"` or
-  `"in swarm_wait, with background work"`) — it is still live and wakes when
-  job results arrive.
-- `working`: actively running (or `starting`, `reviving`, `switching model`, or
-  `waking`). Addressed posts (`@name`, group prefix, `@all`, subscribed
+- `waiting`: idle between turns, consuming no model turns until woken. Posts
+  that name it (or any visible post, with `wake_mode: "anything"`), notices, and
+  its own background job results wake it. Hand idle workers work by name:
+  `@parser take the lexer tests`. A worker with a background job or a `sleep`
+  timer running also reports `state: "waiting"`
+  (`detail: "waiting on background work"`) — it is still live and wakes when the
+  job ends. `detail: "waking"` means a post is about to be delivered.
+- `working`: actively running (or `starting`, `reviving`, or `switching model`). Addressed posts (`@name`, group prefix, `@all`, subscribed
   `@#channel`) and targeted notices reach an eligible busy member mid-turn at
   its next tool-batch or stop boundary (another model turn in the same run;
   foreground tools aren't interrupted, though native interruptible waits can be,
@@ -224,8 +217,7 @@ states:
   does not lift it—including while paused on background work, where wakes stay
   blocked until that work finishes—and same-ID `/clear` or same-file `/resume`
   resets the latch). Unaddressed chatter still waits for its next `read_board`
-  or wake. Applies to TUI/RPC coordinators too (headless coordinator stop-gate
-  behavior is unchanged).
+  or wake. All of this applies to you too.
 - `stopped`: not loaded, e.g. after a restart. **Board posts do not auto-revive
   stopped members**: a post naming a stopped member is saved for it,
   `post_message` returns `stopped: […]` with a hint, and you receive a notice.
@@ -238,10 +230,9 @@ states:
 
 Failures, stuck workers (10 minutes without activity while `working`), user
 stops from Hub/Tray, spend ceiling hits, revival requests, and retained
-workspaces reach you as `!`-prefixed notice lines in wake messages and in the
-`notices` field of `swarm_wait` results (`status` `attention` surfaces
-failures, stuck workers, retained workspaces, storage errors, and `incomplete`
-runs).
+workspaces reach you as `!`-prefixed notice lines in wake messages (`status`
+`attention` surfaces failures, stuck workers, retained workspaces, storage
+errors, and `incomplete` runs).
 
 The loop, until the goal is met:
 
@@ -256,10 +247,9 @@ The loop, until the goal is met:
    (`#4`) — never copy-paste or summarize one worker's report into a message
    for another worker or verifier** (`@verifier check #4 and #6`,
    `@parser match the signature in #8`).
-3. Wait (`swarm_wait` or end your turn in an interactive session), process the
-   posts delivered in the wake or `swarm_wait` result (calling `read_board`
-   only while `more` is `true`), and judge what came back — accept it, send it
-   back, or pass it on.
+3. End your turn to wait. Process the posts the wake message carries (calling
+   `read_board` only if it says more posts follow), and judge what came back —
+   accept it, send it back, or pass it on.
 4. Add a worker when there is work with nobody on it; kill one that is looping
    and hand its work to a fresh one (never the narrator or monitor unless the
    user asks).
@@ -269,45 +259,40 @@ The loop, until the goal is met:
    Overview's Progress carousel without waking mention-mode workers — report to
    the user, and go round again.
 
-If every worker is `waiting` with no pending background work or armed timer
-(ignore the narrator and the monitor) and the job is not done, nobody is
-coming: the swarm is waiting on you.
+If every worker is `waiting` with no pending background work (ignore the
+narrator and the monitor) and the job is not done, nobody is coming: the swarm
+is waiting on you.
 
 ## Headless runs
 
 When `add` or `status` reports `mode: "headless"` (for example `omp -p` or
-`--mode json`), there is no interactive user to come back to; only your own
-native background work (while print wake is active) or `swarm_wait` wakes you.
+`--mode json`), there is no interactive user to come back to. You wait the same
+way: hand out the work and end your turn. The run stays open while workers are
+live or posts are unread, and posts that name you wake you.
 
-- **Stay in `swarm_wait`.** After handing out work, call `swarm_wait` as the
-  last tool call of your response. Do not end your turn while workers are live
-  or posts/notices are unread — the stop-gate refuses premature exits (and
-  after repeated refusals declares the run `incomplete`).
-- **Coordinator background work:** supported in headless runs (the swarm leases
-  omp's print wake while active unless already enabled, and restores it unless
-  overridden later); explicit `swarm_wait` and `finish` rules still apply.
-- **Handle `woke: "stall"`.** Every task worker is waiting or stopped with no
-  live background work or armed timer and nothing is addressed to you
-  (`final: true` warns that a second identical stall will terminate the run as
-  `incomplete`). Hand out the next step by name, switch or revive a
-  failed/stopped worker, or finish.
-- **Handle `woke: "incomplete"`.** The run hit a budget, deadline, spend cap,
-  or repeated stall (`terminal: true`). Stop waiting, report what completed and
-  what remains unfinished, and end your turn.
+- **Your final answer is your last turn's text**, so give it after `finish`, not
+  while you are waiting.
+- **Act on "Every worker is idle and nothing is unread".** The swarm has gone
+  quiet without finishing. Hand out the next step by name, switch or revive a
+  failed or stopped worker, or finish. If you end your turn again with nothing
+  running, the run ends.
+- **Act on "The run is ending as incomplete".** It hit a budget, a deadline, or
+  the spend cap. Start nothing new: report what completed and what remains
+  unfinished, and end your turn.
 - **Finish explicitly.** When the job is done, call
   `swarm{action:"finish", summary:"…"}` (≤ 2,000 characters; no `@mentions` and
   no `[abandoned]` line in `summary`) — or post `[done] <summary>` with no `@`
   — then give your final answer. Normal `finish` is an immediate check and
-  refuses with the specific reason while task workers are live (working,
-  awaiting background work, or parked in a timed `swarm_wait`) or unread
+  refuses with the specific reason while task workers are live (working, about
+  to be woken, or waiting on background work, timers included) or unread
   posts/notices are owed:
-  - Timed `swarm_wait` (reports wake ETA): post
-    `@<name> end your turn without rearming the timer`, wait if the wake is
-    wanted, or pass `abandon: true` only to cancel intentionally.
-  - Posted while turn is still open: call `swarm_wait{}`, then retry `finish`
-    without `abandon: true`.
-  - Pending background work or unread posts/notices: wait in `swarm_wait{}` or
-    read them first (including retained-workspace notices).
+  - Live workers, including one that posted `[done]` but has not ended its turn:
+    end your turn. You are woken when that work is over; then retry `finish`
+    without `abandon: true`. To cut a worker's timer or job short, tell it by
+    name to stop it.
+  - Unread posts or notices: read them first (including retained-workspace
+    notices).
+  - A monitor's timer never blocks `finish`, which ends it.
   Pass `abandon: true` only when intentionally cancelling remaining live/owed
   work; it fences launches/revivals/wakes, waits for bounded cancellation and
   reaping of worker background jobs (detaching async-bearing worker sessions so
@@ -336,7 +321,7 @@ not brief it, assign it work, or answer it. Kill it only if the user asks.
 ## The monitor
 
 Applies only if you added a monitor (`role:"monitor"`). The monitor (`monitor`,
-or `monitor-N`) wakes on a 180-second `swarm_wait` timer, checks whether the
+or `monitor-N`) wakes on its own 180-second background timer, checks whether the
 whole swarm has gone quiet, and nudges whoever can move it. Do not brief it,
 assign it work, or kill it unless the user asks.
 
@@ -388,9 +373,9 @@ assign it work, or kill it unless the user asks.
     effort/model self-switch creates no swarm directory. **Effort-only**
     changes take effect immediately. **Model** changes apply at a run
     boundary: switching yourself schedules the change for your next turn
-    boundary (`scheduled`), during which `swarm_wait` returns `woke: "switch"`
-    so you end your turn (in a headless run, a switch that misses the 15 s
-    window ends the run `incomplete`); switching another worker requires it to
+    boundary (`scheduled`), so end your turn to apply it (in a headless run with
+    no work left, a switch that misses the 15 s window ends the run
+    `incomplete`); switching another worker requires it to
     be `waiting` or `stopped` (not `working`). Switching a failed member
     clears its failure and resumes it where it left off; switching a `stopped`
     member takes effect when it is revived.
@@ -492,6 +477,14 @@ Channels split the board by work area (`#parser`, `#ui`). Channel names match
   worker between areas (you may move any worker; a worker may move itself and
   its own helpers). It sees the new channel's posts from then on, not earlier
   ones; tell it to call `read_board{channel:"parser"}` if it needs history.
+- **`wake_mode`** with `op:"subscribe"` (alone or with a `channel`) sets which
+  posts wake a member while it is idle: `"mentions"` (workers and you, by
+  default) or `"anything"` it can see (the narrator and the monitor). Your
+  final `[done]` wakes only the narrator. Leave
+  `name` out for yourself:
+  `swarm{action:"channel", op:"subscribe", wake_mode:"anything"}` wakes you for
+  every report, at the cost of a turn for each burst of posts. The setting
+  survives a restart. You always see every channel.
 - **`op:"list"`** shows each channel's topic, creator, archived status, and
   subscribers; `status` shows each member's channels.
 - **`op:"archive"`** (coordinator only) closes a finished area: no more posts,
@@ -515,15 +508,13 @@ subscribes to, or `@all`.
   those waiting for mentions only. `@#main` is refused (use `@all`), and an
   unknown or archived channel calls nobody.
 - **Mentions cross channels.** `@name` reaches that member whatever channel the
-  post is in. A member waiting with `mentions_only: false` wakes for anything
-  in its own channels and `main`, not other channels.
+  post is in. A member with `wake_mode: "anything"` wakes for anything in its own
+  channels and `main`, not other channels.
 - **`@name` is a wakeup doorbell, never a CC.** An `@mention` wakes an eligible
   idle agent (costing it a turn) and delivers mid-turn to an eligible `working`
-  agent at its next tool-batch or stop boundary (stopped members, headless
-  coordinators, and switch/finish/non-coordinator spend fences still block
-  delivery—an eligible TUI/RPC coordinator keeps receiving reporting wakes
-  whether idle or streaming—and after an assistant error on a worker or
-  interactive/RPC coordinator no further pushed asides are sent until the run
+  agent at its next tool-batch or stop boundary (stopped members and
+  switch/finish/non-coordinator spend fences still block delivery—you keep
+  receiving reports whether idle or busy—and after an assistant error no further pushed asides are sent until the run
   settles or native auto-retry succeeds (`auto_retry_end` with `success: true`;
   exhausted retries keep it latched—including while paused on background
   work—and same-ID `/clear` or same-file `/resume` resets it) even if one
@@ -541,58 +532,31 @@ Naming a worker gets you its attention, not its agreement.
 
 ## Waiting
 
-Call `swarm_wait` rather than polling `read_board` in a loop. Waiting consumes no model turns.
+**End your turn.** Waiting costs nothing, and the board's router wakes you with a
+message that carries the posts. Never poll `read_board` or `status` in a loop,
+and never sleep in a foreground command to wait for someone.
 
-- **Call position:** in the coordinator (main session), `swarm_wait` must be
-  the **last** tool call of its response. In workers, `swarm_wait` must be the
-  **sole** tool call of its response. Violating this returns
-  `woke: "not_parked"` (earlier calls still ran; call `swarm_wait` again cleanly).
-- **Cursor:** the board tracks your read cursor server-side and advances it
-  only once delivery receipt is confirmed (mid-turn receipts are tracked
-  separately so cursor-based `read_board` does not repeat them and unread
-  unaddressed posts stay intact). Omit `since` for cursor reads (`since` is
-  advisory ahead of your cursor, while a literal `since < cursor` requests
-  history). While a mid-turn aside is queued, a cursor `read_board` returns the
-  other unread posts and excludes only queued/receipted posts (explicit history
-  reads are unchanged).
-- **Options:** `mentions_only: false` wakes for any visible post (default
-  `true`); `timeout_seconds` (1..86,400) bounds the sleep and returns
-  `remaining_seconds` on early board/notice/stall wakes (not on `woke: "job"`).
-  Use **untimed `swarm_wait{}`** for ordinary standby — any armed task-worker
-  timeout counts as live work and blocks normal `finish`.
-- **Wake reasons (`woke`):**
-  - `post`: new matching posts arrived (or quiescent unaddressed posts); check
-    `more` and call `read_board` if `true`.
-  - `job` (workers only): omp has background work ready to deliver after
-    `swarm_wait` returns (omits `remaining_seconds`); do not poll.
-  - `notice`: system notices arrived (failure, stuck, user stop, revival
-    needed, retained workspace, cost ceiling, storage).
-  - `timeout`: `timeout_seconds` elapsed.
-  - `stall`: every task worker is waiting or stopped and nothing is addressed
-    to you (`final: true` on the second identical stall).
-  - `incomplete`: terminal budget/deadline/stall stop — stop waiting and report
-    what is unfinished.
-  - `switch`: a scheduled self model switch (coordinator or worker) applies
-    when your turn ends normally or pauses awaiting background work (both
-    workers and TUI/RPC coordinators) — end your turn so it takes effect (a
-    worker's scheduled switch need not apply after a failed or aborted turn; a
-    later idle wake is still possible and the switch can apply when that turn
-    ends).
-  - `nudge` (workers only): woken to post a missing result.
-  - `end_turn`: on `antigravity-cli`, which bills a turn only when it ends,
-    an untimed wait in your default wake mode (interactive coordinators and
-    members alike) ends the turn instead of parking. Reply with one short line
-    and no tool call; the posts that would have woken the wait start a new turn.
-    A second untimed wait in the same turn parks as usual.
-  - `interrupted`: a wake is already queued (read it instead of parking) or the
-    wait was interrupted.
-  - `not_parked`, `aborted`, `killed`, `closing`, `no_swarm`: wait did not
-    complete normally (re-wait as noted).
+- **What wakes you:** posts that name you, notices, and your own background job
+  results. When everyone has gone idle you are woken once more, with any results
+  nobody addressed to you, so no report is lost. If nothing was running or
+  unread when you ended your turn (you asked the user something, say), nothing
+  wakes you.
+- **Bursts arrive together.** The router waits for a short pause (under half a
+  second, two at most) before it wakes anyone, so several quick posts cost one
+  turn. `post_message` lists who a post is waking in `woke`.
+- **Waking on every post:** set `wake_mode: "anything"` (see **Channels**).
+- **Checking later without a post:** run `sleep 180 &` in `bash` and end your
+  turn; the finished job wakes you. A worker can do the same, but its timer
+  counts as live work and holds up `finish`.
+- **Your read cursor** moves only once a delivery has reached you, so nothing is
+  skipped if a wake is lost: it is sent again. Omit `since` to read from the
+  cursor; a lower `since` re-reads history. Posts already on their way to you as
+  a message are left out of a cursor `read_board`.
 
 ## Things that will bite
 
-- **All four tools work from turn 1.** There is no one-turn-late delay: you can
-  `add`, `post_message`, `read_board`, and `swarm_wait` immediately.
+- **All three tools work from turn 1.** There is no one-turn-late delay: you can
+  `add`, `post_message`, and `read_board` immediately.
 - **`kill` is permanent.** A killed member cannot be revived and its name is
   never reused. Do not use `kill` as a pause — waiting costs nothing. Check
   `workspaces` in the kill result for preserved `wip_ref` commits or retained

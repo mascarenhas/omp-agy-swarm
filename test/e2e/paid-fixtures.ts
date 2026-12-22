@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { board, readJson, roster } from "./check.ts";
-import { evidence, type Job, type PaidCtx, type Trace } from "./paid-evidence.ts";
+import { evidence, lastLoop, type Job, type PaidCtx, type Trace } from "./paid-evidence.ts";
 import type { PtyOmp } from "../helpers/pty.ts";
 
 export const HUB_MARKER = "R9-PRIVATE-a37e5d1c";
@@ -59,10 +59,10 @@ export async function driveHub(p: PtyOmp, c: PaidCtx, prompt: string): Promise<v
 		const trace = evidence(c);
 		syncArtifactRoot(c, trace);
 		const w = roster(c).lens;
-		return !!w?.agent_id && trace.some(row => row.kind === "progress" && row.id === w.agent_id && row.intent === "waiting on board") &&
+		return !!w?.agent_id && atRest(trace, w.agent_id) &&
 			!!w.workspace.path && existsSync(join(w.workspace.path, "dirty-hub.txt")) &&
 			trace.some(row => row.kind === "event" && row.id === "Main" && row.event === "agent_end");
-	}, 120_000, "dirty parked worker", alive);
+	}, 120_000, "dirty worker at rest", alive);
 	await until(() => evidence(c).some(row => row.kind === "response" && row.id === "Main" && row.text === "R9-MAIN-READY"),
 		30_000, "Main assistant's ready acknowledgement", alive);
 	if (p.since().includes(HUB_MARKER)) throw new Error("the private worker transcript marker leaked into Main before focus");
@@ -172,8 +172,10 @@ export function runningBash(trace: Trace[], id: string | undefined): boolean {
 	return runningJob(trace, id, "bash");
 }
 
-export function parked(trace: Trace[], id: string | undefined): boolean {
-	return trace.some(r => r.kind === "progress" && r.id === id && r.tool === "swarm_wait" && r.intent === "waiting on board");
+/** The session's turn is over: idle, or paused on its own background work. */
+export function atRest(trace: Trace[], id: string | undefined): boolean {
+	const loop = lastLoop(trace, id);
+	return loop?.event === "agent_end" || loop?.awaiting === true;
 }
 
 export interface ProcIdentity { pid: number; start: string }

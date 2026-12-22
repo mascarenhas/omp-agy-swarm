@@ -47,38 +47,28 @@ function assistant(text: string, stopReason: AssistantMessage["stopReason"] = "s
 beforeEach(() => vi.useFakeTimers({ now: 10_000 }));
 afterEach(() => vi.useRealTimers());
 
-test("native observer sees honest park transitions and correlated parallel tool activity", () => {
+test("native observer sees correlated parallel tool activity", () => {
 	const { bridge, observer, frames, ref, registry } = setup();
 	bridge.start(Date.now());
 	expect(frames[0]).toMatchObject({ id: ID, status: "started", description: "swarm worker: Parse safely", agent: "parser", agentSource: "project", index: 0, detached: true, sessionFile: FILE });
 	expect(frames[1]).toMatchObject({ task: "Parse safely", progress: { id: ID, status: "running", toolCount: 0, requests: 0, tokens: 0, cost: 0, recentOutput: [], recentTools: [], durationMs: 0 } });
 	expect(frames[1]).not.toHaveProperty("id");
-	bridge.event({ type: "tool_execution_start", toolCallId: "fast-wait", toolName: "swarm_wait", args: {} });
+	bridge.event({ type: "tool_execution_start", toolCallId: "post", toolName: "post_message", args: {} });
 	vi.advanceTimersByTime(150);
-	expect(observer.getSession(ID)?.progress?.currentTool).toBe("swarm_wait");
-	expect(observer.getSession(ID)?.description).not.toContain("waiting on board");
-	bridge.event({ type: "tool_execution_end", toolCallId: "fast-wait", toolName: "swarm_wait", result: "not_parked" });
+	expect(observer.getSession(ID)?.progress?.currentTool).toBe("post_message");
+	bridge.event({ type: "tool_execution_end", toolCallId: "post", toolName: "post_message", result: "posted" });
 	bridge.event({ type: "tool_execution_start", toolCallId: "read", toolName: "read", args: { path: "\x1b\u202eevidence.txt" } });
-	bridge.event({ type: "tool_execution_start", toolCallId: "wait", toolName: "swarm_wait", args: {} });
-	bridge.setBoardWait("wait", true);
-	const parked = observer.getSession(ID)?.progress;
-	expect(parked).toMatchObject({ status: "running", currentTool: "swarm_wait", currentToolArgs: "waiting on board", currentToolIntent: "waiting on board", currentToolStartMs: 10_150 });
-	expect(ref.activity).toBe("waiting on board");
-	expect(observer.getSession(ID)?.status).toBe("active");
+	bridge.event({ type: "tool_execution_start", toolCallId: "build", toolName: "bash", args: { command: "make" } });
 	bridge.event({ type: "tool_execution_end", toolCallId: "read", toolName: "read", result: "PRIVATE-TOOL-RESULT", isError: true });
-	bridge.setBoardWait("old-wait", false);
 	vi.advanceTimersByTime(150);
-	expect(observer.getSession(ID)?.progress).toMatchObject({ currentToolArgs: "waiting on board", recentTools: [{ tool: "read", args: "evidence.txt", isError: true, endMs: 10_150 }, { tool: "swarm_wait" }] });
-	bridge.setBoardWait("wait", false);
-	expect(observer.getSession(ID)?.description).toBe("swarm worker: Parse safely");
-	expect(ref.activity).not.toBe("waiting on board");
-	bridge.event({ type: "tool_execution_end", toolCallId: "wait", toolName: "swarm_wait", result: "woke" });
+	expect(observer.getSession(ID)?.status).toBe("active");
+	expect(observer.getSession(ID)?.progress).toMatchObject({ currentTool: "bash", recentTools: [{ tool: "read", args: "evidence.txt", isError: true, endMs: 10_150 }, { tool: "post_message" }] });
+	bridge.event({ type: "tool_execution_end", toolCallId: "build", toolName: "bash", result: "built" });
 	registry.setStatus(ID, "idle", ref);
 	bridge.idle();
 	expect(observer.getSession(ID)?.status).toBe("completed");
 	expect(frames.at(-2)).toMatchObject({ progress: { status: "completed", durationMs: 300, toolCount: 3 } });
 	expect(frames.at(-1)).toMatchObject({ status: "completed" });
-	expect(parked?.recentTools.map(t => t.tool)).toEqual(["swarm_wait"]);
 	expect(JSON.stringify(frames)).not.toContain("PRIVATE-TOOL-RESULT");
 	expect(vi.getTimerCount()).toBe(0);
 });

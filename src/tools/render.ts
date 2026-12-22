@@ -43,7 +43,10 @@ function callText(tool: string, args: Record<string, unknown>): string {
 				const title = typeof args.title === "string" ? args.title.trim() : "";
 				return `swarm new${title ? ` "${title}"` : ""}${args.abandon === true ? " (abandon)" : ""}`;
 			}
-			if (a === "channel") return `swarm channel ${args.op === "omit" ? "" : args.op ?? ""} ${channel ? `#${channel}` : ""}`;
+			if (a === "channel") {
+				const wake = args.wake_mode === "mentions" || args.wake_mode === "anything" ? `wakes on ${args.wake_mode}` : "";
+				return ["swarm channel", args.op !== "omit" && args.op, name, channel && `#${channel}`, wake].filter(Boolean).join(" ");
+			}
 			return `swarm ${a}${name ? ` ${name}` : ""}`;
 		}
 		case "post_message": {
@@ -53,8 +56,6 @@ function callText(tool: string, args: Record<string, unknown>): string {
 		}
 		case "read_board":
 			return args.status ? "read_board status" : `read_board${channel ? ` #${channel}` : ""}${typeof args.since === "number" ? ` after #${args.since}` : ""}`;
-		case "swarm_wait":
-			return `swarm_wait${args.mentions_only === false ? " (any post)" : ""}${args.timeout_seconds ? ` ≤${args.timeout_seconds}s` : ""}`;
 		default:
 			return tool;
 	}
@@ -77,11 +78,6 @@ function resultText(tool: string, details: Record<string, unknown> | undefined):
 			if (Array.isArray(details.members)) return `${details.members.length} members`;
 			if (!msgs.length) return "no new posts";
 			return `read_board #${msgs[0]?.seq}–#${msgs[msgs.length - 1]?.seq}${details.more ? " (more)" : ""}`;
-		}
-		case "swarm_wait": {
-			const msgs = Array.isArray(details.messages) ? (details.messages as { seq: number }[]) : [];
-			const by = msgs.length ? ` by #${msgs[msgs.length - 1]?.seq}` : "";
-			return `swarm_wait … woke${by} (${details.woke})`;
 		}
 		case "swarm": {
 			if (Array.isArray(details.added)) return `added ${(details.added as { name: string }[]).map(a => a.name).join(", ") || "nobody"}`;

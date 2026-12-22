@@ -18,17 +18,15 @@ function findNode(node: TspNode | undefined, pred: (n: TspNode) => boolean): Tsp
 
 const EVIL = "evil \u001b]0;PWNED\u0007 and \u001b[2J clear";
 
-function script(delayMs = 0): Script {
+/** `turn` holds the coordinator's reply to "hold-turn" open. */
+function script(delayMs = 0, turn?: Promise<void>): Script {
 	return {
 		coord: {
 			rules: [
 				{ when: "New on the board for you", reply: { text: "WOKE-BY-WORKER" } },
 				{ when: "start-swarm", reply: { tools: [{ name: "swarm", args: { action: "add", name: "w", brief: "report", model: "mock/worker-a" } }] } },
 				{ when: '"added"', reply: { text: "STARTED" } },
-				{ when: "park-now", reply: { tools: [{ name: "swarm_wait", args: {} }] } },
-				{ when: "^user: park-web-board$", reply: { tools: [{ name: "swarm_wait", args: { timeout_seconds: 60 } }] } },
-				// The interrupting submission follows the interrupted swarm_wait result in the request.
-				{ when: "draft\\s*$", whenAny: '"woke":"interrupted"', reply: { text: "INTERRUPTED-OK" } },
+				{ when: "hold-turn", reply: { text: "TURN-ENDED", wait: turn } },
 				{ when: "my-draft-text", reply: { text: "DRAFT-RECEIVED" } },
 				{ when: "^user: web-status$", whenAny: "Read-only\\. Anyone who can reach the board can read it\\.", reply: { text: "BOARD-NOTICE-LEAKED" } },
 				{ when: "^user: web-status$", reply: { tools: [{ name: "swarm", args: { action: "status" } }] } },
@@ -39,7 +37,6 @@ function script(delayMs = 0): Script {
 		"worker-a": {
 			rules: [
 				{ when: "You are `w`", reply: { delay: delayMs, tools: [{ name: "post_message", args: { text: `@coordinator [done] DONE-w ${EVIL}` } }] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [{ name: "swarm_wait", args: {} }] } },
 			],
 		},
 	};
@@ -138,7 +135,7 @@ describe("omp TUI with the swarm plugin", () => {
 					{ when: '"added"', reply: { text: "NATIVE-HUB-STARTED" } },
 				],
 			},
-			"worker-a": { rules: [], default: { tools: [{ name: "swarm_wait" }] } },
+			"worker-a": { rules: [], default: { tools: [{ name: "bash", args: { command: "sleep 45", timeout: 50 } }] } },
 		}, 128, 36, {}, { id });
 		const resumeFile = t.resumeFile!;
 		const root = resumeFile.slice(0, -".jsonl".length);
@@ -147,8 +144,8 @@ describe("omp TUI with the swarm plugin", () => {
 		await submit(t, "start-native-hub");
 		await t.waitForNative(doc => {
 			const text = JSON.stringify(doc ?? "");
-			return text.includes("NATIVE-HUB-STARTED") && text.includes('"ref":"swarm~lens"') && text.includes("waiting on board");
-		}, "worker parked in the native Tray");
+			return text.includes("NATIVE-HUB-STARTED") && text.includes('"ref":"swarm~lens"') && text.includes("swarm~lens, lens, running, Bash");
+		}, "worker activity in the native Tray");
 		const roster = JSON.parse(readFileSync(join(root, "swarm", "members.json"), "utf8")) as RosterFile;
 		expect(roster.id).toBe(id);
 		expect(roster.members.lens?.agent_id).toBe("swarm~lens");
@@ -240,7 +237,7 @@ describe("omp TUI with the swarm plugin", () => {
 		await t.waitFor((_x, raw) => raw.includes("\x1b[?1049l"), 5000, "closed");
 	}, 90_000);
 
-	test("a draft survives live updates; a submission ends the coordinator's swarm_wait, a draft does not", async () => {
+	test("a draft survives live updates and is submitted as typed", async () => {
 		t = new PtyOmp(script(2500));
 		await ready(t);
 		await submit(t, "start-swarm");
@@ -251,16 +248,6 @@ describe("omp TUI with the swarm plugin", () => {
 		t.write("\r");
 		await t.waitFor(text => text.includes("DRAFT-RECEIVED"), 20_000, "the draft was kept and submitted");
 		expect(t.mock.requests("coord").length).toBeGreaterThan(before);
-		await submit(t, "park-now");
-		await t.waitFor(() => t?.mock.requests("coord").some(r => r.last.includes("park-now")) ?? false, 20_000, "parked");
-		await Bun.sleep(500);
-		const parkedAt = t.mock.requests("coord").length;
-		await t.type("dra");
-		await Bun.sleep(800); // an unsent draft must not end the wait (time passes, nothing is sent)
-		expect(t.mock.requests("coord").length).toBe(parkedAt);
-		await t.type("ft");
-		t.write("\r");
-		await t.waitFor(text => text.includes("INTERRUPTED-OK"), 20_000, "submission interrupted the wait");
 	}, 90_000);
 
 	test("manual web board start, status and stop show the persistent URL and update the widget without a turn", async () => {
@@ -294,18 +281,16 @@ describe("omp TUI with the swarm plugin", () => {
 		expect(coordTurnRequests(t)).toHaveLength(before + 2);
 	}, 90_000);
 
-	test("/swarm-ui start shows the URL while the coordinator is parked, then persists it when the turn ends", async () => {
-		t = new PtyOmp(script());
+	test("/swarm-ui start shows the URL while the coordinator is busy, then persists it when the turn ends", async () => {
+		const turn = Promise.withResolvers<void>();
+		t = new PtyOmp(script(0, turn.promise));
 		await ready(t);
 		await submit(t, "start-swarm");
 		await t.waitFor(text => text.includes("WOKE-BY-WORKER"), 20_000, "swarm");
 		t.mark();
-		await submit(t, "park-web-board");
-		// The earlier wake row also says "swarm_wait" and can repaint while we type.
-		// The timeout suffix is emitted only by this tool call's renderer.
-		await t.waitFor(text => text.includes("swarm_wait ≤60s"), 10_000, "coordinator wait in flight");
+		await submit(t, "hold-turn");
+		await t.waitFor(() => coordTurnRequests(t!).at(-1)?.last === "user: hold-turn", 10_000, "coordinator turn in flight");
 		const requests = coordTurnRequests(t);
-		expect(requests.at(-1)?.last).toBe("user: park-web-board");
 		t.mark();
 		await submit(t, "/swarm-ui start");
 		await t.waitFor(text => /Web board: http:\/\/127\.0\.0\.1:\d+\//.test(text), 10_000, "immediate URL notification");
@@ -316,8 +301,8 @@ describe("omp TUI with the swarm plugin", () => {
 		expect(coordTurnRequests(t)).toEqual(requests);
 		expect(t.listeners()).toBe(1);
 		t.mark();
-		await submit(t, "draft");
-		await t.waitFor(text => text.includes("INTERRUPTED-OK"), 10_000, "submission interrupts park");
+		turn.resolve();
+		await t.waitFor(text => text.includes("TURN-ENDED"), 10_000, "turn ends");
 		expect(await waitForWebBoard(t)).toBe(port);
 	}, 90_000);
 
@@ -348,9 +333,8 @@ describe("omp TUI with the swarm plugin", () => {
 			},
 			"worker-a": {
 				rules: [
-					{ when: "You are `w`", reply: { tools: [{ name: "swarm_wait", args: {} }] } },
+					{ when: "You are `w`", reply: { tools: [{ name: "post_message", args: { text: "Standing by." } }] } },
 					{ when: "SECRET-DM-TOKEN", reply: { text: "WORKER-HANDLED-DM" } },
-					{ when: '"woke":"interrupted"', reply: { text: "WORKER-WOKE-INTERRUPTED" } },
 				],
 				default: { text: "WORKER-OK" },
 			},
@@ -358,8 +342,7 @@ describe("omp TUI with the swarm plugin", () => {
 		await ready(t);
 		await submit(t, "start-dm-swarm");
 		await t.waitFor(text => text.includes("DM-SWARM-STARTED"), 20_000, "swarm started");
-		// Wait until worker w has parked in swarm_wait (widget shows ●0 ○1).
-		await t.waitFor(text => text.includes("●0 ○1"), 15_000, "worker parked in swarm_wait");
+		await t.waitFor(text => text.includes("●0 ○1"), 15_000, "worker idle");
 		const coordBefore = coordTurnRequests(t).length;
 		const workerBefore = t.mock.requests("worker-a").length;
 		t.mark();

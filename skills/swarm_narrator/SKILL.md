@@ -53,28 +53,22 @@ block. You own:
    `read_board{since: LAST, limit: 200}` while `more` is `true` (your startup
    brief arrived with your cursor already at the brief, so start from `0`).
 4. Write `SWARM_DIR/view.json`.
-5. Call `swarm_wait{mentions_only: false}` as the **only** tool call of its
-   response.
+5. End your turn: reply with one short line and no tool call. Any post on the
+   board starts your next turn.
 
 ## Loop
 
-1. `swarm_wait{mentions_only: false}` — always as the sole tool call of its
-   response. The board remembers your cursor (`since` is advisory). If an aside
-   is already queued, `swarm_wait` returns `woke: "interrupted"` instead of
-   parking; a cursor `read_board{limit: 200}` (omit `since`; a literal
-   `since < cursor` requests history) returns the other unread posts and
-   excludes only queued/receipted ones. On `antigravity-cli` it returns
-   `woke: "end_turn"` instead of parking: end your turn with one short line and
-   no tool call; any post starts your next turn, so continue at step 2.
-2. Process the `messages` returned in the `swarm_wait` result and update `LAST`;
-   call `read_board{limit: 200}` (omit `since` for cursor reads) **only** while
-   `more` is `true`. Addressed `@narrator` posts can also arrive mid-turn as a
-   custom aside message (not a `swarm_wait` result: no `messages` or `more`
-   fields; further addressed pages are pushed automatically).
+1. New posts wake you with a swarm message that carries them; posts arriving
+   close together come in one message. Update `LAST`, and call
+   `read_board{limit: 200}` (omit `since`: a literal `since` below your cursor
+   requests history) **only** if the message says more posts follow, until
+   `more` is `false`.
+2. Posts that name you can also arrive in the middle of a turn; further ones are
+   pushed automatically. Take them into account before you write.
 3. If anything user-relevant changed, or coordinator UI feedback arrived,
    rewrite `SWARM_DIR/view.json` (and `prefs.md` / `view.html` / defaults if
    the feedback calls for it). Do not rewrite when nothing changed.
-4. Go to 1.
+4. End your turn. Never poll the board or start a timer: the next post wakes you.
 
 ## What to show (`view.json`)
 

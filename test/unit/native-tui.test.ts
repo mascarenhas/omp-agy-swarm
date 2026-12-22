@@ -36,24 +36,6 @@ function describeNode(node: UiNode): TspPropNode {
 	return describeTree(node, paintEnvironment, 100) as TspPropNode;
 }
 
-test("describing a timed wait uses the saved deadline and never reads the clock", async () => {
-	const rt = h = new Harness({ mode: "tui", sid: crypto.randomUUID() });
-	rt.factory.brains.set("timer", async t => {
-		await t.call("post_message", { text: "@coordinator Before the timer." });
-		await t.call("swarm_wait", { timeout_seconds: 30 });
-	});
-	await rt.swarm({ action: "add", name: "timer", brief: "Wait on the board." });
-	await until(() => rt.member("timer").waiter?.deadline !== undefined, 2000, "timed wait");
-	const model = new RuntimeReadModel(rt.rt);
-	const o = mount(model, "overview").o;
-	const deadline = rt.member("timer").waiter!.deadline!;
-	const clock = spyOn(Date, "now").mockImplementation(() => { throw new Error("describe read the clock"); });
-	try {
-		const formatted = new Date(deadline).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
-		expect(json(page(o).body)).toContain(`wakes at ${formatted}`);
-	} finally { clock.mockRestore(); }
-	expect(model.completion()).toContain("wakes in ~");
-});
 let h: Harness | undefined;
 const mounted: (() => void)[] = [];
 beforeAll(() => fastTimers());
@@ -70,11 +52,10 @@ async function fixture() {
 	rt.factory.resolvedIds.set("parser", "swarm~parser~2");
 	rt.factory.brains.set("parser", async t => {
 		await t.call("post_message", { text: "@coordinator [done] parser result\nScreenshot: /tmp/progress.png | result frame" });
-		await t.call("swarm_wait", {});
 	});
 	await rt.swarm({ action: "title", title: `Work streams ${BAD}` });
 	await rt.swarm({ action: "add", name: "parser", brief: "Worker brief" });
-	await until(() => rt.member("parser").phase === "parked", 2000, "test worker parked");
+	await until(() => rt.member("parser").phase === "idle", 2000, "test worker idle");
 	return { rt, model: new RuntimeReadModel(rt.rt) };
 }
 
@@ -524,7 +505,7 @@ test("native Transcript pages and searches without ANSI render, follows source e
 	expect(json(page(o).body)).not.toContain("For omp’s live transcript");
 	o.press("]");
 	expect(json(page(o).body)).toContain("swarm~parser~2");
-	member.phase = "stopped"; // even a parked session reference must not be treated as live once stopped
+	member.phase = "stopped"; // even a leftover session reference must not be treated as live once stopped
 	rt.rt.changed();
 	expect(model.members().find(m => m.name === "parser")?.liveAgentId).toBeUndefined();
 	await until(() => json(page(o).body).includes("stopped · read-only history"), 2000, "stopped native transcript");

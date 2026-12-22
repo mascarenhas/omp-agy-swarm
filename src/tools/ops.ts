@@ -1,4 +1,4 @@
-// swarm / post_message / read_board / swarm_wait implementations shared by the main-session and
+// swarm / post_message / read_board implementations shared by the main-session and
 // member wrappers (§8). Host-agnostic: the wrappers supply an OpsContext.
 
 import { existsSync } from "node:fs";
@@ -11,7 +11,7 @@ import {
 	stageArchivedForkSource,
 } from "../board/archive.ts";
 import { channelMentions, effectiveChannels, MAIN } from "../board/channels.ts";
-import type { BoardMessage, Role, WorkspaceMode } from "../board/types.ts";
+import type { Role, WakeMode, WorkspaceMode } from "../board/types.ts";
 import {
 	CHANNEL_RE,
 	DEFAULT_SCOUT_EFFORT,
@@ -27,67 +27,15 @@ import {
 	SCOUT_EFFORTS,
 	type SwarmEnv,
 } from "../env.ts";
-import {
-	type PresentedPage,
-	hasBriefBacklog,
-	pageFloor,
-	presentToolResult,
-	registerReadDelivery,
-	toPageMessage,
-	wakePendingFor,
-} from "../runtime/delivery.ts";
-import { completionLabel, INCOMPLETE_RESULT, liveTaskWork, mentionsNobody } from "../runtime/gate.ts";
-import { type ClaimReason, type Member, roleDefaultMode } from "../runtime/member.ts";
+import { pageFloor, registerReadDelivery, toPageMessage, wakePendingFor } from "../runtime/delivery.ts";
+import { completionLabel, mentionsNobody } from "../runtime/gate.ts";
+import type { Member } from "../runtime/member.ts";
 import { effortsOf, resolveEffort, resolveSpec, type SwitchEntry, switchMember } from "../runtime/models.ts";
 import { type CoordinatorPort, type ModelInfo, modelKey, type ThinkingCaps } from "../runtime/ports.ts";
-import { endTurnNote, HEADLESS_HINT, nudgeText, QUIESCENT_NOTE, STALL_NOTE } from "../runtime/prompts.ts";
+import { HEADLESS_HINT } from "../runtime/prompts.ts";
 import type { RotateOutcome } from "../runtime/registry.ts";
 import type { AddGroup, ReserveSpec, SwarmRuntime } from "../runtime/runtime.ts";
-import { nudgeDue, closeCycle } from "../runtime/settle.ts";
-import { arm, remainingSeconds, standsByAtTurnEnd } from "../runtime/waits.ts";
 import { helperDepth, permitted } from "./permissions.ts";
-
-// ---------------------------------------------------------------------------
-// Result shape and the single woke/elision table (SW-14)
-// ---------------------------------------------------------------------------
-
-export const WOKE = [
-	"post",
-	"job",
-	"timeout",
-	"notice",
-	"stall",
-	"incomplete",
-	"nudge",
-	"switch",
-	"interrupted",
-	"aborted",
-	"killed",
-	"closing",
-	"not_parked",
-	"end_turn",
-	"no_swarm",
-] as const;
-export type Woke = (typeof WOKE)[number];
-
-/** Results that carry no information and are elided from context later (H18). */
-export const USELESS_WOKE: Readonly<Record<Woke, boolean>> = {
-	post: false,
-	job: false,
-	timeout: false,
-	notice: false,
-	stall: false,
-	incomplete: false,
-	nudge: false,
-	switch: false,
-	interrupted: true,
-	aborted: true,
-	killed: true,
-	closing: true,
-	not_parked: true,
-	end_turn: true,
-	no_swarm: true,
-};
 
 export interface ToolResult {
 	content: { type: "text"; text: string }[];
@@ -131,8 +79,6 @@ export interface OpsContext {
 	caps: ThinkingCaps;
 	toolCallId: string;
 	signal: AbortSignal | undefined;
-	/** The tool calls of the response this call belongs to, in emitted order, if known. */
-	batch: string[] | undefined;
 	isWorker: boolean;
 }
 
@@ -142,7 +88,6 @@ export interface EarlierCallLike {
 }
 
 export interface ToolCallBatchContext {
-	readonly toolCalls?: readonly { readonly id: string }[];
 	earlierSettled?(matches: (call: EarlierCallLike) => boolean): Promise<void> | undefined;
 }
 
@@ -210,6 +155,7 @@ export interface SwarmParams {
 	title?: string;
 	op?: string;
 	channel?: string;
+	wake_mode?: WakeMode;
 	topic?: string;
 	query?: string;
 	provider?: string;
@@ -226,12 +172,6 @@ export interface ReadParams {
 	limit?: number;
 	channel?: string;
 	status?: boolean;
-}
-
-export interface WaitParams {
-	since?: number;
-	mentions_only?: boolean;
-	timeout_seconds?: number;
 }
 
 function modeOf(binding: CoordinatorPort): "headless" | "interactive" {
@@ -911,6 +851,9 @@ async function finishOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 function channelOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 	const caller0 = ctx.caller;
 	const op = p.op;
+	if (op !== "create" && op !== "list" && op !== "subscribe" && op !== "unsubscribe" && op !== "archive")
+		return fail('channel needs op: "create" | "list" | "subscribe" | "unsubscribe" | "archive"');
+	if (p.wake_mode !== undefined && op !== "subscribe") return fail('wake_mode goes with op:"subscribe"');
 	if (op === "list") {
 		if (!ctx.rt) return ok({ channels: [] });
 		return ok({ channels: ctx.rt.channelList() });
@@ -930,9 +873,10 @@ function channelOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 	const rt = ctx.rt;
 	const caller = ctx.caller;
 	if (!rt || !caller) return fail("no swarm yet");
+	if (!name && p.wake_mode === undefined) return fail(op === "subscribe" ? "subscribe needs a channel, a wake_mode, or both" : `${op} needs a channel`);
 	const ch = rt.board.channel(name);
-	if (!ch) return fail(`channel #${name} does not exist`);
-	if (op === "archive") {
+	if (!ch && name) return fail(`channel #${name} does not exist`);
+	if (op === "archive" && ch) {
 		const denied = permitted("channel_archive", caller);
 		if (denied) return fail(denied);
 		if (ch.archived) return fail(`channel #${name} is already archived`);
@@ -940,20 +884,24 @@ function channelOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 		if ("error" in r) return fail(r.error);
 		return ok({ channel: name, seq: r.msg.seq });
 	}
-	if (op === "subscribe" || op === "unsubscribe") {
-		if (ch.archived) return fail(`channel #${name} is archived`);
-		const targets = p.name !== undefined ? rt.expand(p.name) : [caller];
-		if (!targets.length) return fail(`no member named ${p.name}`);
-		for (const t of targets) {
-			const denied = permitted("channel_subscribe", caller, { name: t.name, role: t.role, addedBy: t.addedBy });
-			if (denied) return fail(denied);
-			if (t.killed) return fail(`${t.name} is killed`);
-		}
-		const r = rt.subscribe(caller, op, name, targets);
-		if ("error" in r) return fail(r.error);
-		return ok({ channel: name, members: targets.map(t => t.name), seq: r.msg.seq });
+	if (ch?.archived) return fail(`channel #${name} is archived`);
+	const targets = p.name !== undefined ? rt.expand(p.name) : [caller];
+	if (!targets.length) return fail(`no member named ${p.name}`);
+	for (const t of targets) {
+		const target = { name: t.name, role: t.role, addedBy: t.addedBy };
+		const denied = (ch && permitted("channel_subscribe", caller, target)) || (p.wake_mode && permitted("wake_mode", caller, target));
+		if (denied) return fail(denied);
+		if (t.killed) return fail(`${t.name} is killed`);
 	}
-	return fail('channel needs op: "create" | "list" | "subscribe" | "unsubscribe" | "archive"');
+	const members = targets.map(t => t.name);
+	let seq: number | undefined;
+	if (ch) {
+		const r = rt.subscribe(caller, op === "unsubscribe" ? op : "subscribe", name, targets);
+		if ("error" in r) return fail(r.error);
+		seq = r.msg.seq;
+	}
+	if (p.wake_mode) rt.setWakeMode(targets, p.wake_mode);
+	return ok({ channel: ch ? name : undefined, wake_mode: p.wake_mode, members, seq });
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,12 +985,10 @@ function statusRows(rt: SwarmRuntime): Record<string, unknown>[] {
 			role: m.role,
 			state: m.state,
 			detail: m.detail,
-			wake_mode: m.phase === "parked" ? m.wakeMode : m.role === "narrator" ? "anything" : m.state === "working" ? "working" : "mentions",
-			wait_since: m.waitSince,
+			wake_mode: m.wakeMode,
 			last_read_seq: m.lastReadSeq,
 			channels: rt.channelsView(m),
 		};
-		if (m.waitUntil) row.wait_until = m.waitUntil;
 		if (last !== undefined) {
 			row.last_post_seq = last;
 			row.last_post_time = rt.board.messages[last - 1]?.time;
@@ -1104,119 +1050,3 @@ export function readBoardOp(ctx: OpsContext, p: ReadParams): ToolResult {
 	);
 }
 
-// ---------------------------------------------------------------------------
-// swarm_wait (§6.3 with SW-01 batch rule and SW-03 quiescence)
-// ---------------------------------------------------------------------------
-
-function waitPayload(
-	rt: SwarmRuntime,
-	m: Member,
-	woke: Woke,
-	presented: PresentedPage | undefined,
-	extra: Record<string, unknown>,
-): ToolResult {
-	const base: Record<string, unknown> = { woke, head: rt.board.head };
-	if (presented) {
-		base.messages = presented.page.messages.map((x: BoardMessage) => toPageMessage(x, m.name));
-		base.notices = presented.notices;
-		base.more = presented.page.more;
-		base.next_since = presented.page.next_since;
-		if (presented.triggerSeq !== undefined) base.trigger_seq = presented.triggerSeq;
-		if (presented.reminders.length) base.reminder = presented.reminders.join(" ");
-	}
-	return ok({ ...base, ...extra }, USELESS_WOKE[woke]);
-}
-
-export async function swarmWaitOp(ctx: OpsContext, p: WaitParams): Promise<ToolResult> {
-	const rt = ctx.rt;
-	const m = ctx.caller;
-	if (!rt || !m) return ok({ woke: "no_swarm" }, true);
-	const head = rt.board.head;
-	if (p.since !== undefined && (!Number.isInteger(p.since) || p.since < 0)) return fail("since must be an integer ≥ 0");
-	if (p.since !== undefined && p.since > head) return fail(`since ${p.since} is beyond the board head ${head}`);
-	if (p.timeout_seconds !== undefined && (!Number.isInteger(p.timeout_seconds) || p.timeout_seconds < 1 || p.timeout_seconds > 86_400))
-		return fail("timeout_seconds must be an integer 1..86400");
-	const batch = ctx.batch;
-	if (batch && batch.length > 1) {
-		if (ctx.isWorker)
-			return ok({ woke: "not_parked", note: "swarm_wait must be the only tool call in its response. The other calls ran; call swarm_wait again on its own." }, true);
-		if (batch[batch.length - 1] !== ctx.toolCallId)
-			return ok({ woke: "not_parked", note: "swarm_wait must be the last tool call of a response. The other calls ran; call swarm_wait again on its own." }, true);
-	}
-	if (ctx.signal?.aborted) return ok({ woke: "aborted" }, true);
-	const mode = p.mentions_only === false ? "anything" : "mentions";
-	const cursorNote = p.since !== undefined && p.since !== pageFloor(m) ? `your read cursor is #${pageFloor(m)}; since is advisory` : undefined;
-	// ── synchronous section: no await between here and arm ──
-	const d = m.delivery;
-	if (d?.status === "admitted") {
-		m.delivery = undefined;
-	} else if (d?.status === "dispatched" && d.kind === "tool") {
-		return ok({ woke: "not_parked", note: "Another board tool ran in the same response; call swarm_wait on its own." }, true);
-	} else if (d?.status === "dispatched") {
-		return ok({ woke: "interrupted", note: "A wake message is arriving; read it." }, true);
-	}
-	const isCoord = m.role === "coordinator";
-	if (!isCoord && m.session?.hasPendingSteering) {
-		return ok({ woke: "interrupted", note: "A direct message from the user is arriving; read it." }, true);
-	}
-	// A scheduled self switch (worker: pendingSwitch; coordinator: rt.coordinatorSwitch) applies at
-	// the run boundary: parking would keep the run, and its turns, on the old model.
-	if (m.pendingSwitch || (isCoord && rt.coordinatorSwitch))
-		return ok({ woke: "switch", note: "Your model switch applies when this turn ends. End your turn." });
-	if (isCoord && rt.outcome?.terminal) return ok({ ...INCOMPLETE_RESULT });
-	if (!d?.addressedSeqs && nudgeDue(rt, m) && m.cycle) {
-		m.cycle.nudged = true;
-		m.stats.nudges++;
-		return ok({ woke: "nudge", note: nudgeText(m.addedBy, standsByAtTurnEnd(rt, m)) });
-	}
-	const pending = wakePendingFor(rt, m, mode, 1);
-	const quiescentUnread = isCoord && !liveTaskWork(rt).length ? rt.board.gateUnread(pageFloor(m), m.addressedRead) : [];
-	const hasPosts = pending.length > 0 || quiescentUnread.length > 0 || hasBriefBacklog(m);
-	if (hasPosts || m.notices.length) {
-		m.lastParkBlockedSeq = pending[0]?.seq ?? m.lastParkBlockedSeq;
-		const reason = hasPosts ? "post" : "notice";
-		const presented = presentToolResult(rt, m, ctx.toolCallId, reason);
-		return waitPayload(rt, m, reason, presented, {
-			waited_seconds: 0,
-			cursor_note: cursorNote,
-			note: !pending.length && quiescentUnread.length ? QUIESCENT_NOTE : undefined,
-		});
-	}
-	if (!isCoord && m.session?.wakeSources?.queued)
-		return ok({ woke: "job", note: "Background work is ready; omp delivers it after this tool returns." });
-	// A turn-end provider bills a turn only when it ends, so standby in the idle wake mode ends the
-	// turn instead of parking. Once per run: a model that calls again still parks.
-	if (p.timeout_seconds === undefined && mode === roleDefaultMode(m.role) && m.endTurnRun !== m.runId && standsByAtTurnEnd(rt, m)) {
-		m.endTurnRun = m.runId;
-		m.standbyRunId = m.runId;
-		m.standbyEpoch = m.workEpoch;
-		return ok({ woke: "end_turn", note: endTurnNote(isCoord, mode, !isCoord && !!m.session?.wakeSources) }, true);
-	}
-	closeCycle(m);
-	if (isCoord) rt.gate.refusals = 0;
-	const started = Date.now();
-	const { waiter, reason } = arm(rt, m, { toolCallId: ctx.toolCallId, mode, timeoutSeconds: p.timeout_seconds, signal: ctx.signal });
-	// ───────────────────────────────────────────────────────────
-	const why: ClaimReason = await reason;
-	const waited = Math.round((Date.now() - started) / 1000);
-	if (why === "interrupted" || why === "aborted" || why === "killed" || why === "closing") return ok({ woke: why }, true);
-	if (why === "switch") return ok({ woke: "switch", note: "Your model is being switched; you will be resumed on the new model." });
-	if (ctx.signal?.aborted) return ok({ woke: "aborted" }, true);
-	if (why === "job") return ok({ woke: "job", note: "Background work is ready; omp delivers it after this tool returns.", waited_seconds: waited });
-	if (why === "incomplete") return ok({ ...INCOMPLETE_RESULT });
-	const extra = waiter.extra ?? {};
-	const presented = presentToolResult(rt, m, ctx.toolCallId, why === "timeout" ? "timeout" : why === "stall" ? "stall" : why === "notice" ? "notice" : "post", {
-		triggerSeq: typeof extra.trigger === "number" ? extra.trigger : undefined,
-	});
-	const payloadExtra: Record<string, unknown> = {
-		waited_seconds: waited,
-		remaining_seconds: remainingSeconds(waiter),
-		cursor_note: cursorNote,
-	};
-	if (why === "stall") {
-		payloadExtra.members = extra.members;
-		payloadExtra.note = STALL_NOTE;
-		if (extra.final) payloadExtra.final = true;
-	} else if (extra.quiescent) payloadExtra.note = QUIESCENT_NOTE;
-	return waitPayload(rt, m, why, presented, payloadExtra);
-}

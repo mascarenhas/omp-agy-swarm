@@ -14,7 +14,6 @@ type ModelView = Pick<Progress, "resolvedModel" | "resolvedModelIdentity" | "res
 type Tool = { tool: string; args: string; startedAt: number };
 const INTERVAL = 150;
 const OUTPUT_TAIL = 2048;
-const WAITING = "waiting on board";
 const finite = (n: number | undefined): number => n !== undefined && Number.isFinite(n) && n > 0 ? n : 0;
 
 interface BridgeOptions {
@@ -40,7 +39,6 @@ export class HubBridge {
 	#output = "";
 	#partial = "";
 	#streaming: Progress["streaming"];
-	#waiting: { id: string; startedAt: number } | undefined;
 	#model: ModelView;
 	#contextTokens: number | undefined;
 	#requests = 0;
@@ -88,14 +86,6 @@ export class HubBridge {
 		this.#closed = true;
 		this.#cancelFlush();
 		if (this.#observerActive || killed) this.#finish("aborted", removedIdVacant);
-	}
-
-	setBoardWait(waitId: string, waiting: boolean): void {
-		if (this.#closed || this.#status !== "running") return;
-		if (waiting) this.#waiting = { id: waitId, startedAt: Date.now() };
-		else if (this.#waiting?.id === waitId) this.#waiting = undefined;
-		else return;
-		this.#flush();
 	}
 
 	event(event: AgentSessionEvent): void {
@@ -208,7 +198,6 @@ export class HubBridge {
 		this.#status = outcome;
 		this.#endedAt ??= Date.now();
 		this.#calls.clear();
-		this.#waiting = undefined;
 		this.#streaming = undefined;
 		// Exact removal can terminate the row without publishing progress or
 		// activity. Ordinary finishes independently check ownership at both emits.
@@ -222,10 +211,8 @@ export class HubBridge {
 		const now = this.#lastFlush = Date.now();
 		let call: Tool | undefined;
 		for (const active of this.#calls.values()) call = active;
-		const waiting = this.#waiting;
-		if (waiting) call = { tool: "swarm_wait", args: WAITING, startedAt: waiting.startedAt };
 		if (this.#status === "running") {
-			this.#o.activity(waiting ? WAITING : call ? (call.args ? `${call.tool}: ${call.args}` : call.tool) : this.#streaming?.kind === "thinking" ? "thinking" : this.#streaming ? "responding" : "working");
+			this.#o.activity(call ? (call.args ? `${call.tool}: ${call.args}` : call.tool) : this.#streaming?.kind === "thinking" ? "thinking" : this.#streaming ? "responding" : "working");
 		}
 		const lines = `${this.#output}\n${this.#partial}`.slice(-OUTPUT_TAIL).split(/\r?\n/);
 		const recentOutput: string[] = [];
@@ -236,9 +223,8 @@ export class HubBridge {
 		const progress: Progress = {
 			index: this.#frame.index, agent: this.#frame.agent, agentSource: this.#frame.agentSource,
 			id: this.#o.id, status: this.#status, task: this.#task,
-			description: waiting ? `${this.#description} — ${WAITING}` : this.#description,
+			description: this.#description,
 			currentTool: call?.tool, currentToolArgs: call?.args, currentToolStartMs: call?.startedAt,
-			currentToolIntent: waiting ? WAITING : undefined,
 			streaming: this.#streaming, recentTools: this.#recentTools, recentOutput,
 			toolCount: this.#toolCount, requests: this.#requests, tokens: this.#tokens, cost: this.#cost,
 			contextTokens: this.#contextTokens, ...this.#model,

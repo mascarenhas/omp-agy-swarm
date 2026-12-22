@@ -57,10 +57,10 @@ export class OverviewView implements View {
 		this.#host = host;
 	}
 
-	#snapshot(absoluteTime?: { hour12?: boolean }) {
+	#snapshot(compact: boolean) {
 		const { model, viewFiles } = this.#host;
-		const view = project(model, viewFiles, absoluteTime);
-		const blockKey = `${model.version}|${viewFiles.key}|${absoluteTime !== undefined}`;
+		const view = project(model, viewFiles, compact);
+		const blockKey = `${model.version}|${viewFiles.key}|${compact}`;
 		if (this.#blocksKey !== blockKey) {
 			const blockKeys = new Map<string, number>();
 			const names = new Set(model.members().map(m => m.name));
@@ -85,7 +85,7 @@ export class OverviewView implements View {
 			// Walk backwards to retain the newest such posts, never dropping other notices.
 			for (let i = view.attention.length - 1; i >= 0; i--) {
 				const a = view.attention[i]!;
-				if (absoluteTime && a.kind === "unaddressed" && a.seq !== undefined && ++unaddressed > UNADDRESSED_LIMIT) {
+				if (compact && a.kind === "unaddressed" && a.seq !== undefined && ++unaddressed > UNADDRESSED_LIMIT) {
 					this.#omittedUnaddressed++;
 					continue;
 				}
@@ -143,7 +143,7 @@ export class OverviewView implements View {
 	}
 
 	#nativeContent(): UiNode[] {
-		const v = this.#snapshot({});
+		const v = this.#snapshot(true);
 		const selected = this.#selected();
 		const { model, viewFiles: files } = this.#host;
 		const out: UiNode[] = [text("goal", [span("Goal: ", "strong"), span(v.goal)])];
@@ -182,7 +182,7 @@ export class OverviewView implements View {
 
 	render(width: number, rows: number): string[] {
 		const { theme } = this.#host;
-		const v = this.#snapshot();
+		const v = this.#snapshot(false);
 		const selected = this.#selected();
 		const lines = [{ key: "goal", text: theme.bold(`Goal: ${sanitizeLine(v.goal)}`) }];
 		if (v.empty) lines.push({ key: "empty", text: 'No members yet. The coordinator adds workers with swarm{action:"add"}.' });
@@ -220,11 +220,11 @@ export class OverviewView implements View {
 	}
 
 	status(): string {
-		return this.#status(this.#snapshot().attention.length);
+		return this.#status(this.#snapshot(false).attention.length);
 	}
 
 	nativeStatus(): string {
-		return this.#status(this.#snapshot({}).attention.length);
+		return this.#status(this.#snapshot(true).attention.length);
 	}
 
 	#status(n: number): string {
@@ -245,7 +245,7 @@ export class OverviewView implements View {
 		const { keys } = this.#host;
 		const delta = keys.up(data) ? -1 : keys.down(data) ? 1 : 0;
 		if (!delta && !keys.confirm(data)) return false;
-		this.#snapshot(native ? {} : undefined);
+		this.#snapshot(native);
 		const selected = this.#selected();
 		if (delta) {
 			const at = selected ? this.#choices.indexOf(selected) : 0;

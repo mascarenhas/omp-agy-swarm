@@ -3,7 +3,7 @@
 import { QUOTA_RE, LIMITS, TIMING } from "../env.ts";
 import { messageText } from "./activity.ts";
 import { acknowledge, reconcile, release, settleToolDelivery, wakePendingFor } from "./delivery.ts";
-import { type CycleCause, type Member, roleDefaultMode } from "./member.ts";
+import type { CycleCause, Member } from "./member.ts";
 import { startBoundarySwitch } from "./models.ts";
 import type { HostMessage, WorkerEvent } from "./ports.ts";
 import { modelKey } from "./ports.ts";
@@ -11,11 +11,7 @@ import { failureNotice, foldResumeReminder } from "./prompts.ts";
 import type { SwarmRuntime } from "./runtime.ts";
 
 export function startCycle(m: Member, cause: CycleCause, direct: boolean): void {
-	m.cycle = { cause, direct, posted: false, nudged: false };
-}
-
-export function closeCycle(m: Member): void {
-	m.cycle = undefined;
+	m.cycle = { cause, direct, posted: false };
 }
 
 const TERMINAL_WORKER_REPORT_RE = /^(?:@(?:[a-z][a-z0-9_-]{0,31}|#[a-z0-9_-]+)[,:]?\s+)*\[(?:done|blocked)\](?=$|[\s:.,;-])/i;
@@ -33,16 +29,15 @@ function isFoldPauseEligible(m: Member, runId: number, stop: string | undefined,
 		m.role === "worker" &&
 		stop === "stop" &&
 		m.stats.posts === m.postsAtAutobioNudge &&
-		!(m.terminalReportRunId === runId && m.terminalReportEpoch === m.workEpoch) &&
-		!(m.standbyRunId === runId && m.standbyEpoch === m.workEpoch)
+		!(m.terminalReportRunId === runId && m.terminalReportEpoch === m.workEpoch)
 	);
 }
 
 /** §6.7 silent-finish nudge eligibility. */
-export function nudgeDue(rt: SwarmRuntime, m: Member): boolean {
+function nudgeDue(rt: SwarmRuntime, m: Member): boolean {
 	const c = m.cycle;
 	return (
-		!rt.closing && m.role === "worker" && !!c && (c.cause === "brief" || c.direct) && !c.posted && !c.nudged
+		!rt.closing && m.role === "worker" && !!c && (c.cause === "brief" || c.direct) && !c.posted
 		&& !m.awaiting && !m.session?.wakeSources
 	);
 }
@@ -146,20 +141,16 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 			if (nudgedThisRun) m.autobioNudgeRunId = -1;
 			const pausedForFold = cleanPause && isFoldPauseEligible(m, m.runId, stop, nudgedThisRun);
 			const foldPause = pausedForFold && !rt.finishing && !rt.spendExceeded();
-			if (pausedForFold && m.op?.kind !== "switch" && !m.waiter) m.foldPauseRunId = m.runId;
+			if (pausedForFold && m.op?.kind !== "switch") m.foldPauseRunId = m.runId;
 			// A paused run can still own an aside queued by the host.
 			if (m.delivery && !m.delivery.addressedSeqs) release(rt, m, "the loop paused before the wake was received");
-			if (m.op?.kind !== "switch" && !m.waiter) {
-				m.phase = "idle";
-				m.wakeMode = roleDefaultMode(m.role);
-				m.waitSince = m.lastReadSeq;
-			}
+			if (m.op?.kind !== "switch") m.phase = "idle";
 			if (m.pendingSwitch && !m.op && m.phase === "idle") {
 				rt.changed();
 				startBoundarySwitch(rt, m);
 				return;
 			}
-			if (foldPause && m.op?.kind !== "switch" && !m.waiter) {
+			if (foldPause && m.op?.kind !== "switch") {
 				m.reminders.fold = foldResumeReminder(true);
 			}
 			reconcile(rt, m);
@@ -270,10 +261,8 @@ export function settleRun(rt: SwarmRuntime, m: Member, error?: string): void {
 	}
 	if (!error && last?.stopReason === "aborted") {
 		delete m.reminders.fold;
-		closeCycle(m);
+		m.cycle = undefined;
 		m.phase = "idle";
-		m.wakeMode = roleDefaultMode(m.role);
-		m.waitSince = m.lastReadSeq;
 		rt.changed();
 		if (queuedAside) {
 			if (m.pendingSwitch) startBoundarySwitch(rt, m);
@@ -293,13 +282,10 @@ export function settleRun(rt: SwarmRuntime, m: Member, error?: string): void {
 	if (!resumeFoldPause) {
 		delete m.reminders.fold;
 		const due = !pausedForFold && nudgeDue(rt, m);
-		if (due && m.cycle) m.cycle.nudged = true;
-		closeCycle(m);
+		m.cycle = undefined;
 		if (due) m.nudgePending = true;
 	}
 	m.phase = "idle";
-	m.wakeMode = roleDefaultMode(m.role);
-	m.waitSince = m.lastReadSeq;
 	if (m.pendingSwitch) {
 		delete m.reminders.fold;
 		startBoundarySwitch(rt, m);
@@ -332,13 +318,11 @@ export function failurePath(rt: SwarmRuntime, m: Member, rawText: string, kindHi
 	const briefOwed = m.role !== "coordinator" && m.briefSeq > 0 && !m.briefPresented;
 	// A cost refusal would refuse again: no automatic retry (a model change or revive is explicit).
 	m.retryToken = kind !== "cost" && count < 2 && (newer || briefOwed);
-	closeCycle(m);
+	m.cycle = undefined;
 	m.nudgePending = false;
 	m.foldPauseRunId = -1;
 	delete m.reminders.fold;
 	m.phase = "idle";
-	m.wakeMode = roleDefaultMode(m.role);
-	m.waitSince = m.lastReadSeq;
 	m.notBefore = now + TIMING.failureRetryMs;
 	rt.flushStructural();
 	rt.changed();

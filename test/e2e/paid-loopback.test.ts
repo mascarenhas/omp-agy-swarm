@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { resolveOmpBin } from "../../scripts/omp-bin.ts";
 import { Checks, metrics, roster } from "./check.ts";
 import type { Rule, Script, ToolCallSpec } from "./mock-llm/server.ts";
-import { checkStallWakes, directBill, entries, type Entry, evidence, jsonl, type PaidCtx, type Trace } from "./paid-evidence.ts";
+import { checkStallWakes, directBill, type Entry, evidence, jsonl, type PaidCtx, type Trace } from "./paid-evidence.ts";
 import { HUB_DIRTY, HUB_MARKER, mark } from "./paid-fixtures.ts";
 import { runPaidCase, untouchedHubStartup } from "./paid-runner.ts";
 import { tool } from "./scenario.ts";
@@ -17,7 +17,6 @@ const call = (when: string, ...tools: ToolCallSpec[]): Rule => ({ when, reply: {
 const say = (when: string, text: string): Rule => ({ when, reply: { text } });
 const swarm = (action: string, args: Record<string, unknown> = {}) => tool("swarm", { action, ...args });
 const add = (name: string, workspace = "inherit", model = "mock/worker-a") => swarm("add", { name, model, workspace, brief: `Perform ${name}'s loopback steps.` });
-const wait = tool("swarm_wait");
 const post = (text: string) => tool("post_message", { text });
 const finish = (summary: string) => swarm("finish", { summary });
 const bash = (command: string, bg = false) => tool("bash", { command: bg ? `${command} &` : command, timeout: 45 });
@@ -33,14 +32,13 @@ function r10Script(workerReturn: Promise<void>): Script {
 			call('"added"', bash("/usr/bin/python3 barrier.py wait worker && echo HELD-WORKER")),
 			call("HELD-WORKER", finish("R10 early probe")),
 			say("Cannot finish.*background work|waiting on background work", "The held job prevents finish."),
-			call("The swarm still has outstanding work", wait),
 			call("R10-WORKER-ef328d8a", tool("task", {
 				context: "R10 Main background latch",
 				tasks: [{ name: "MainNonce", task: "Run /usr/bin/python3 barrier.py nonce main and report only the exact output nonce.", solutionSpace: "one command" }],
 			})),
 			call("R10-MAIN-e174c301", finish("R10-MAIN-e174c301")),
-			call(R10_LATE_REFUSAL.source, wait),
-			call('"woke":"stall"', finish("R10-MAIN-e174c301")),
+			say(R10_LATE_REFUSAL.source, "Waiting for the worker's turn to end."),
+			call("The work that blocked finish is over", finish("R10-MAIN-e174c301")),
 			say(accepted, "R10 complete"),
 			say('^tool:|^user:', "I will yield to native work."),
 		] },
@@ -48,7 +46,7 @@ function r10Script(workerReturn: Promise<void>): Script {
 			call(workerStart("asyncworker"), bash("/usr/bin/python3 barrier.py nonce worker", true)),
 			call("R10-WORKER-ef328d8a", post("@coordinator [done] R10-WORKER-ef328d8a")),
 			{ when: '^tool:\\s*\\{"seq":2,', reply: { text: "Reported the worker nonce; no more work.", wait: workerReturn } },
-		], default: { tools: [wait] } },
+		], default: { text: "Waiting for the job." } },
 		"worker-b": { rules: [
 			call("barrier\\.py nonce main", bash("/usr/bin/python3 barrier.py nonce main")),
 			say("R10-MAIN-e174c301", "R10-MAIN-e174c301"),
@@ -56,11 +54,12 @@ function r10Script(workerReturn: Promise<void>): Script {
 	};
 }
 
+/** Main's turn ending after the late refusal. */
 function r10WaitAfterRefusal(trace: Trace[]): number {
 	const refused = trace.findIndex(row => row.kind === "event" && row.id === "Main" &&
 		row.tool === "swarm" && row.event === "tool_execution_end" && row.isError && R10_LATE_REFUSAL.test(row.text ?? ""));
 	return refused < 0 ? -1 : trace.findIndex((row, i) => i > refused && row.kind === "event" && row.id === "Main" &&
-		row.tool === "swarm_wait" && row.event === "tool_execution_start");
+		row.event === "agent_pause" && row.awaiting === true);
 }
 
 const scripts: Record<string, Script> = {
@@ -76,9 +75,8 @@ const scripts: Record<string, Script> = {
 		] },
 		"worker-a": { rules: [
 			call(workerStart("lens"), bash(`printf '%s\\n' '${HUB_DIRTY}' > dirty-hub.txt; cat hub-marker.txt`)),
-			{ when: `^tool:.*${HUB_MARKER}`, reply: { text: HUB_MARKER, tools: [wait] } },
-			call('"woke":"nudge"', wait),
-		] },
+			{ when: `^tool:.*${HUB_MARKER}`, reply: { text: HUB_MARKER } },
+		], default: { text: "Nothing to report." } },
 	},
 	R11: {
 		coord: { rules: [
@@ -88,7 +86,7 @@ const scripts: Record<string, Script> = {
 			call("R11-AUX-RESULT", add("finder")),
 			call("FACT-A-38f420a1.*FACT-B-b16a0ef2", finish("Both facts verified")),
 			say(accepted, "R11 complete"),
-		], default: { tools: [wait] } },
+		], default: { text: "Waiting." } },
 		"worker-a": { rules: [
 			call(workerStart("finder"), tool("task", { context: "Locate facts in this fixture only", tasks: [
 				{ name: "Alpha", agent: "scout", task: "Read facts/alpha.txt and report its path:line and exact nonce", solutionSpace: "one fact" },
@@ -96,7 +94,7 @@ const scripts: Record<string, Script> = {
 			] })),
 			{ when: "FACT-A-38f420a1|FACT-B-b16a0ef2", whenAny: "(?=.*FACT-A-38f420a1)(?=.*FACT-B-b16a0ef2)", times: 1,
 				reply: { tools: [post("@coordinator [done] facts/alpha.txt:2 FACT-A-38f420a1; facts/beta.txt:3 FACT-B-b16a0ef2")] } },
-		], default: { tools: [wait] } },
+		], default: { text: "Waiting." } },
 		"worker-b": { rules: [
 			{ when: "facts/alpha.txt", reply: { delay: 500, tools: [tool("read", { path: "facts/alpha.txt" })] } },
 			{ when: "facts/beta.txt", reply: { delay: 500, tools: [tool("read", { path: "facts/beta.txt" })] } },
@@ -115,8 +113,8 @@ const scripts: Record<string, Script> = {
 			call("SURVIVOR-HELD", swarm("finish", { abandon: true, summary: "R12 cancellation fence" })),
 			say(accepted, "R12 complete"),
 		] },
-		"worker-a": { rules: [call(workerStart("cancelled"), bash("/usr/bin/python3 barrier.py cancel cancelled", true))], default: { tools: [wait] } },
-		"worker-b": { rules: [call(workerStart("abandoned"), bash("/usr/bin/python3 barrier.py cancel abandoned", true))], default: { tools: [wait] } },
+		"worker-a": { rules: [call(workerStart("cancelled"), bash("/usr/bin/python3 barrier.py cancel cancelled", true))], default: { text: "Waiting." } },
+		"worker-b": { rules: [call(workerStart("abandoned"), bash("/usr/bin/python3 barrier.py cancel abandoned", true))], default: { text: "Waiting." } },
 	},
 };
 
@@ -182,23 +180,22 @@ for (const scenario of NATIVE_PAID) {
 			const wait = r10WaitAfterRefusal(trace);
 			const releasedFinal = trace.findIndex(r => r.kind === "harness" && r.action === "loopback:release-worker-final");
 			const workerEnd = trace.findIndex(r => r.kind === "event" && r.id === id && r.event === "agent_end");
-			const stall = trace.findIndex(r => r.kind === "event" && r.id === "Main" && r.tool === "swarm_wait" &&
-				r.event === "tool_execution_end" && r.text?.includes('"woke":"stall"'));
+			const retry = trace.findIndex(r => r.kind === "event" && r.id === "Main" && r.customType === "swarm-wake" &&
+				r.text?.includes("The work that blocked finish is over"));
 			const mainResult = trace.findIndex(r => r.kind === "event" && r.id === "Main" && r.customType === "async-result" && r.text?.includes("R10-MAIN-e174c301"));
 			const workerResult = trace.findIndex(r => r.kind === "event" && r.id === id && r.customType === "async-result" && r.text?.includes("R10-WORKER-ef328d8a"));
-			expect(workerResult >= 0 && workerResult < mainResult && mainResult < wait && wait < releasedFinal && releasedFinal < workerEnd && workerEnd < stall).toBe(true);
-			expect(metrics(result.c)?.coordinator?.stall_wakes).toBe(1);
+			expect(workerResult >= 0 && workerResult < mainResult && mainResult < wait && wait < releasedFinal && releasedFinal < workerEnd && workerEnd < retry).toBe(true);
 
 			// Negative oracle test: insert a false stall into a copy of the
 			// observed held-job interval. Never modify the live host or its receipts.
 			const releaseJob = trace.findIndex(r => r.kind === "harness" && r.action === "release:worker");
 			expect(releaseJob).toBeGreaterThan(0);
 			const falseStall: Trace = { kind: "event", at: trace[releaseJob]!.at, id: "Main", source: "session",
-				event: "tool_execution_end", tool: "swarm_wait", text: '{"woke":"stall"}' };
+				event: "message_end", customType: "swarm-wake", text: "Every worker is idle and nothing is unread" };
 			const amended = [...trace.slice(0, releaseJob), falseStall, ...trace.slice(releaseJob)];
 			const checks = new Checks();
-			checkStallWakes(checks, amended, new Map([[id!, entries(result.c, "asyncworker")]]), 2);
-			expect(checks.failures).toEqual([expect.stringMatching(/woke:stall .*pending worker work .*pending job python3-barrier/)]);
+			checkStallWakes(checks, amended, [id!], (metrics(result.c)?.coordinator?.stall_wakes ?? 0) + 1);
+			expect(checks.failures).toEqual([expect.stringMatching(/stall note at .*pending worker work .*pending job python3-barrier/)]);
 		}
 		if (scenario.id === "R11") {
 			expect(result.k.failures).toHaveLength(2);

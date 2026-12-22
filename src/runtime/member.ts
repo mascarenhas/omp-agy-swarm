@@ -1,5 +1,5 @@
-// Member: persisted record fields plus live state (phase, generation, operation, waiter,
-// delivery, cycle, activity tracker). Mutation happens in the runtime modules.
+// Member: persisted record fields plus live state (phase, generation, operation, delivery,
+// cycle, activity tracker). Mutation happens in the runtime modules.
 
 import type {
 	FailureRecord,
@@ -14,7 +14,7 @@ import type { DisposeResult } from "./workspace.ts";
 import { ActivityTracker } from "./activity.ts";
 import type { PendingSwitch, WorkerSession } from "./ports.ts";
 
-export type Phase = "stopped" | "starting" | "working" | "parked" | "resuming" | "switching" | "idle" | "killed";
+export type Phase = "stopped" | "starting" | "working" | "switching" | "idle" | "killed";
 export type OpKind = "start" | "revive" | "switch" | "kill" | "merge";
 
 /** One asynchronous lifecycle step; at most one per member (§3.4). */
@@ -24,35 +24,6 @@ export interface Op {
 	cancelled: boolean;
 	disposal?: Promise<void>;
 	readonly abort: AbortController;
-}
-
-/** Canonical wait outcomes (SW-14); the elision table lives in tools/ops.ts. */
-export type ClaimReason =
-	| "post"
-	| "job"
-	| "timeout"
-	| "notice"
-	| "stall"
-	| "incomplete"
-	| "switch"
-	| "interrupted"
-	| "aborted"
-	| "killed"
-	| "closing";
-
-export interface Waiter {
-	readonly id: string;
-	readonly mode: WakeMode;
-	readonly startedAt: number;
-	readonly deadline: number | undefined;
-	readonly timeoutSeconds: number | undefined;
-	timer: Timer | undefined;
-	signal: AbortSignal | undefined;
-	onAbort: (() => void) | undefined;
-	claimed: boolean;
-	resolve(reason: ClaimReason): void;
-	/** Extra payload attached by the claimer (stall details, trigger seq). */
-	extra?: Record<string, unknown>;
 }
 
 export type DeliveryKind = "prompt" | "aside" | "tool" | "gate";
@@ -87,13 +58,12 @@ export interface Delivery {
 	receiptTimer?: Timer;
 }
 
-export type CycleCause = "brief" | "post" | "timeout" | "notice" | "resume" | "nudge" | "stall";
+export type CycleCause = "brief" | "post" | "notice" | "resume" | "nudge";
 
 export interface Cycle {
 	cause: CycleCause;
 	direct: boolean;
 	posted: boolean;
-	nudged: boolean;
 }
 
 export interface Notice {
@@ -103,7 +73,8 @@ export interface Notice {
 	at: number;
 }
 
-export type ReminderKey = "compacted" | "resume" | "restored" | "switched" | "fold";
+/** `swarm` is the coordinator's own: the quiescence, finish-retry or incomplete note. */
+export type ReminderKey = "compacted" | "resume" | "restored" | "switched" | "fold" | "swarm";
 
 export interface LiveStats extends Omit<MemberStats, "scout_tokens" | "scout_cost"> {
 	scoutTokens: number;
@@ -121,7 +92,7 @@ export function nextDeliveryId(): string {
 }
 
 export function roleDefaultMode(role: Role): WakeMode {
-	return role === "narrator" ? "anything" : "mentions";
+	return role === "narrator" || role === "monitor" ? "anything" : "mentions";
 }
 
 export class Member {
@@ -145,16 +116,13 @@ export class Member {
 	channels: StoredSet = null;
 	sessionFile: string | null = null;
 	workspace: WorkspaceRecord;
+	/** Configured with swarm{action:"channel", op:"subscribe", wake_mode}; see `idleWakeMode`. */
 	wakeMode: WakeMode;
-	waitSince = 0;
-	waitUntil: number | null = null;
-	lastPark: MemberRecord["last_park"] = null;
 	lastReadSeq = 0;
 	addressedRead: Set<number> | undefined;
 	/** Posts at or below this seq were explicitly abandoned and never wake the member again. */
 	wakeFloor = 0;
 	lastNudgedSeq = 0;
-	lastParkBlockedSeq = 0;
 	killed = false;
 	killedAt: string | null = null;
 	failure: FailureRecord | null = null;
@@ -165,7 +133,6 @@ export class Member {
 	// live state
 	phase: Phase;
 	op: Op | undefined;
-	waiter: Waiter | undefined;
 	delivery: Delivery | undefined;
 	session: WorkerSession | undefined;
 	awaiting = false;
@@ -178,6 +145,11 @@ export class Member {
 	retryToken = false;
 	/** Earliest time (epoch ms) an automatic redelivery may be admitted. */
 	notBefore = 0;
+	/** The router's coalescing window: when it opened and when it closes (epoch ms). */
+	routeSince = 0;
+	routeAt = 0;
+	/** When `reconcileTimer` fires: the window's end or a redelivery backoff, whichever is later. */
+	reconcileDue = 0;
 	redeliveryAttempts = 0;
 	redeliveryExhausted = false;
 	/** `through` of the newest dispatched delivery (failure retry eligibility). */
@@ -204,11 +176,6 @@ export class Member {
 	/** Run and work epoch of the worker's latest terminal board report (`[done]` / `[blocked]`). */
 	terminalReportRunId = -1;
 	terminalReportEpoch = -1;
-	/** The run whose untimed swarm_wait already answered woke:"end_turn"; a second wait in that run parks. */
-	endTurnRun = -1;
-	/** Run and work epoch of the worker's latest `woke:"end_turn"` standby choice. */
-	standbyRunId = -1;
-	standbyEpoch = -1;
 	stuckNotified = false;
 	/** Direct user steers currently in flight (before run start / queue admission settles). */
 	pendingSteers = 0;
@@ -246,6 +213,11 @@ export class Member {
 		return this.role === "narrator" || this.role === "monitor";
 	}
 
+	/** The posts that wake it while idle. A monitor's own running timer leaves only mentions to wake it early. */
+	get idleWakeMode(): WakeMode {
+		return this.role === "monitor" && this.session?.wakeSources ? "mentions" : this.wakeMode;
+	}
+
 	/** Native work may start while a swarm operation still owns the phase. */
 	get hostWorking(): boolean {
 		const session = this.session;
@@ -259,8 +231,6 @@ export class Member {
 				return "killed";
 			case "stopped":
 				return "stopped";
-			case "parked":
-				return "waiting";
 			case "idle":
 				return this.pendingSteers > 0 ? "working" : "waiting";
 			default:
@@ -270,24 +240,26 @@ export class Member {
 
 	get detail(): string {
 		switch (this.phase) {
-			case "parked":
-				if (this.op?.kind === "merge") return "merging";
-				return this.session?.wakeSources ? "in swarm_wait, with background work" : "in swarm_wait";
 			case "starting":
-				return this.op?.kind === "revive" ? "reviving" : this.op?.kind === "merge" ? "merging" : this.op ? "starting" : "wake arriving";
+				return this.op?.kind === "revive" ? "reviving" : this.op?.kind === "merge" ? "merging" : this.op ? "starting" : "waking";
 			case "switching":
 				return "switching model";
-			case "resuming":
-				return "waking";
 			case "idle":
 				if (this.op?.kind === "merge") return "merging";
 				if (this.pendingSteers > 0) return "steering";
-				return this.awaiting ? "waiting on background work" : this.failure ? `failed (${this.failure.kind})` : "idle";
+				if (this.awaiting) return "waiting on background work";
+				if (this.failure) return `failed (${this.failure.kind})`;
+				return this.reconcileTimer ? "waking" : "idle";
 			case "stopped":
 				return this.failure ? `stopped (${this.failure.kind})` : "stopped";
 			default:
 				return this.phase;
 		}
+	}
+
+	restoreWakeMode(rec: MemberRecord): void {
+		if (rec.last_park_blocked_seq !== undefined) return;
+		if (rec.wake_mode === "mentions" || rec.wake_mode === "anything") this.wakeMode = rec.wake_mode;
 	}
 
 	restoreReadState(rec: MemberRecord): void {
@@ -330,10 +302,8 @@ export class Member {
 			session_file: this.sessionFile,
 			workspace: this.workspace,
 			wake_mode: this.wakeMode,
-			wait_since: this.waitSince,
 			last_read_seq: this.lastReadSeq,
 			last_nudged_seq: this.lastNudgedSeq,
-			last_park_blocked_seq: this.lastParkBlockedSeq,
 			pending_delivery:
 				this.delivery && this.delivery.status === "dispatched"
 					? { id: this.delivery.id, kind: this.delivery.kind, through: this.delivery.through }
@@ -351,8 +321,6 @@ export class Member {
 			if (this.autobio) r.autobio = true;
 			if (this.inheritedPrefix) r.inherited_prefix = true;
 			if (this.forkPinEntryId) r.fork_pin_entry_id = this.forkPinEntryId;
-			r.wait_until = this.waitUntil;
-			r.last_park = this.lastPark;
 			r.killed_at = this.killedAt;
 			r.failure = this.failure;
 		}
@@ -394,15 +362,12 @@ export function memberFromRecord(name: string, rec: MemberRecord): Member {
 	m.sessionFile = typeof rec.session_file === "string" ? rec.session_file : null;
 	m.restoreReadState(rec);
 	m.lastNudgedSeq = Number(rec.last_nudged_seq) || 0;
-	m.lastParkBlockedSeq = Number(rec.last_park_blocked_seq) || 0;
 	m.killed = rec.killed === true;
 	m.killedAt = rec.killed_at ?? null;
 	m.failure = rec.failure ?? null;
 	m.addedSeq = Number(rec.added_seq) || 0;
 	m.killedSeq = rec.killed ? (Number(rec.killed_seq) || Number.MAX_SAFE_INTEGER) : undefined;
-	if (rec.wake_mode === "mentions" || rec.wake_mode === "anything") {
-		m.lastPark = { mode: rec.wake_mode, since: Number(rec.wait_since) || 0, until: rec.wait_until ?? null };
-	} else m.lastPark = rec.last_park ?? null;
+	m.restoreWakeMode(rec);
 	m.restoreStats(rec);
 	return m;
 }

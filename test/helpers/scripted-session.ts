@@ -62,7 +62,6 @@ export class ScriptedSession implements WorkerSession {
 	readonly tools: Map<string, MemberToolLike>;
 	readonly #listeners = new Set<(e: WorkerEvent) => void>();
 	readonly #runListeners = new Set<(state: "running" | "idle") => void>();
-	readonly waitTransitions: { id: string; waiting: boolean }[] = [];
 	readonly teardown: string[] = [];
 	readonly #factory: ScriptedFactory;
 	readonly entries: TranscriptEntry[] = [];
@@ -127,8 +126,12 @@ export class ScriptedSession implements WorkerSession {
 		return () => this.#runListeners.delete(listener);
 	}
 
-	setBoardWait(id: string, waiting: boolean): void {
-		this.waitTransitions.push({ id, waiting });
+	/** Emulates cancelled jobs whose results are suppressed: a paused run ends without a turn. */
+	cancelBackgroundWork(): void {
+		this.teardown.push("cancelJobs");
+		if (!this.wakeSources) return;
+		this.wakeSources = undefined;
+		if (!this.#run) this.endRun();
 	}
 
 	#entry(message: HostMessage): void {

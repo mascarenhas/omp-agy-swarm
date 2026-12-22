@@ -1687,8 +1687,8 @@ class HostWorkerSession implements WorkerSession {
 	branchEntries(): readonly TranscriptEntry[] {
 		return this.#s.sessionManager.getBranch() as unknown as TranscriptEntry[];
 	}
-	setBoardWait(waitId: string, waiting: boolean): void {
-		this.#host.setBoardWait(waitId, waiting);
+	cancelBackgroundWork(): void {
+		this.#host.cancelJobs();
 	}
 	async summarizeRange(request: RangeSummaryRequest): Promise<RangeSummaryResult> {
 		if (this.#s.isDisposed) return { status: "blocked", reason: "worker session is disposed" };
@@ -2264,8 +2264,15 @@ class WorkerRegistration {
 		return this.#jobs.getRunningJobs(filter).length > 0 || this.#jobs.hasPendingDeliveries(filter);
 	}
 
-	setBoardWait(waitId: string, waiting: boolean): void {
-		if (!this.#owner) this.#bridge?.setBoardWait(waitId, waiting);
+	/**
+	 * Drops the results first: omp reports a cancelled shell job to its owner, which would wake it,
+	 * and a job that just ended may still have its result queued.
+	 */
+	cancelJobs(): void {
+		if (!this.#jobs) return;
+		const filter = { ownerId: this.id };
+		this.#jobs.acknowledgeDeliveries(this.#jobs.getAllJobs(filter).map(job => job.id));
+		this.#jobs.cancelAll(filter);
 	}
 
 	#quiesce(killed = false, removed = false): void {
@@ -2447,7 +2454,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				}
 			}
 
-			const jobs = o.role === "worker"
+			const jobs = o.role !== "narrator"
 				? (manager ??= new AsyncJobManager({
 					backgroundLifecycle: "interactive",
 					maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(base)),

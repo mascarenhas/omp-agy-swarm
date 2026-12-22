@@ -4,7 +4,7 @@
 import type { ZodLikeSchema } from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { DEFAULT_SCOUT_EFFORT, EFFORTS } from "../env.ts";
-import type { PostParams, ReadParams, SwarmParams, WaitParams } from "./ops.ts";
+import type { PostParams, ReadParams, SwarmParams } from "./ops.ts";
 
 export type Zod = ExtensionAPI["zod"];
 
@@ -14,21 +14,13 @@ export const DESCRIPTIONS = {
 	swarm:
 		"Manage the swarm: parallel worker agents sharing one message board. Actions: status | models | add | model | scout | kill | revive | merge | new | finish | title | channel. add{name, brief, model?, effort?, tasks?|n?, fork?, workspace?, channels?, role?, autobio?} starts a worker and posts its brief as `@name brief`; without model/effort it runs on yours; fork accepts a member name, \"coordinator\", \"prev/<name>\" (most recent archived generation), \"g<N>/<name>\" (specific archived generation, including prior generations before /autobio roll or /fork), or \"<session_id>:g<N>/<name>\" (disambiguated by session ID); autobio:true enables omp-autobio context folding (when omp-autobio is loaded) using brief as the worker's Core Identity Profile (or, when combined with fork from an autobio parent on the same model, preserving the parent's Foundation Head, profile read-only, compiled memories, and wire prefix with the worker contract and brief in a pinned fork marker). merge{name, budget_tokens?, focus?, kill?} returns a first-person autobiographical summary of an idle autobio worker's post-fork (or full) trajectory compressed to budget_tokens without killing it unless kill:true. new{title?, abandon?} archives the current swarm in place (leaving logs, transcripts, and worktrees untouched) and starts a fresh empty board and roster. model{name?, model?, effort?} changes a waiting member's (or your own) model or effort; it keeps its conversation. scout{model?, effort?} configures scouts for newly added or revived workers; omitting both resets the override. " +
 		`Scout effort defaults to ${DEFAULT_SCOUT_EFFORT}, including model-only overrides, unless a configured selector suffix or custom scout profile specifies effort. An explicit swarm effort wins. Worker model pins, where allowed, are capped by the lower of task.maxEffort and the swarm effort (default ${DEFAULT_SCOUT_EFFORT}); swarm effort off disables worker model pins. ` +
-		"kill{name} is permanent. workspace: inherit = your working copy; share = its own git worktree starting from your working copy as it stands (uncommitted changes included, ignored files not); branch = its own worktree from your last commit. models{query?, provider?} lists runnable models with their effort levels. Coordinators: read skill://swarm before the first add." +
+		"kill{name} is permanent. channel{op:\"subscribe\", channel?, wake_mode?, name?} adds a channel to a member's view, sets which posts wake it while it is idle, or both. workspace: inherit = your working copy; share = its own git worktree starting from your working copy as it stands (uncommitted changes included, ignored files not); branch = its own worktree from your last commit. models{query?, provider?} lists runnable models with their effort levels. Coordinators: read skill://swarm before the first add." +
 		' Omit unused parameters; use "omit" for unused enum fields, [] for arrays, or null for other optional fields.',
 	post_message:
-		"Post to the swarm's message board. Start with the @name of whoever must act on it (@all for everyone, @#channel for a channel's members); a mention wakes that member. Refer to earlier posts as #seq." +
+		"Post to the swarm's message board. Start with the @name of whoever must act on it (@all for everyone, @#channel for a channel's members); a mention wakes that member. To wait for an answer, end your turn: the reply wakes you. Refer to earlier posts as #seq." +
 		OMIT_UNUSED,
 	read_board:
 		'Read the swarm\'s message board: posts after `since` (default: your read cursor) in your own view; channel:"name" reads one channel, "*" all. status:true returns each member\'s state, wake mode and cursors instead of posts.' +
-		OMIT_UNUSED,
-	swarm_wait:
-		"Sleep until a board post names you (mentions_only:false: any post you can see) or timeout_seconds pass. Returns the new posts. Call it as the last tool call of your response. Sleeping costs nothing. " +
-		'In an interactive session on antigravity-cli, an untimed wait returns woke:"end_turn" instead: end your turn; a post that names you wakes you.' +
-		OMIT_UNUSED,
-	swarm_wait_worker:
-		"Sleep until a board post names you (mentions_only:false: any visible post), omp has background work ready, or timeout_seconds pass. woke:job means omp will deliver background work after the tool returns. For standby, omit the timeout. Call it as the only tool call of its response. " +
-		'On antigravity-cli or autobio workers, untimed standby returns woke:"end_turn" instead: end your turn; posts wake you.' +
 		OMIT_UNUSED,
 } as const;
 
@@ -36,7 +28,6 @@ export interface Schemas {
 	swarm: ZodLikeSchema<SwarmParams>;
 	post_message: ZodLikeSchema<PostParams>;
 	read_board: ZodLikeSchema<ReadParams>;
-	swarm_wait: ZodLikeSchema<WaitParams>;
 }
 
 export function buildSchemas(z: Zod): Schemas {
@@ -49,8 +40,8 @@ export function buildSchemas(z: Zod): Schemas {
 	const seq = integer.nullable().transform(value => value ?? undefined).optional();
 	const count = (schema: ZodLikeSchema<number>) =>
 		schema.nullable().transform(value => value === 0 ? undefined : value ?? undefined).optional();
-	const choice = (values: readonly [string, ...string[]]) =>
-		z.enum(["omit", ...values]).transform(value => value === "omit" ? undefined : value).optional();
+	const choice = <T extends string>(values: readonly T[]) =>
+		z.enum(["omit", ...values]).transform((value): T | undefined => value === "omit" ? undefined : value as T).optional();
 	return {
 		swarm: z.object({
 			action: z
@@ -77,6 +68,7 @@ export function buildSchemas(z: Zod): Schemas {
 			title: text.describe("title, new: swarm title (≤ 80 characters)"),
 			op: choice(["create", "list", "subscribe", "unsubscribe", "archive"]).describe("channel: operation; omit for other actions"),
 			channel: text.describe("channel: channel name"),
+			wake_mode: choice(["mentions", "anything"]).describe("channel subscribe: posts that wake the member while it is idle: those naming it, or any post it can see"),
 			topic: text.describe("channel create: topic"),
 			query: text.describe("models: terms that must all match provider/id or name"),
 			provider: text.describe("models: exact provider"),
@@ -91,11 +83,6 @@ export function buildSchemas(z: Zod): Schemas {
 			limit: count(integer.max(200)).describe("At most this many posts (0 or null uses default 50)"),
 			channel: text.describe('"*" = every channel; a name = that channel only; omitted = your own view'),
 			status: bool.describe("true: member status instead of posts"),
-		}),
-		swarm_wait: z.object({
-			since: seq.describe("Advisory; null uses the remembered read cursor"),
-			mentions_only: bool.describe("Null or true wakes only if named; false wakes on any post you can see"),
-			timeout_seconds: count(integer.max(86_400)).describe("Wake at the latest after this many seconds (0 or null means no timer)"),
 		}),
 	};
 }

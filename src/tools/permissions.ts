@@ -7,7 +7,6 @@ export type Operation =
 	| "models"
 	| "channel_list"
 	| "read_board"
-	| "swarm_wait"
 	| "add"
 	| "fork"
 	| "kill"
@@ -21,7 +20,9 @@ export type Operation =
 	| "channel_create"
 	| "channel_archive"
 	| "channel_subscribe"
+	| "wake_mode"
 	| "post_message";
+
 export interface Actor {
 	name: string;
 	role: Role;
@@ -33,15 +34,12 @@ export interface Target {
 	addedBy: string;
 }
 
-const ROLE_ONLY: Readonly<Record<string, true>> = { read_board: true, swarm_wait: true };
-
 /** Returns null when allowed, else the refusal text. `target` is required for per-member operations. */
 export function permitted(op: Operation, actor: Actor, target?: Target): string | null {
 	const deny = (why: string) => why;
 	if (actor.role === "narrator" || actor.role === "monitor") {
-		if (Object.hasOwn(ROLE_ONLY, op)) return null;
-		if (op === "post_message" && actor.role === "monitor") return null;
-		return deny(`${actor.role} members may only read the board and wait${actor.role === "monitor" ? " (and post)" : ""}`);
+		if (op === "read_board" || (op === "post_message" && actor.role === "monitor")) return null;
+		return deny(`${actor.role} members may only read the board${actor.role === "monitor" ? " and post" : ""}`);
 	}
 	const coordinator = actor.role === "coordinator";
 	const ownHelper = !!target && target.addedBy === actor.name && target.role === "worker";
@@ -51,7 +49,6 @@ export function permitted(op: Operation, actor: Actor, target?: Target): string 
 		case "models":
 		case "channel_list":
 		case "read_board":
-		case "swarm_wait":
 		case "post_message":
 			return null;
 		case "add":
@@ -87,6 +84,9 @@ export function permitted(op: Operation, actor: Actor, target?: Target): string 
 			if (target.role === "coordinator") return deny("the coordinator sees every channel");
 			if (coordinator) return null;
 			return self || ownHelper ? null : deny(`${actor.name} can subscribe only itself or its helpers`);
+		case "wake_mode":
+			if (!target) return deny("wake_mode needs a member");
+			return coordinator || self || ownHelper ? null : deny(`${actor.name} can set the wake mode only of itself or its helpers`);
 	}
 }
 

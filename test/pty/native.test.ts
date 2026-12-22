@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { encodeTsp, encodeTspJson, parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
 import type { TspFrame, TspNode } from "@oh-my-pi/pi-wire";
+import { TIMING } from "../../src/env.ts";
 import type { Script } from "../e2e/mock-llm/server.ts";
 import { NativePeer, PtyOmp } from "../helpers/pty.ts";
 
@@ -16,8 +17,7 @@ const SCRIPT: Script = {
 	},
 	"worker-a": { rules: [
 		{ when: "You are `native-worker`", reply: { tools: [{ name: "post_message", args: { text: "@coordinator [done] NATIVE-RESULT-界 🐙" } }] } },
-		{ when: '^tool: \\{"seq":', reply: { tools: [{ name: "swarm_wait", args: {} }] } },
-	] },
+	], default: { text: "NATIVE-STANDBY" } },
 };
 
 let tty: PtyOmp | undefined;
@@ -78,10 +78,9 @@ test("native /swarm owns a screen, focuses its inputs, and returns to semantic i
 	const worker = SCRIPT["worker-a"]!;
 	const p = tty = new PtyOmp({
 		...SCRIPT,
-		"worker-a": { rules: [
+		"worker-a": { ...worker, rules: [
 			worker.rules[0]!,
 			{ when: '^tool: \\{"seq":', times: 1, reply: { wait: late.promise, tools: [{ name: "post_message", args: { text: "NATIVE-APPEND" } }] } },
-			...worker.rules.slice(1),
 		] },
 	}, 100, 32, {}, { apc: 1024 });
 	const { doc: inline } = await p.waitForNative(doc => !!editor(doc), "inline composer ready for input");
@@ -185,8 +184,8 @@ test("native /swarm owns a screen, focuses its inputs, and returns to semantic i
 	p.write("]");
 	const history = (doc: TspNode | undefined) => find(role(doc, "transcript"), n => n.id.endsWith("/history"));
 	const transcript = await p.waitForNative(doc =>
-		includes(role(doc, "transcript"), "swarm~native-worker") && includes(history(doc)?.c?.[0], "swarm_wait"),
-		"live worker transcript places the latest wait first");
+		includes(role(doc, "transcript"), "swarm~native-worker") && includes(history(doc)?.c?.[0], "NATIVE-STANDBY"),
+		"live worker transcript places the latest reply first");
 	expect(transcript.rows).toBe(0);
 	const historyNode = history(transcript.doc);
 	expect(role(transcript.doc, "transcript")?.c?.[1]?.id).toBe(historyNode?.id);
@@ -312,6 +311,8 @@ test("compiled TUI coordinator receives a worker mention at its next foreground 
 	worker.resolve();
 	const board = join(p.swarm, "board.jsonl");
 	await p.waitFor(() => existsSync(board) && readFileSync(board, "utf8").includes(question), 10_000, "worker posted while coordinator is busy");
+	// The router lives in the omp process: let its coalescing window close before the tool returns.
+	await Bun.sleep(TIMING.routeQuietMs + 300);
 	const mainRequests = () => p.mock.requests("coord").filter(r => r.rule !== -3 && !r.last.startsWith("user: <composer-prediction>"));
 	expect(mainRequests().map(r => r.rule)).toEqual([0, 1]);
 	writeFileSync(join(work, "coordinator-release"), "");

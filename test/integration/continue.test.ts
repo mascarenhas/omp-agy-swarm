@@ -14,15 +14,16 @@ test("compiled --continue in the same terminal resumes Main, not its most recent
 	const mock = new MockLlm({
 		coord: {
 			rules: [
-				{ when: "^user:.*start-breadcrumb-test$", reply: { tools: [tool("swarm", { action: "add", name: "worker", brief: "Report and park.", model: "mock/worker-a" })] } },
+				{ when: "^user:.*start-breadcrumb-test$", reply: { tools: [tool("swarm", { action: "add", name: "worker", brief: "Report.", model: "mock/worker-a" })] } },
 				{ when: '"completion":"accepted"', reply: { text: "MAIN-FINISHED" } },
 				{ when: "WORKER-PERSISTED", reply: { tools: [tool("swarm", { action: "finish", summary: "Worker reported." })] } },
-				{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+				{ when: "The work that blocked finish is over", reply: { tools: [tool("swarm", { action: "finish", summary: "Worker reported." })] } },
+				{ when: "^tool:", reply: { text: "Waiting." } },
 			],
 		},
 		"worker-a": { rules: [
 			{ when: "You are `worker`", reply: { tools: [tool("post_message", { text: "@coordinator WORKER-PERSISTED" })] } },
-			{ when: "^tool:", reply: { tools: [tool("swarm_wait")] } },
+			{ when: "^tool:", reply: { text: "Waiting." } },
 		] },
 	});
 	const ctx: Ctx = { id: "continue", T: root, repo: join(root, "work"), swarm: "unused", agent: join(root, "agent"), sessions: join(root, "sessions"), mock, runs: [] };

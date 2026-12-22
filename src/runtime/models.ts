@@ -2,10 +2,9 @@
 
 import { EFFORTS, type Effort, isEffort, raceTimeout, TIMING } from "../env.ts";
 import { reconcile } from "./delivery.ts";
-import { type Member, roleDefaultMode } from "./member.ts";
+import type { Member } from "./member.ts";
 import { type CoordinatorPort, type ModelInfo, modelKey, type ThinkingCaps, type UsageLimitView } from "./ports.ts";
 import type { SwarmRuntime } from "./runtime.ts";
-import { claim, remainingSeconds, standsByAtTurnEnd } from "./waits.ts";
 
 export interface Resolved {
 	model: ModelInfo;
@@ -242,26 +241,15 @@ export async function switchMember(
 		return { kind: "switched", entry: entry(resumed) };
 	}
 	if (target.op) return { kind: "error", error: `${target.name} is ${target.detail}; try again when it is waiting` };
-	if (target.phase !== "parked" && (target.phase !== "idle" || target.hostWorking))
+	if (target.phase !== "idle" || target.hostWorking)
 		return { kind: "error", error: `\`${target.name}\` is working; switch it when it is waiting` };
 	if (!rt.binding.hasAuth(model)) return { kind: "error", error: `no credentials are configured for ${targetKey}` };
 	const op = rt.beginOp(target, "switch");
-	let prior: { mode: string; remaining: number } | undefined;
-	if (target.phase === "parked" && target.waiter) {
-		const w = target.waiter;
-		prior = { mode: w.mode, remaining: remainingSeconds(w) };
-		claim(rt, target, w.id, "switch");
-	}
 	target.phase = "switching";
 	rt.changed();
 	let failure: string | undefined;
 	try {
-		if (prior) {
-			await session.abort();
-			await session.waitForIdle();
-		}
-		if (!rt.opValid(target, op)) return { kind: "error", error: `the switch of ${target.name} was cancelled` };
-		if (session.isStreaming || (!prior && target.hostWorking)) throw new Error("the worker resumed while switching; try again when it is waiting");
+		if (target.hostWorking) throw new Error("the worker resumed while switching; try again when it is waiting");
 		target.expectedModel = targetKey;
 		target.expectedEffort = effort ?? "";
 		await session.setModelTemporary(model, effort ?? (unsetEffort ? "inherit" : undefined));
@@ -281,18 +269,8 @@ export async function switchMember(
 	}
 	if (!rt.opValid(target, op, true)) return { kind: "error", error: `the switch of ${target.name} was cancelled` };
 	const now = `${target.model} (${target.effort || "default"})`;
-	let text: string;
-	if (failure) text = `The switch to ${targetKey} failed (${failure}); you are on ${now}.`;
-	else if (prior) {
-		// An untimed wait in the idle wake mode is a turn-end standby on a turn-end provider (waits.ts).
-		const endsTurn = !prior.remaining && prior.mode === roleDefaultMode(target.role) && standsByAtTurnEnd(rt, target);
-		text = endsTurn
-			? `Your model is now ${now}. You were waiting on the board; unless the posts below need action, end your turn.`
-			: `Your model is now ${now}. You were waiting on the board; unless the posts below need action, call ` +
-				`swarm_wait{mentions_only:${prior.mode !== "anything"}${prior.remaining ? `, timeout_seconds:${prior.remaining}` : ""}} again.`;
-	} else text = target.failure ? `Your model is now ${now} after a failed turn. Continue where you left off.` : "";
 	let resumed: boolean;
-	if (prior || (target.failure && !failure)) resumed = resumeAfterChange(rt, target, text);
+	if (target.failure && !failure) resumed = resumeAfterChange(rt, target, `Your model is now ${now} after a failed turn. Continue where you left off.`);
 	else {
 		reconcile(rt, target);
 		resumed = target.hostWorking || !!target.delivery;

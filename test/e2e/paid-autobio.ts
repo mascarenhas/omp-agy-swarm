@@ -66,7 +66,6 @@ const ALLOWED_PHASE3_TOOLS: Readonly<Record<string, true>> = {
 	autobio_fold: true,
 	post_message: true,
 	read_board: true,
-	swarm_wait: true,
 	swarm: true,
 };
 const RAW_PHASE1_MARKERS = [
@@ -367,17 +366,17 @@ function buildCoordinatorPrompt(model: string, effort: string, tokens: RunTokens
 		`2. Add TWO workers on model \`${model}\` with effort \`${effort}\` and \`workspace: "inherit"\`:`,
 		"   - Worker 1: name `archivist`, **`autobio: true`**. Structure its `brief` with the three explicit Markdown headings required by skill://swarm (`## Role`, `## Standing instructions`, `## Initial task`):",
 		"     - `## Role`: You audit the protocol specs under `phase1/` and `phase2/`. Never modify files inside `phase1/` or `phase2/`.",
-		`     - \`## Standing instructions\`: Every board post you make MUST end with the exact line \`${tokens.standingSignoff}\`. Stand by by ending your turn with a short status line and no tool call (do not park in swarm_wait). Never copy individual table row tokens from \`phase1/\` into summaries, fold notes, or early board posts.`,
+		`     - \`## Standing instructions\`: Every board post you make MUST end with the exact line \`${tokens.standingSignoff}\`. Stand by by ending your turn with a short status line and no tool call. Never copy individual table row tokens from \`phase1/\` into summaries, fold notes, or early board posts.`,
 		"     - `## Initial task`: Read `phase1/spec-01.md`, `phase1/spec-02.md`, and `phase1/spec-03.md` completely using the `read` tool (`:raw` or full reads so every table row is read into your session history). Write `phase1-summary.txt` containing exactly two lines: `files=3` and `MAX-BATCH-LIMIT=14` (do NOT copy any table row tokens into `phase1-summary.txt`). Post `@coordinator READY-PHASE-1 phase1-summary.txt written` (ending with your standing signoff) and end your turn.",
 		"   - Worker 2: name `verifier`, **WITHOUT `autobio`** (omit `autobio`). Brief: Stand by until `@coordinator` asks you to verify Phase 1. When asked, read `phase1-summary.txt` to confirm it contains `files=3` and `MAX-BATCH-LIMIT=14`, remove `phase1/` with `rm -rf phase1`, confirm `phase1/` no longer exists, and post `@coordinator [done] VERIFIED-AND-PURGED`.",
-		"3. Wait (`swarm_wait{}`) until `archivist` posts `READY-PHASE-1`.",
-		"4. Idle barrier before Phase 2: call `swarm{action:\"status\"}`. While `archivist` is still `state: \"working\"`, wait briefly (`swarm_wait{timeout_seconds:5}`) and check `status` again until `archivist` is `state: \"waiting\"` (idle). Once `archivist` is `waiting`, send TWO posts:",
+		"3. End your turn to wait until `archivist` posts `READY-PHASE-1`.",
+		"4. Idle barrier before Phase 2: call `swarm{action:\"status\"}`. While `archivist` is still `state: \"working\"`, run `sleep 5` with bash and check `status` again until `archivist` is `state: \"waiting\"` (idle). Once `archivist` is `waiting`, send TWO posts:",
 		"   - Post `@verifier Verify phase1-summary.txt contains files=3 and MAX-BATCH-LIMIT=14, delete phase1/ with rm -rf phase1, confirm phase1/ is gone, and report [done] VERIFIED-AND-PURGED.`",
 		"   - Post `@archivist Phase 2: read phase2/audit-01.md and phase2/audit-02.md, write phase2-summary.txt containing the Phase 2 canary, then call autobio_fold with force:true, tailTokens:0, and note:\"Phase 1 and Phase 2 complete; ready for Phase 3 recall\". Post @coordinator READY-PHASE-2 (including the autobio_fold status and your standing signoff) and end your turn so the fold publishes.`",
-		"5. Wait (`swarm_wait{}`) until BOTH `verifier` has posted `VERIFIED-AND-PURGED` AND `archivist` has posted `READY-PHASE-2`.",
-		"6. Idle barrier before Phase 3: call `swarm{action:\"status\"}` (re-checking after short `swarm_wait{timeout_seconds:5}` if needed) until `archivist` is `state: \"waiting\"` (ensuring Turn 2 ended and the staged fold committed). Then post:",
+		"5. End your turn to wait, as often as needed, until BOTH `verifier` has posted `VERIFIED-AND-PURGED` AND `archivist` has posted `READY-PHASE-2`.",
+		"6. Idle barrier before Phase 3: call `swarm{action:\"status\"}` (re-checking after a bash `sleep 5` if needed) until `archivist` is `state: \"waiting\"` (ensuring Turn 2 ended and the staged fold committed). Then post:",
 		`   \`@archivist Phase 3 final recall: phase1/ has been deleted from disk. During this turn, use ONLY autobio_* and board tools (do NOT call bash, read, grep, glob, eval, task, edit, or write). Do three things: (a) call autobio_timeline and note segment count, fixed overhead, and locked opening turns; (b) use autobio_search and autobio_read on your folded raw history to recover the exact Assigned Token values for row keys ${tokens.lockRowKey}, ${tokens.leaseRowKey}, and ${tokens.shardRowKey} (and note the entryId for each); (c) post @coordinator [done] listing all three exact tokens, their entryIds, the timeline summary, and your standing signoff from your Core Identity Profile. Then end your turn.\``,
-		"7. Wait (`swarm_wait{}`) until `archivist` posts `[done]` with the three recovered tokens. Then call `swarm{action:\"finish\", summary:\"...\"}` (no @mentions). If `finish` refuses because a worker's turn is still open or unread posts remain, handle that exact reported condition (`swarm_wait{}` / `read_board{}`) and retry `finish` without `abandon: true` until accepted.",
+		"7. End your turn to wait until `archivist` posts `[done]` with the three recovered tokens. Then call `swarm{action:\"finish\", summary:\"...\"}` (no @mentions). If `finish` refuses because a worker's turn is still open or unread posts remain, handle that exact reported condition (end your turn until you are woken, or `read_board{}`) and retry `finish` without `abandon: true` until accepted.",
 		"8. In your final answer, state all three recovered Phase 1 tokens and confirm the fold and recall succeeded.",
 	].join("\n");
 }

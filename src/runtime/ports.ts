@@ -207,7 +207,8 @@ export interface WorkerSession {
 	getLastAssistantMessage(): HostMessage | undefined;
 	/** Current-branch entries (live transcript source). */
 	branchEntries(): readonly TranscriptEntry[];
-	setBoardWait(waitId: string, waiting: boolean): void;
+	/** Cancels the member's own background jobs without waking it. */
+	cancelBackgroundWork(): void;
 	/** Read-only autobiographical range summary via omp-autobio (v0.2.0+). */
 	summarizeRange?(request: RangeSummaryRequest): Promise<RangeSummaryResult>;
 	/** Explicit swarm kill. Other disposal paths leave the member revivable. */
@@ -353,6 +354,12 @@ export interface CoordinatorPort {
 	setThinkingLevel(effort: string): void;
 	isStreaming(): boolean;
 	sendWake(message: CustomWakeMessage): void;
+	/**
+	 * Keeps the main run open, with no model turns, after its turn ends (one background job of the
+	 * main session). Returns the release, or undefined when the host refuses the job. `onEnded` runs
+	 * when the job is cancelled, by the release or by anyone else: it is visible in the job list.
+	 */
+	holdRun(onEnded: () => void): (() => void) | undefined;
 	activeTools(): string[];
 	branchEntries(): readonly TranscriptEntry[];
 	notify(text: string, level: "info" | "warning" | "error"): void;

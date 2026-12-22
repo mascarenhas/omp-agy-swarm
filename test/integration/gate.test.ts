@@ -1,5 +1,5 @@
 // I8 completion and the headless gate, I9 stall/progress guards, and the SW-03 corrections:
-// parked-coordinator quiescence (D8), finish(abandon) fencing, session_clear, run deadline;
+// the held headless run, the one quiescence wake (D8), finish(abandon) fencing, run deadline;
 // SW-13 live spend accounting.
 
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
@@ -17,12 +17,11 @@ afterEach(async () => {
 
 const gate = () => stopGate(h.rt, { signal: new AbortController().signal, lastStopReason: "stop" });
 
-/** A worker that reports and then waits; `hold` blocks its first run until released. */
+/** A worker that reports and goes idle; `hold` blocks its first run until released. */
 function reporter(text: string, hold?: Promise<void>) {
 	return async (t: TurnCtx) => {
 		if (hold && t.input.includes("You are `")) await hold;
 		await t.call("post_message", { text });
-		await t.call("swarm_wait", {});
 	};
 }
 
@@ -36,7 +35,7 @@ describe("completion (I8)", () => {
 		expect(String(early.details.completion)).toContain("pending");
 		expect(String(early.details.completion)).toContain("w is working");
 		release.resolve();
-		await until(() => h.member("w").phase === "parked", 1000, "w parked");
+		await until(() => h.member("w").phase === "idle", 1000, "w idle");
 		expect(completionCurrent(h.rt)).toBe(false);
 		expect(decide(h.rt)).toBe("DELIVER");
 		const r = await h.call("read_board", {});
@@ -58,7 +57,7 @@ describe("completion (I8)", () => {
 		h.factory.brains.set("owed", reporter("ready"));
 		await h.swarm({ action: "add", name: "busy", brief: "x" });
 		await h.swarm({ action: "add", name: "owed", brief: "y" });
-		await until(() => h.member("owed").phase === "parked", 1000, "owed parked");
+		await until(() => h.member("owed").phase === "idle", 1000, "owed idle");
 		const gateOpen = Promise.withResolvers<void>();
 		h.factory.gates.set("starting", gateOpen.promise);
 		void h.swarm({ action: "add", name: "starting", brief: "z" });
@@ -140,8 +139,6 @@ describe("headless gate (I8)", () => {
 		expect(h.logs.some(l => l.includes("outcome=incomplete"))).toBe(true);
 		const metrics = JSON.parse(readFileSync(join(h.dir, "metrics.json"), "utf8"));
 		expect(metrics.outcome.value).toBe("incomplete");
-		const w = await h.call("swarm_wait", {});
-		expect(w.details.woke).toBe("incomplete");
 		hold.resolve();
 	});
 
@@ -171,68 +168,107 @@ describe("headless gate (I8)", () => {
 	});
 });
 
-describe("stall and quiescence (I9, SW-03)", () => {
-	test("parked coordinator: an unaddressed result at task quiescence claims it with the page (D8)", async () => {
+describe("held headless run", () => {
+	test("the run stays open while members work, a report wakes the coordinator, and finish releases it before the stop", async () => {
 		h = new Harness();
-		const wait = h.call("swarm_wait", {});
-		await until(() => h.rt.coordinator.phase === "parked", 1000, "coordinator parked");
-		h.factory.brains.set("w", async t => {
-			await t.call("post_message", { text: "[done] tests pass, nobody named" });
-		});
+		const release = Promise.withResolvers<void>();
+		h.factory.brains.set("w", reporter("@coordinator [done] it works", release.promise));
+		h.startTurn();
 		await h.swarm({ action: "add", name: "w", brief: "x" });
-		const r = await wait;
-		expect(r.details.woke).toBe("post");
-		expect(JSON.stringify(r.details.messages)).toContain("tests pass, nobody named");
-		expect(String(r.details.note)).toContain("not addressed to you");
+		await until(() => h.binding.held, 1000, "held");
+		h.endTurn();
+		expect(h.rt.coordinator.phase).toBe("idle");
+		await Bun.sleep(80); // longer than stallMs: a working member is no stall
+		expect(h.binding.wakes).toEqual([]);
+		release.resolve();
+		const text = await h.nextWake();
+		expect(text).toContain("it works");
+		expect(h.rt.coordinator.lastReadSeq).toBe(h.rt.board.head);
+		await until(() => h.member("w").phase === "idle", 1000, "w idle");
+		expect((await h.swarm({ action: "finish", summary: "verified" })).details.completion).toBe("accepted");
+		await until(() => !h.binding.held, 1000, "released inside the turn");
+		h.endTurn();
+		expect(await gate()).toBeUndefined();
+		expect(h.rt.outcome?.value).toBe("complete");
+		expect(h.rt.metrics).toMatchObject({ gate_refusals: 0, stall_wakes: 0 });
 	});
 
-	test("stall fires after the quiet period, then final, then incomplete (headless)", async () => {
+	test("at the host's job cap the stop-gate waits and delivers instead", async () => {
+		h = new Harness();
+		h.binding.refuseHold = true;
+		const release = Promise.withResolvers<void>();
+		h.factory.brains.set("w", reporter("@coordinator [done] it works", release.promise));
+		h.startTurn();
+		await h.swarm({ action: "add", name: "w", brief: "x" });
+		const stop = gate();
+		await until(() => h.rt.gate.waiting, 1000, "gate waits");
+		release.resolve();
+		expect((await stop)?.reason).toContain("it works");
+		expect(h.binding.wakes).toEqual([]);
+	});
+
+	test("a coordinator whose own turn fails ends the run although members still work", async () => {
+		h = new Harness();
+		const hold = Promise.withResolvers<void>();
+		h.factory.brains.set("w", reporter("late", hold.promise));
+		h.startTurn();
+		await h.swarm({ action: "add", name: "w", brief: "x" });
+		await until(() => h.binding.held, 1000, "held");
+		h.endTurn("error");
+		expect(h.rt.outcome?.value).toBe("coordinator_failed");
+		await until(() => !h.binding.held, 1000, "released");
+		hold.resolve();
+	});
+
+	test("a hold that someone else cancels is taken again, and the report still arrives", async () => {
+		h = new Harness();
+		const release = Promise.withResolvers<void>();
+		h.factory.brains.set("w", reporter("@coordinator hi", release.promise));
+		h.startTurn();
+		await h.swarm({ action: "add", name: "w", brief: "x" });
+		for (const stop of [false, true]) {
+			await until(() => h.binding.held, 1000, "held");
+			if (stop) h.endTurn();
+			h.binding.cancelHold?.();
+			expect(h.rt.held).toBe(false);
+		}
+		await until(() => h.binding.held, 1000, "held again");
+		release.resolve();
+		expect(await h.nextWake()).toContain("@coordinator hi");
+	});
+
+	test("lost wakes retry with backoff, then end the run incomplete instead of hanging", async () => {
 		h = new Harness();
 		h.factory.brains.set("w", reporter("@coordinator hi"));
+		h.startTurn();
 		await h.swarm({ action: "add", name: "w", brief: "x" });
-		await until(() => h.member("w").phase === "parked", 1000, "w parked");
-		await h.call("read_board", {});
-		const s1 = await h.call("swarm_wait", {});
-		expect(s1.details.woke).toBe("stall");
-		expect(s1.details.final).toBeUndefined();
-		const s2 = await h.call("swarm_wait", {});
-		expect(s2.details.woke).toBe("stall");
-		expect(s2.details.final).toBe(true);
-		const s3 = await h.call("swarm_wait", {});
-		expect(s3.details.woke).toBe("incomplete");
-		expect(h.rt.outcome?.reason).toContain("stalled twice");
+		await until(() => h.binding.held, 1000, "held");
+		h.endTurn();
+		// The host never starts a turn for any of them.
+		await until(() => !h.binding.held, 3000, "gave up");
+		expect(h.binding.wakes).toHaveLength(4);
+		expect(new Set(h.binding.wakes.map(w => w.details.delivery_id)).size).toBe(4);
+		expect(h.rt.outcome).toMatchObject({ value: "incomplete", reason: expect.stringContaining("could not be woken") });
+		expect(h.rt.coordinator.lastReadSeq).toBe(0);
 	});
 
-	test("interactive: a third stall leaves the coordinator parked and the widget says so", async () => {
-		h = new Harness({ mode: "tui" });
-		// An unaddressed report: no aside to the interactive coordinator, but owed at quiescence.
-		h.factory.brains.set("w", reporter("hi"));
-		await h.swarm({ action: "add", name: "w", brief: "x" });
-		await until(() => h.member("w").phase === "parked", 1000, "w parked");
-		expect((await h.call("swarm_wait", {})).details.woke).toBe("post");
-		expect((await h.call("swarm_wait", {})).details.woke).toBe("stall");
-		expect((await h.call("swarm_wait", {})).details.final).toBe(true);
-		const ac = new AbortController();
-		const third = h.call("swarm_wait", {}, { signal: ac.signal });
-		await until(() => h.rt.stall.interactiveStalled, 2000, "stalled flag");
-		expect(h.rt.coordinator.phase).toBe("parked");
-		ac.abort();
-		expect((await third).details.woke).toBe("aborted");
-	});
-
-	test("a timer-parked worker defers the stall; no-progress and the run deadline end incomplete", async () => {
-		h = new Harness({ env: { noProgressSeconds: 0.3 } });
+	test("no progress ends the run incomplete and tells the waiting coordinator, which gets one last turn", async () => {
+		h = new Harness({ env: { noProgressSeconds: 0.2 } });
 		h.factory.brains.set("w", async t => {
-			await t.call("post_message", { text: "@coordinator hi" });
-			await t.call("swarm_wait", { timeout_seconds: 30 });
+			await t.call("post_message", { text: "background build started" });
+			t.session.wakeSources = { jobs: ["build"], agents: [], queued: false };
 		});
+		h.startTurn();
 		await h.swarm({ action: "add", name: "w", brief: "x" });
-		await until(() => h.member("w").phase === "parked", 1000, "w parked");
-		await h.call("read_board", {});
-		const r = await h.call("swarm_wait", {});
-		expect(r.details.woke).toBe("incomplete");
-		expect(h.rt.outcome?.reason).toContain("no progress");
-		await h.close();
+		await until(() => h.member("w").awaiting, 1000, "w waits on its job");
+		h.endTurn();
+		const text = await h.nextWake();
+		expect(h.rt.outcome).toMatchObject({ value: "incomplete", terminal: true, reason: expect.stringContaining("no progress") });
+		expect(text).toContain("The run is ending as incomplete: no progress");
+		await until(() => !h.binding.held, 1000, "released inside the last turn");
+	});
+
+	test("the run deadline ends incomplete even while members keep posting", async () => {
 		h = new Harness({ env: { deadlineSeconds: 0.2, noProgressSeconds: 0 } });
 		h.factory.brains.set("w", async t => {
 			for (;;) {
@@ -248,15 +284,168 @@ describe("stall and quiescence (I9, SW-03)", () => {
 	});
 });
 
+for (const mode of ["print", "tui"] as const) {
+	test(`${mode}: a wake that another trigger's run never received is sent again once that run pauses`, async () => {
+		h = new Harness({ mode });
+		h.factory.brains.set("w", reporter("@coordinator hi"));
+		h.startTurn();
+		await h.swarm({ action: "add", name: "w", brief: "x" });
+		h.endTurn();
+		await until(() => h.binding.wakes.length === 1, 1000, "first wake");
+		h.startTurn(); // the user, or the coordinator's own job, got there first
+		h.binding.streaming = false;
+		h.rt.onMainAgentEnd({ willContinue: true, awaitingAsyncWork: true });
+		await until(() => h.binding.wakes.length === 2, 1000, "second wake");
+		expect(h.rt.coordinator.lastReadSeq).toBe(0);
+		h.startTurn(h.binding.wakes[1]);
+		expect(h.rt.coordinator.lastReadSeq).toBe(h.rt.board.head);
+	});
+}
+
+describe("quiescence (I9, SW-03)", () => {
+	for (const mode of ["print", "tui"] as const) {
+		test(`${mode}: results addressed to nobody wake the coordinator once, when every worker is idle (D8)`, async () => {
+			h = new Harness({ mode });
+			const last = Promise.withResolvers<void>();
+			h.factory.brains.set("a", reporter("[done] tests pass, nobody named"));
+			h.factory.brains.set("b", reporter("[done] docs too", last.promise));
+			h.startTurn();
+			await h.swarm({ action: "add", name: "a", brief: "x" });
+			await h.swarm({ action: "add", name: "b", brief: "x" });
+			h.endTurn();
+			await until(() => h.member("a").phase === "idle", 1000, "a idle");
+			await Bun.sleep(80);
+			expect(h.binding.wakes).toEqual([]);
+			last.resolve();
+			const text = await h.nextWake();
+			expect(text).toContain("not addressed to you");
+			expect(text).toContain("tests pass, nobody named");
+			expect(text).toContain("docs too");
+			h.endTurn();
+			await Bun.sleep(80);
+			expect(h.binding.wakes).toHaveLength(1);
+		});
+	}
+
+	test("a silent swarm wakes the coordinator with a stall note once; then a headless run ends", async () => {
+		h = new Harness();
+		h.factory.brains.set("w", reporter("@coordinator hi"));
+		h.startTurn();
+		await h.swarm({ action: "add", name: "w", brief: "x" });
+		await until(() => h.member("w").phase === "idle", 1000, "w idle");
+		await h.call("read_board", {});
+		const again = Promise.withResolvers<void>();
+		h.factory.brains.set("w", async t => {
+			if (t.input.includes("next step")) await again.promise;
+		});
+		await h.post("@w next step");
+		h.endTurn();
+		again.resolve();
+		const text = await h.nextWake();
+		expect(text).toContain("Every worker is idle and nothing is unread (w idle, last post #2)");
+		expect(h.rt.metrics.stall_wakes).toBe(1);
+		await until(() => !h.binding.held, 1000, "nothing left to wait for");
+		h.endTurn();
+		expect(await gate()).toBeUndefined();
+		expect(h.rt.outcome?.value).toBe("quiescent_no_done");
+	});
+
+	test("interactive: stopping again after a stall note is quiet and the widget says so", async () => {
+		h = new Harness({ mode: "tui" });
+		const hold = Promise.withResolvers<void>();
+		h.factory.brains.set("w", async () => {
+			await hold.promise;
+		});
+		h.startTurn();
+		await h.swarm({ action: "add", name: "w", brief: "x" });
+		h.endTurn();
+		hold.resolve();
+		expect(await h.nextWake()).toContain("Every worker is idle");
+		expect(h.rt.stall.stalled).toBe(false);
+		h.endTurn();
+		expect(h.rt.stall.stalled).toBe(true);
+		await Bun.sleep(80);
+		expect(h.binding.wakes).toHaveLength(1);
+		h.startTurn();
+		expect(h.rt.stall.stalled).toBe(false);
+	});
+
+	for (const mode of ["print", "tui"] as const) {
+		test(`${mode}: a [done] posted while the last worker closes its turn completes with no further wake`, async () => {
+			h = new Harness({ mode });
+			const close = Promise.withResolvers<void>();
+			h.factory.brains.set("w", async t => {
+				await t.call("post_message", { text: "[done] all of it" });
+				await close.promise;
+			});
+			h.startTurn();
+			await h.swarm({ action: "add", name: "w", brief: "x" });
+			await until(() => h.rt.board.head === 2, 1000, "reported");
+			await h.call("read_board", {});
+			await h.post("[done] verified");
+			h.endTurn();
+			expect(completionCurrent(h.rt)).toBe(false);
+			close.resolve();
+			await until(() => completionCurrent(h.rt), 1000, "complete");
+			await Bun.sleep(80); // longer than stallMs
+			expect(h.binding.wakes).toEqual([]);
+			expect(h.rt.metrics.stall_wakes).toBe(0);
+			expect(h.binding.held).toBe(false);
+			if (mode === "tui") return;
+			h.rt.onMainAgentEnd({ mayResume: true }); // the host ends a paused run that nothing holds
+			expect(h.rt.outcome?.value).toBe("complete");
+		});
+	}
+
+	test("interactive: a coordinator that stops with nothing running stays asleep", async () => {
+		h = new Harness({ mode: "tui" });
+		h.factory.brains.set("w", reporter("@coordinator hi"));
+		h.startTurn();
+		await h.swarm({ action: "add", name: "w", brief: "x" });
+		await until(() => h.member("w").phase === "idle", 1000, "w idle");
+		await h.call("read_board", {});
+		await until(() => !h.rt.coordinator.delivery, 1000, "read");
+		const before = h.binding.wakes.length;
+		h.endTurn();
+		await Bun.sleep(80);
+		expect(h.binding.wakes).toHaveLength(before);
+		expect(h.rt.stall.stalled).toBe(false);
+	});
+
+	for (const mode of ["print", "tui"] as const) {
+		test(`${mode}: after a refused finish the coordinator is woken to retry as soon as the work is over`, async () => {
+			h = new Harness({ mode });
+			const close = Promise.withResolvers<void>();
+			h.factory.brains.set("w", async t => {
+				await t.call("post_message", { text: "[done] all of it" });
+				await close.promise;
+			});
+			h.startTurn();
+			await h.swarm({ action: "add", name: "w", brief: "x" });
+			await until(() => h.rt.board.head === 2, 1000, "reported");
+			await h.call("read_board", {});
+			expect((await h.swarm({ action: "finish", summary: "done" })).details.error).toContain("its turn is still open");
+			// The worker settles before the coordinator does: nothing is live when it stops.
+			close.resolve();
+			await until(() => h.member("w").phase === "idle", 1000, "w idle");
+			h.endTurn();
+			expect(await h.nextWake()).toContain("The work that blocked finish is over");
+			expect(h.rt.metrics.stall_wakes).toBe(0);
+			expect((await h.swarm({ action: "finish", summary: "done" })).details.completion).toBe("accepted");
+			h.endTurn();
+			await Bun.sleep(80);
+			expect(h.binding.wakes).toHaveLength(1);
+			expect(h.binding.held).toBe(false);
+		});
+	}
+});
+
 describe("session_clear and spend (SW-03, SW-13)", () => {
 	test("session_clear keeps the runtime and invalidates the delivery epoch", async () => {
 		h = new Harness({ mode: "tui" });
 		const rt = h.rt;
-		const wait = h.call("swarm_wait", {});
-		await until(() => rt.coordinator.phase === "parked", 1000, "parked");
 		const epoch = rt.epoch;
 		rt.onSessionClear();
-		expect((await wait).details.woke).toBe("closing");
 		expect(rt.epoch).toBe(epoch + 1);
 		expect(rt.coordinator.reminders.restored).toContain("cleared");
 		expect(h.rt).toBe(rt);

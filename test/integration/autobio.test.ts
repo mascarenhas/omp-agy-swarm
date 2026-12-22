@@ -105,23 +105,20 @@ test("autobio is refused for narrator/monitor and unsupported transports, while 
 	expect(h.rt.members.has("agyw")).toBe(false);
 });
 
-test("autobio worker writes brief to <swarm_dir>/profiles/<name>.md, refers to it in turn 1, and ends turn on standby", async () => {
+test("autobio worker writes brief to <swarm_dir>/profiles/<name>.md, refers to it in turn 1, and wakes for turn 2", async () => {
 	harness(true);
 	const brief = "## Role\nOwn parser.\n\n## Standing instructions\nKeep AST pure.\n\n## Initial task\nParse expressions.";
 	const inputs: string[] = [];
-	const waitResults: Record<string, unknown>[] = [];
 	h.factory.brains.set("parser", async t => {
 		inputs.push(t.input);
 		await t.call("post_message", { text: "@coordinator ack" });
-		const w = await t.call("swarm_wait", {});
-		waitResults.push(w.details);
 	});
 
 	const res = await h.swarm({ action: "add", name: "parser", brief, model: "mock/worker-a", autobio: true });
 	expect(res.isError).toBeUndefined();
 	expect(res.details.added).toMatchObject([{ name: "parser", autobio: true }]);
 
-	await until(() => waitResults.length === 1 && h.member("parser").phase === "idle", 2000, "parser idle after end_turn");
+	await until(() => h.member("parser").stats.posts === 1 && h.member("parser").phase === "idle", 2000, "parser idle");
 
 	// Profile file exists under <swarm_dir>/profiles with owner-only mode and full brief.
 	const profilePath = join(h.dir, "profiles", "parser.md");
@@ -135,16 +132,12 @@ test("autobio worker writes brief to <swarm_dir>/profiles/<name>.md, refers to i
 	const opts = h.session("parser").opts;
 	expect(opts.autobio).toEqual({ profileName: "parser", profilePath });
 	expect(opts.appendSystemPrompt).toContain("Core Identity Profile (Foundation Head above)");
-	expect(opts.appendSystemPrompt).toContain("For standby after posting, end your turn");
+	expect(opts.appendSystemPrompt).toContain("nothing left to do, end your turn");
 
 	// Turn 1 firstMessage refers to Core Identity Profile without duplicating brief; board still carries full brief.
 	expect(inputs[0]).toContain("Begin work on your brief from coordinator (board #1), which is loaded in your Core Identity Profile above.");
 	expect(inputs[0]).not.toContain("Keep AST pure.");
 	expect(h.rt.board.messages[0]?.text).toContain("Keep AST pure.");
-
-	// Untimed swarm_wait ends the turn so completed turns can fold; follow-up post opens turn 2.
-	expect(waitResults[0]).toMatchObject({ woke: "end_turn" });
-	expect(h.member("parser").waiter).toBeUndefined();
 
 	const status = await h.swarm({ action: "status" });
 	expect((status.details.members as Record<string, unknown>[]).find(m => m.name === "parser")).toMatchObject({
@@ -153,7 +146,7 @@ test("autobio worker writes brief to <swarm_dir>/profiles/<name>.md, refers to i
 	});
 
 	await h.post("@parser phase 2");
-	await until(() => inputs.length === 2 && waitResults.length === 2, 2000, "parser woke for turn 2");
+	await until(() => inputs.length === 2, 2000, "parser woke for turn 2");
 	expect(inputs[1]).toContain("phase 2");
 	expect(inputs[1]).toContain("post the outcome, then end your turn.");
 });
@@ -1495,7 +1488,7 @@ test("v0.4.1: worker obeying autobio-nudge suppresses silent-finish nudge, stays
 	await until(() => h.member("busy").phase === "idle", 2000, "busy idle after [done]");
 });
 
-test("v0.4.1: posting or calling swarm_wait after autobio-nudge settles normally without spurious fold-resume wake", async () => {
+test("v0.4.1: posting after autobio-nudge settles normally without spurious fold-resume wake", async () => {
 	harness(true);
 	let postRuns = 0;
 	h.factory.brains.set("poster", async t => {
@@ -1511,23 +1504,6 @@ test("v0.4.1: posting or calling swarm_wait after autobio-nudge settles normally
 	await new Promise(r => setTimeout(r, 40));
 	expect(postRuns).toBe(1);
 	expect(h.member("poster").reminders.fold).toBeUndefined();
-
-	// Worker that already posted earlier, receives autobio-nudge, then explicitly calls swarm_wait{} -> end_turn standby.
-	let waitRuns = 0;
-	h.factory.brains.set("standby", async t => {
-		waitRuns++;
-		await t.call("post_message", { text: "@coordinator progress update" });
-		const nudgeMsg = { role: "custom" as const, customType: "autobio-nudge", content: "[autobio] End your turn now.", display: false, attribution: "agent" as const };
-		t.session.emit({ type: "message_start", message: nudgeMsg });
-		t.session.emit({ type: "message_end", message: nudgeMsg });
-		const w = await t.call("swarm_wait", {});
-		expect(w.details.woke).toBe("end_turn");
-	});
-	await h.swarm({ action: "add", name: "standby", brief: "standby after nudge", model: "mock/worker-a", autobio: true });
-	await until(() => h.member("standby").phase === "idle", 2000, "standby idle");
-	await new Promise(r => setTimeout(r, 40));
-	expect(waitRuns).toBe(1);
-	expect(h.member("standby").reminders.fold).toBeUndefined();
 });
 
 test("v0.4.1: autobio-nudge handles agent_pause (background job), pendingSwitch, spendExceeded, and merge guard cleanly", async () => {
@@ -1751,7 +1727,7 @@ test("v0.4.1: agent_pause(awaiting) -> wake source disappears -> terminal agent_
 	expect(admittedInputs[1]).not.toContain("You were asked something and have not posted");
 });
 
-test("v0.4.1: terminal post -> nudge -> stop does not re-wake, progress post -> nudge DOES resume, and new addressed work supersedes terminal report & stale standby", async () => {
+test("v0.4.1: terminal post -> nudge -> stop does not re-wake, progress post -> nudge DOES resume, and new addressed work supersedes a terminal report", async () => {
 	expect(isTerminalWorkerReport("@coordinator [done] finished")).toBe(true);
 	expect(isTerminalWorkerReport("@coordinator [done]")).toBe(true);
 	expect(isTerminalWorkerReport("@coordinator: [done] summary")).toBe(true);
@@ -1826,8 +1802,7 @@ test("v0.4.1: terminal post -> nudge -> stop does not re-wake, progress post -> 
 			await t.call("post_message", { text: "@coordinator [done] part 1 complete" });
 			// Coordinator sends follow-up work while worker is still in the same run (queued as mid-turn aside).
 			await h.post("@supersede also handle part 2");
-			// Wait one microtask so the mid-turn aside dispatches into ScriptedSession.#asides before this step finishes.
-			await new Promise(r => setTimeout(r, 10));
+			await until(() => h.factory.sent.some(w => w.name === "supersede"), 1000, "queued mid-turn aside");
 			return;
 		}
 		if (supStep === 2) {
@@ -1843,57 +1818,6 @@ test("v0.4.1: terminal post -> nudge -> stop does not re-wake, progress post -> 
 	await until(() => supStep === 3 && h.member("supersede").phase === "idle", 2500, "supersede resumed for part 2");
 	expect(supInputs[2]).toContain("Your staged memory fold published; continue your task");
 	expect(h.rt.board.messages.some(m => m.agent === "supersede" && m.text.includes("part 2 complete after fold"))).toBe(true);
-
-	// 5. Stale end_turn standby superseded by mid-turn addressed aside (same run, NO agent_start, cycle already posted)
-	//    -> obeys fresh autobio-nudge -> DOES resume automatically, while keeping endTurnRun latch for swarm_wait!
-	const staleInputs: string[] = [];
-	let staleStep = 0;
-	let endTurnRunDuringStep2 = -1;
-	let runIdDuringStep2 = -1;
-	h.factory.brains.set("stalestandby", async t => {
-		staleStep++;
-		staleInputs.push(t.input);
-		if (staleStep === 1) {
-			await t.call("post_message", { text: "@coordinator phase 1 progress" });
-			const w = await t.call("swarm_wait", {});
-			expect(w.details.woke).toBe("end_turn");
-			// Before this step closes, coordinator sends new addressed work -> delivered as mid-turn aside!
-			await h.post("@stalestandby take urgent follow-up B");
-			await new Promise(r => setTimeout(r, 10));
-			return;
-		}
-		if (staleStep === 2) {
-			expect(t.input).toContain("take urgent follow-up B");
-			// Same runId as step 1, and once-per-run endTurnRun latch is STILL preserved for swarm_wait!
-			endTurnRunDuringStep2 = h.member("stalestandby").endTurnRun;
-			runIdDuringStep2 = h.member("stalestandby").runId;
-			t.session.emit({ type: "message_start", message: nudgeMsg });
-			t.session.emit({ type: "message_end", message: nudgeMsg });
-			return;
-		}
-		await t.call("post_message", { text: "@coordinator [done] follow-up B finished after fold" });
-	});
-	await h.swarm({ action: "add", name: "stalestandby", brief: "do phase 1", model: "mock/worker-a", autobio: true });
-	await until(() => staleStep === 3 && h.member("stalestandby").phase === "idle", 2500, "stalestandby resumed for follow-up B");
-	expect(endTurnRunDuringStep2).toBe(runIdDuringStep2);
-	expect(staleInputs[2]).toContain("Your staged memory fold published; continue your task");
-	expect(h.rt.board.messages.some(m => m.agent === "stalestandby" && m.text.includes("follow-up B finished after fold"))).toBe(true);
-
-	// 6. Conversely, standby (woke: end_turn) followed directly by autobio-nudge with NO new work -> NO spurious wake.
-	let quietStandbyRuns = 0;
-	h.factory.brains.set("quietstandby", async t => {
-		quietStandbyRuns++;
-		await t.call("post_message", { text: "@coordinator status update" });
-		const w = await t.call("swarm_wait", {});
-		expect(w.details.woke).toBe("end_turn");
-		t.session.emit({ type: "message_start", message: nudgeMsg });
-		t.session.emit({ type: "message_end", message: nudgeMsg });
-	});
-	await h.swarm({ action: "add", name: "quietstandby", brief: "report status and stand by", model: "mock/worker-a", autobio: true });
-	await until(() => h.member("quietstandby").phase === "idle", 2000, "quietstandby idle");
-	await new Promise(r => setTimeout(r, 40));
-	expect(quietStandbyRuns).toBe(1);
-	expect(h.member("quietstandby").reminders.fold).toBeUndefined();
 });
 
 test("v0.4.6: omp 19.8.4 WireTools adoption and committed-head isolation on exact and non-exact forks", async () => {

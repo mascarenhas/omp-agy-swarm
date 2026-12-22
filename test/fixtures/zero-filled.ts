@@ -27,4 +27,3 @@ export const legacyAdd = {
 // Keep the original field set and padding, with the new schema's omission choices.
 export const paddedAdd = { ...legacyAdd, effort: "omit", op: "omit" };
 export const paddedRead = { since: null, limit: 0, channel: "", status: false };
-export const paddedWait = { since: null, mentions_only: null, timeout_seconds: 0 };

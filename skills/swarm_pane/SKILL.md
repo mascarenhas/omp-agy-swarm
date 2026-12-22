@@ -81,8 +81,8 @@ Progress: Verification green — all 42 tests and typecheck pass (#9)
   Markdown details (lists, bold/italic, inline or fenced code, tables) below
   it; keep each update concise (≤ 2,000 characters).
 - Omit `@` before member names in standalone status updates (board addressing
-  scans raw text, including inline code; note that a narrator or member parked
-  with `mentions_only: false` still sees every post).
+  scans raw text, including inline code; note that a narrator or a member
+  whose `wake_mode` is `anything` still wakes for every post).
 - Do not put a literal `Progress:` or `Screenshot:` example outside a fenced
   code block inside a worker's initial `add` brief.
 - Both `/swarm` and `/swarm-ui` show updates immediately from the first entry

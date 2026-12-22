@@ -60,8 +60,7 @@ export default function hubProbe(pi: ExtensionAPI): void {
 	});
 	pi.on("session_stop", () => {
 		const main = registry.get(MAIN_AGENT_ID)?.session;
-		const worker = registry.get(lensId);
-		emit({ stage: "session-stop", runningWorker: !!worker && registry.isRunning(worker), mainWakeAgents: main instanceof AgentSession ? main.wakeSources?.agents ?? [] : null });
+		emit({ stage: "session-stop", mainWakeAgents: main instanceof AgentSession ? main.wakeSources?.agents ?? [] : null });
 	});
 	pi.on("session_shutdown", () => {
 		off();
@@ -74,12 +73,14 @@ export default function hubProbe(pi: ExtensionAPI): void {
 		parameters: z.object({ action: z.enum(["wait", "stop", "collide", "park", "dispose", "unregister", "before_kill", "after_kill", "shutdown"]) }),
 		async execute(_id, { action }, signal, _onUpdate, ctx) {
 			const lifecycle = AgentLifecycleManager.global();
-			const parkedOnBoard = (id: string): boolean => {
-				const observed = observer.getSession(id);
-				return observed?.status === "active" && observed.progress?.currentToolArgs === "waiting on board";
+			const busy = (id: string): boolean => {
+				const ref = registry.get(id);
+				return !!ref && registry.isRunning(ref) && observer.getSession(id)?.status === "active";
 			};
+			const inTool = (id: string): boolean => busy(id) && observer.getSession(id)?.progress?.currentTool === "bash";
+			const settled = (id: string): boolean => registry.get(id)?.status === "idle" && observer.getSession(id)?.status === "completed";
 			if (action === "wait") {
-				await waitFor(() => parkedOnBoard(lensId) && parkedOnBoard("swarm~normal") && parkedOnBoard(firstCycleId), signal);
+				await waitFor(() => busy(lensId) && settled("swarm~normal") && inTool(firstCycleId), signal);
 				const ref = registry.get(lensId);
 				if (!ref?.session || !ref.sessionFile) throw new Error("native worker ref is missing");
 				const main = registry.get(MAIN_AGENT_ID)?.session;
@@ -87,7 +88,7 @@ export default function hubProbe(pi: ExtensionAPI): void {
 				const rootFile = ctx.sessionManager.getSessionFile();
 				const worker = ref.session instanceof AgentSession ? ref.session : undefined;
 				emit({
-					file: ref.sessionFile, stage: "parked", status: ref.status, activity: ref.activity,
+					file: ref.sessionFile, stage: "live", status: ref.status,
 					parentless: ref.parentId === undefined, raw: ref.session instanceof AgentSession,
 					mainCrossInstance: main instanceof AgentSession ? cfgTaskCrossInstance.get(main.settings) : undefined,
 					workerCrossInstance: worker ? cfgTaskCrossInstance.get(worker.settings) : undefined,
@@ -116,7 +117,7 @@ export default function hubProbe(pi: ExtensionAPI): void {
 				if (noRef) registry.register({ id: firstCycleId, kind: "sub", displayName: "native suffix occupant", status: "parked", session: null });
 				emit({ stage: "host-park", noRef, disposed: raw.isDisposed });
 			} else if (action === "dispose") {
-				await waitFor(() => parkedOnBoard(revivedCycleId), signal);
+				await waitFor(() => inTool(revivedCycleId), signal);
 				const raw = registry.get(revivedCycleId)?.session;
 				if (!(raw instanceof AgentSession)) throw new Error("cycle worker did not revive at the canonical suffix");
 				secondCycleSession = raw;
@@ -134,7 +135,7 @@ export default function hubProbe(pi: ExtensionAPI): void {
 					sameFile: raw.sessionFile === firstCycleSession?.sessionFile,
 					baseUnchanged: registry.get(cycleBase.id) === cycleBase });
 			} else if (action === "unregister") {
-				await waitFor(() => parkedOnBoard(revivedCycleId), signal);
+				await waitFor(() => inTool(revivedCycleId), signal);
 				const ref = registry.get(revivedCycleId);
 				const raw = ref?.session;
 				if (!ref || !(raw instanceof AgentSession)) throw new Error("cycle worker was not attached");
@@ -159,15 +160,14 @@ export default function hubProbe(pi: ExtensionAPI): void {
 					emit({ stage: "external-unregister", removed, before, noRef: !registry.get(ref.id),
 						observer: observed?.status, progressFrames,
 						keptPriorProgress: observed?.progress?.status === progress?.status
-							&& observed?.progress?.currentTool === progress?.currentTool
-							&& observed?.progress?.currentToolArgs === undefined,
+							&& observed?.progress?.currentTool === progress?.currentTool,
 						lifecycleFrames });
 				} finally {
 					stopLifecycle();
 					stopProgress();
 				}
 			} else if (action === "before_kill") {
-				await waitFor(() => parkedOnBoard(revivedCycleId), signal);
+				await waitFor(() => inTool(revivedCycleId), signal);
 				const raw = registry.get(revivedCycleId)?.session;
 				if (!(raw instanceof AgentSession) || raw === secondCycleSession) throw new Error("cycle worker did not revive after failed disposal");
 				explicitSession = raw;
@@ -182,7 +182,7 @@ export default function hubProbe(pi: ExtensionAPI): void {
 					cannotRefocus, explicitOrder, sameConversation: explicitSession?.sessionManager.getSessionId() === firstCycleSession?.sessionManager.getSessionId() });
 			} else if (action === "shutdown") {
 				const id = "swarm~normal";
-				await waitFor(() => parkedOnBoard(id), signal);
+				await waitFor(() => inTool(id), signal);
 				const ref = registry.get(id);
 				if (!ref?.sessionFile || !registry.isRunning(ref)) throw new Error("test worker has no active run");
 				emit({ stage: "before-shutdown", file: ref.sessionFile, workerRunning: true });

@@ -1,29 +1,45 @@
-// D0–D14 (§12.3): deterministic scenarios against the real omp binary and the scripted mock.
+// D0–D19 (§12.3): deterministic scenarios against the real omp binary and the scripted mock.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveOmpBin, stripNodeModulesBins } from "../../../scripts/omp-bin.ts";
-import { paddedAdd, paddedWait } from "../../fixtures/zero-filled.ts";
+import { paddedAdd, paddedRead } from "../../fixtures/zero-filled.ts";
 import { board, type Ctx, metrics, requests, roster } from "../check.ts";
 import type { Rule, Script } from "../mock-llm/server.ts";
 import { REPO, type Scenario, tool } from "../scenario.ts";
 const FAKE_AUTOBIO = join(REPO, "test", "fixtures", "fake-autobio");
 
-const SWARM_TOOLS = ["swarm", "post_message", "read_board", "swarm_wait"];
-const NEVER = ["wait", "manage_skill", "new_context"];
+const SWARM_TOOLS = ["swarm", "post_message", "read_board"];
+const NEVER = ["swarm_wait", "wait", "manage_skill", "new_context"];
 
 const all = (...markers: string[]) => `^${markers.map(m => `(?=.*${m})`).join("")}`;
 const finish = (summary: string): Rule["reply"] => ({ tools: [tool("swarm", { action: "finish", summary })] });
 const accepted: Rule = { when: '"completion":"accepted"', reply: { text: "FINAL: the swarm finished." } };
-const waitAgain: Rule = { when: "^tool:", reply: { tools: [tool("swarm_wait", {})] } };
+/** A tool result or a message from the board, as opposed to the run's prompt. */
+const LATER = "^tool:|\\[swarm\\]";
+/** A refused finish: the coordinator is woken again when the work is over. */
+const REFUSED = '"error":"Cannot finish:';
+/** Nothing to act on: end the turn and wait to be woken. */
+const rest: Rule = { when: LATER, reply: { text: "WAITING" } };
 
-/** A worker that posts `text` on its brief, then waits. */
+/** A worker that posts `text` on its brief, then ends its turn (the mock's fallback reply). */
 function reporter(name: string, text: string): Rule[] {
 	return [
 		{ when: `You are \`${name}\``, reply: { tools: [tool("post_message", { text })] } },
-		{ when: `^tool: \\{"seq":`, reply: { tools: [tool("swarm_wait", {})] } },
 	];
+}
+
+/** Whether a process with exactly this command line is alive. */
+function running(command: string): boolean {
+	return readdirSync("/proc").some(pid => {
+		if (!/^\d+$/.test(pid)) return false;
+		try {
+			return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim().endsWith(command);
+		} catch {
+			return false; // it exited while we looked
+		}
+	});
 }
 
 function gitOut(cwd: string, ...a: string[]): string {
@@ -42,7 +58,7 @@ function coordinatorTranscript(c: Ctx): string {
 
 function basicCoordinator(add: Record<string, unknown>, markers: string[]): Script[string] {
 	return {
-		rules: [accepted, { when: "^tool:", whenAny: all(...markers), reply: finish("work verified") }, waitAgain],
+		rules: [accepted, { when: LATER, whenAny: all(...markers), whenNot: REFUSED, reply: finish("work verified") }, rest],
 		default: { tools: [tool("swarm", { action: "add", ...add })] },
 	};
 }
@@ -54,9 +70,9 @@ const D0a: Scenario = {
 		coord: {
 			rules: [
 				accepted,
-				{ when: "^tool:", whenAny: all("DONE-w"), reply: finish("w reported") },
-				{ when: "^tool:", whenAny: all("You are the swarm coordinator", "The swarm.s Overview"), times: 1, reply: { tools: [tool("swarm", { action: "add", name: "w", brief: "report", model: "mock/worker-a" })] } },
-				waitAgain,
+				{ when: LATER, whenAny: all("DONE-w"), whenNot: REFUSED, reply: finish("w reported") },
+				{ when: LATER, whenAny: all("You are the swarm coordinator", "The swarm.s Overview"), times: 1, reply: { tools: [tool("swarm", { action: "add", name: "w", brief: "report", model: "mock/worker-a" })] } },
+				rest,
 			],
 			default: { tools: [tool("read", { path: "skill://swarm" }), tool("read", { path: "skill://swarm_pane" })] },
 		},
@@ -111,7 +127,7 @@ const D1: Scenario = {
 	title: "3 workers on 3 models/efforts write files and report; coordinator verifies and finishes",
 	script: () => ({
 		coord: {
-			rules: [accepted, { when: "^tool:", whenAny: all("DONE-alpha", "DONE-beta", "DONE-gamma"), reply: finish("alpha, beta and gamma wrote their files") }, waitAgain],
+			rules: [accepted, { when: LATER, whenAny: all("DONE-alpha", "DONE-beta", "DONE-gamma"), whenNot: REFUSED, reply: finish("alpha, beta and gamma wrote their files") }, rest],
 			default: {
 				tools: [
 					tool("swarm", { action: "add", name: "alpha", brief: "write alpha.txt", model: "mock/worker-a", effort: "low" }),
@@ -135,7 +151,6 @@ const D1: Scenario = {
 						})] } },
 						{ when: "Cannot spawn 'task'. Allowed: scout", reply: { tools: [tool("bash", { command: `printf ${name} > ${name}.txt && echo WROTE-${name}` })] } },
 						{ when: `^tool: .*WROTE-${name}`, reply: { tools: [tool("post_message", { text: `@coordinator [done] DONE-${name} wrote ${name}.txt` })] } },
-						{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
 					],
 				},
 			]),
@@ -167,21 +182,21 @@ const D1: Scenario = {
 
 const D2: Scenario = {
 	id: "D2",
-	title: "effort clamp on worker-limited; parked worker switched a→b:high; effort-only change",
+	title: "effort clamp on worker-limited; idle worker switched a→b:high; effort-only change",
 	script: () => ({
 		coord: {
 			rules: [
 				accepted,
-				{ when: "^tool:", whenAny: all("SW-ON-B", "LIM-HIGH"), reply: finish("switch verified") },
+				{ when: LATER, whenAny: all("SW-ON-B", "LIM-HIGH"), whenNot: REFUSED, reply: finish("switch verified") },
 				// After the switches: wake both, so each answers on its new model/effort.
 				{ when: '"switched":\\[', times: 1, reply: { tools: [tool("post_message", { text: "@sw report your model now. @lim report your effort now" })] } },
 				{
-					when: "^tool:",
+					when: LATER,
 					whenAny: all("READY-sw", "READY-lim"),
 					times: 1,
 					reply: { tools: [tool("swarm", { action: "model", name: "lim", effort: "high" }), tool("swarm", { action: "model", name: "sw", model: "mock/worker-b", effort: "high" })] },
 				},
-				waitAgain,
+				rest,
 			],
 			default: {
 				tools: [
@@ -193,15 +208,14 @@ const D2: Scenario = {
 		"worker-limited": {
 			rules: [
 				// Woken after the effort-only switch: this request must carry the new effort.
-				{ when: '"woke":"post".*report your effort', reply: { tools: [tool("post_message", { text: "@coordinator LIM-HIGH" })] } },
+				{ when: "\\[swarm\\].*report your effort", reply: { tools: [tool("post_message", { text: "@coordinator LIM-HIGH" })] } },
 				...reporter("lim", "READY-lim"),
 			],
 		},
 		"worker-a": { rules: reporter("sw", "READY-sw") },
 		"worker-b": {
 			rules: [
-				{ when: "Your model is now mock/worker-b", reply: { tools: [tool("post_message", { text: "@coordinator [done] SW-ON-B" })] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
+				{ when: "report your model now", reply: { tools: [tool("post_message", { text: "@coordinator [done] SW-ON-B" })] } },
 			],
 		},
 	}),
@@ -232,9 +246,9 @@ const D3: Scenario = {
 		coord: {
 			rules: [
 				accepted,
-				{ when: "^tool:", whenAny: all("PONG-g.*PONG-g"), reply: finish("pings answered") },
-				{ when: "^tool:", whenAny: all("PONG-api"), times: 1, reply: { tools: [tool("post_message", { text: "@g ping-group" })] } },
-				{ when: "^tool:", whenAny: all("READY-x.*READY-x.*READY-x"), times: 1, reply: { tools: [tool("post_message", { text: "@#api ping-api" })] } },
+				{ when: LATER, whenAny: all("PONG-g.*PONG-g"), whenNot: REFUSED, reply: finish("pings answered") },
+				{ when: LATER, whenAny: all("PONG-api"), times: 1, reply: { tools: [tool("post_message", { text: "@g ping-group" })] } },
+				{ when: LATER, whenAny: all("READY-x.*READY-x.*READY-x"), times: 1, reply: { tools: [tool("post_message", { text: "@#api ping-api" })] } },
 				{
 					when: '"channel":"api","seq"',
 					times: 1,
@@ -245,18 +259,16 @@ const D3: Scenario = {
 						],
 					},
 				},
-				waitAgain,
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "channel", op: "create", channel: "api", topic: "the api" })] },
 		},
 		"worker-a": {
 			rules: [
 				{ when: "You are `(g-1|g-2|solo)`", reply: { tools: [tool("post_message", { text: "READY-x" })] } },
-				{ when: "^tool: .*ping-group", reply: { tools: [tool("post_message", { text: "@coordinator PONG-g" })] } },
-				{ when: "^tool: .*ping-api", reply: { tools: [tool("post_message", { text: "@coordinator PONG-api" })] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
+				{ when: "\\[swarm\\].*ping-group", reply: { tools: [tool("post_message", { text: "@coordinator PONG-g" })] } },
+				{ when: "\\[swarm\\].*ping-api", reply: { tools: [tool("post_message", { text: "@coordinator PONG-api" })] } },
 			],
-			default: { tools: [tool("swarm_wait", {})] },
 		},
 	}),
 	runs: [{ prompt: "channels" }],
@@ -278,9 +290,9 @@ const D4: Scenario = {
 		coord: {
 			rules: [
 				accepted,
-				{ when: "^tool:", whenAny: all("RECOVERED"), reply: finish("q recovered") },
-				{ when: '"woke":"notice"', times: 1, reply: { tools: [tool("swarm", { action: "model", name: "q", model: "mock/worker-a" })] } },
-				waitAgain,
+				{ when: LATER, whenAny: all("RECOVERED"), whenNot: REFUSED, reply: finish("q recovered") },
+				{ when: "\\[swarm\\].*turn failed \\(quota\\)", times: 1, reply: { tools: [tool("swarm", { action: "model", name: "q", model: "mock/worker-a" })] } },
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "add", name: "q", brief: "do it", model: "mock/always-429", effort: "low" })] },
 		},
@@ -288,7 +300,6 @@ const D4: Scenario = {
 		"worker-a": {
 			rules: [
 				{ when: "Your model is now mock/worker-a", reply: { tools: [tool("post_message", { text: "@coordinator [done] RECOVERED" })] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
 			],
 		},
 	}),
@@ -317,14 +328,14 @@ const D5: Scenario = {
 			rules: [
 				accepted,
 				// The retained kill raises a workspace_retained notice (§9.4) that must be read before finish.
-				{ when: '"woke":"notice".*s3.s workspace .* was kept', reply: finish("workspaces handled") },
+				{ when: "\\[swarm\\].*s3.s workspace .* was kept", reply: finish("workspaces handled") },
 				{
-					when: "^tool:",
+					when: LATER,
 					whenAny: all("READY-s1", "READY-s2", "READY-s3"),
 					times: 1,
 					reply: { tools: [tool("swarm", { action: "kill", name: "s1" }), tool("swarm", { action: "kill", name: "s2" }), tool("swarm", { action: "kill", name: "s3" })] },
 				},
-				waitAgain,
+				rest,
 			],
 			default: {
 				tools: ["s1", "s2", "s3"].map(n => tool("swarm", { action: "add", name: n, brief: "work in your worktree", workspace: "share", model: "mock/worker-a" })),
@@ -337,7 +348,6 @@ const D5: Scenario = {
 				{ when: "You are `s3`", reply: { tools: [tool("bash", { command: "echo x > build.log && echo DID-s3" })] } },
 				{ when: "^tool: .*DID-s2", reply: { tools: [tool("post_message", { text: "READY-s2" })] } },
 				{ when: "^tool: .*DID-s3", reply: { tools: [tool("post_message", { text: "READY-s3" })] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
 			],
 		},
 	}),
@@ -360,16 +370,15 @@ const D5: Scenario = {
 
 const D6: Scenario = {
 	id: "D6",
-	title: "the coordinator stops right after add: the gate holds the run until the worker reports",
+	title: "the coordinator stops right after add: the run stays open until the worker reports",
 	script: () => ({
 		coord: {
-			rules: [accepted, { when: "DONE-w", reply: finish("w reported") }, { when: "headless run", reply: { tools: [tool("swarm_wait", {})] } }, { when: '"added"', reply: { text: "I started the worker." } }],
+			rules: [accepted, { when: "DONE-w", reply: finish("w reported") }, { when: '"added"', reply: { text: "I started the worker." } }],
 			default: { tools: [tool("swarm", { action: "add", name: "w", brief: "report", model: "mock/worker-a" })] },
 		},
 		"worker-a": {
 			rules: [
 				{ when: "You are `w`", reply: { delay: 500, tools: [tool("post_message", { text: "@coordinator [done] DONE-w" })] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
 			],
 		},
 	}),
@@ -377,7 +386,9 @@ const D6: Scenario = {
 	check: (c, k) => {
 		const m = metrics(c);
 		k.eq(m?.outcome?.value, "complete", "outcome");
-		k.ok((m?.coordinator?.gate_refusals ?? 0) >= 1, "the gate refused at least one stop");
+		k.eq(m?.coordinator?.gate_refusals ?? 0, 0, "ending the turn is waiting, not a refused stop");
+		k.eq(requests(c, "coord").filter(q => q.rule !== -3).length, 4, "add, wait, woken to finish, final answer: waiting made no request");
+		k.ok(c.runs[0]?.stdout.includes("FINAL: the swarm finished."), "the final answer follows the finish");
 		const b = board(c);
 		const w = b.findIndex(x => x.text.includes("DONE-w"));
 		const d = b.findIndex(x => x.agent === "coordinator" && x.text.startsWith("[done]"));
@@ -392,17 +403,16 @@ const D7: Scenario = {
 		coord: {
 			rules: [
 				accepted,
-				{ when: "^tool:.*DONE-w", reply: { tools: [tool("post_message", { text: "[done] verified after reading the result" })] } },
-				{ when: '"completion":"pending', reply: { tools: [tool("swarm_wait", {})] } },
+				{ when: "\\[swarm\\].*DONE-w", reply: { tools: [tool("post_message", { text: "[done] verified after reading the result" })] } },
+				{ when: '"completion":"pending', reply: { text: "WAITING" } },
 				{ when: '"added"', reply: { tools: [tool("post_message", { text: "[done] premature" })] } },
-				waitAgain,
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "add", name: "w", brief: "report", model: "mock/worker-a" })] },
 		},
 		"worker-a": {
 			rules: [
 				{ when: "You are `w`", reply: { delay: 300, tools: [tool("post_message", { text: "@coordinator [done] DONE-w" })] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
 			],
 		},
 	}),
@@ -419,10 +429,10 @@ const D7: Scenario = {
 
 const D8: Scenario = {
 	id: "D8",
-	title: "a silent worker is nudged once; an unaddressed result reaches the parked coordinator",
+	title: "a silent worker is nudged once; an unaddressed result reaches the idle coordinator",
 	script: () => ({
 		coord: {
-			rules: [accepted, { when: "^tool:", whenAny: all("RESULT-B"), reply: finish("b's result read") }, waitAgain],
+			rules: [accepted, { when: LATER, whenAny: all("RESULT-B"), whenNot: REFUSED, reply: finish("b's result read") }, rest],
 			default: {
 				tools: [
 					tool("swarm", { action: "add", name: "a", brief: "answer quietly", model: "mock/worker-a" }),
@@ -444,27 +454,23 @@ const D8: Scenario = {
 
 const D9: Scenario = {
 	id: "D9",
-	title: "a coordinator that never waits ends incomplete after the refusal budget",
+	title: "a worker stuck on a background job: the no-progress budget wakes the coordinator for a last answer and ends incomplete",
 	script: () => ({
 		coord: {
 			rules: [
-				{ when: '"added"', reply: { text: "Started; not waiting." } },
-				// Every gate refusal is answered by stopping again, never by waiting.
-				{ when: "The swarm still has outstanding work", reply: { text: "Still not waiting." } },
+				{ when: "The run is ending as incomplete", reply: { text: "FINAL: w never finished." } },
+				rest,
 			],
-			default: { tools: [tool("swarm", { action: "add", name: "w", brief: "wait a while", model: "mock/worker-a" })] },
+			default: { tools: [tool("swarm", { action: "add", name: "w", brief: "build", model: "mock/worker-a" })] },
 		},
-		"worker-a": {
-			rules: [
-				{ when: "You are `w`", reply: { tools: [tool("swarm_wait", { timeout_seconds: 600 })] } },
-				{ when: '"woke":"nudge"', reply: { tools: [tool("swarm_wait", { timeout_seconds: 600 })] } },
-			],
-		},
+		"worker-a": { rules: [{ when: "You are `w`", reply: { tools: [tool("bash", { command: "sleep 291 &", timeout: 300 })] } }] },
 	}),
-	runs: [{ prompt: "no waiting", env: { OMP_SWARM_GATE_MAX_REFUSALS: "2", OMP_SWARM_GATE_WAIT_SECONDS: "1" } }],
+	runs: [{ prompt: "no progress", env: { OMP_SWARM_NO_PROGRESS_SECONDS: "3" } }],
 	check: (c, k) => {
 		k.eq(metrics(c)?.outcome?.value, "incomplete", "outcome");
 		k.ok(c.runs[0]?.stderr.includes("omp-agy-swarm: outcome=incomplete"), "one stderr outcome line");
+		k.ok(c.runs[0]?.stdout.includes("FINAL: w never finished."), "the coordinator gave a last answer");
+		k.ok(!running("sleep 291"), "the worker's job ended with the run");
 	},
 };
 
@@ -475,8 +481,8 @@ const D10: Scenario = {
 		coord: {
 			rules: [
 				{ when: '"seq":\\d+,"channel":"main","mentions":\\["w"\\]', reply: { delay: 5000, text: "waiting for the crash" } },
-				{ when: "^tool:", whenAny: all("READY-w"), times: 1, reply: { tools: [tool("post_message", { text: "@w here is NEXT-STEP" })] } },
-				waitAgain,
+				{ when: LATER, whenAny: all("READY-w"), times: 1, reply: { tools: [tool("post_message", { text: "@w here is NEXT-STEP" })] } },
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "add", name: "w", brief: "get ready", model: "mock/worker-a" })] },
 		},
@@ -484,7 +490,6 @@ const D10: Scenario = {
 			rules: [
 				{ when: "You are `w`", reply: { tools: [tool("post_message", { text: "READY-w" })] } },
 				{ when: "NEXT-STEP", reply: { delay: 3000, tools: [tool("post_message", { text: "@coordinator late" })] } },
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
 			],
 		},
 	}),
@@ -498,13 +503,12 @@ const D10: Scenario = {
 			args: ["--continue"],
 			script: () => ({
 				coord: {
-					rules: [accepted, { when: "^tool:", whenAny: all("GOT-NEXT"), reply: finish("w got the step after the restart") }, waitAgain],
+					rules: [accepted, { when: LATER, whenAny: all("GOT-NEXT"), whenNot: REFUSED, reply: finish("w got the step after the restart") }, rest],
 					default: { tools: [tool("swarm", { action: "revive" })] },
 				},
 				"worker-a": {
 					rules: [
 						{ when: "Background jobs from the previous session are not resumed", reply: { tools: [tool("post_message", { text: "@coordinator [done] GOT-NEXT" })] } },
-						{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", {})] } },
 					],
 				},
 			}),
@@ -541,8 +545,8 @@ const D11: Scenario = {
 			script: () => ({
 				coord: {
 					rules: [
-						{ when: '"woke":"notice"', reply: { tools: [tool("swarm", { action: "status" })] } },
-						{ when: '"reviving"', reply: { tools: [tool("swarm_wait", {})] } },
+						{ when: "\\[swarm\\].*could not be revived", reply: { tools: [tool("swarm", { action: "status" })] } },
+						{ when: '"reviving"', reply: { text: "WAITING" } },
 						{ when: '"members"', reply: { text: "FINAL: w is lost" } },
 					],
 					default: { tools: [tool("swarm", { action: "revive", name: "w" })] },
@@ -594,18 +598,19 @@ const D12: Scenario = {
 
 const D13: Scenario = {
 	id: "D13",
-	title: "zero-filled add, member post and member wait behave like omitted arguments",
+	title: "zero-filled add, posts and cursor reads behave like omitted arguments",
 	script: () => ({
 		coord: {
 			rules: [
 				accepted,
-				{ when: "^tool:.*DONE-PADDING", reply: finish("padding verified") },
+				{ when: "(?:^tool:|\\[swarm\\]).*DONE-PADDING", whenNot: REFUSED, reply: finish("padding verified") },
 				{
-					when: "^tool:.*READY-PADDING",
+					when: "(?:^tool:|\\[swarm\\]).*READY-PADDING", // its own read or the wake, whichever is first
 					times: 1,
 					reply: { tools: [tool("post_message", { text: "@probe CHALLENGE-PADDING", channel: "" })] },
 				},
-				{ when: "^tool:", reply: { tools: [tool("swarm_wait", paddedWait)] } },
+				{ when: '"added"', reply: { tools: [tool("read_board", paddedRead)] } },
+				rest,
 			],
 			default: { tools: [tool("swarm", { ...paddedAdd, model: "mock/worker-a" })] },
 		},
@@ -613,10 +618,10 @@ const D13: Scenario = {
 			rules: [
 				{ when: "You are `probe`", reply: { tools: [tool("post_message", { text: "@coordinator READY-PADDING", channel: "" })] } },
 				{
-					when: '^tool:.*"woke":"post".*CHALLENGE-PADDING',
+					when: "\\[swarm\\].*CHALLENGE-PADDING",
 					reply: { tools: [tool("post_message", { text: "@coordinator [done] DONE-PADDING", channel: "" })] },
 				},
-				{ when: '^tool: \\{"seq":', reply: { tools: [tool("swarm_wait", paddedWait)] } },
+				{ when: '^tool: \\{"seq":', times: 1, reply: { tools: [tool("read_board", paddedRead)] } },
 			],
 		},
 	}),
@@ -626,19 +631,19 @@ const D13: Scenario = {
 		const r = roster(c);
 		k.eq(Object.keys(r).filter(name => name !== "coordinator"), ["probe"], "one worker, not a group");
 		k.eq(r.probe?.effort, "high", "worker inherits coordinator effort");
-		k.ok(board(c).some(m => m.text === "@coordinator [done] DONE-PADDING"), "padded worker wait delivered the challenge");
+		k.ok(board(c).some(m => m.text === "@coordinator [done] DONE-PADDING"), "the challenge woke the worker after its padded read");
 	},
 };
 
 const D14: Scenario = {
 	id: "D14",
-	title: "autobio: true binds real ToolDefinition context, pins brief in Head, proves idle turn-end standby, and inherits parent memories on cross-model autobio fork",
+	title: "autobio: true binds real ToolDefinition context, pins brief in Head, wakes for turn 2 after ending turn 1, and inherits parent memories on cross-model autobio fork",
 	script: () => ({
 		coord: {
 			rules: [
 				accepted,
-				{ when: '"error":"Cannot finish:', reply: { tools: [tool("swarm_wait", {})] } },
-				{ when: "^tool:", whenAny: all("\\[done\\] DONE-AUTOBIO", "\\[done\\] DONE-FORK"), reply: finish("autobio worker and fork verified") },
+				{ when: REFUSED, reply: { text: "WAITING" } },
+				{ when: LATER, whenAny: all("\\[done\\] DONE-AUTOBIO", "\\[done\\] DONE-FORK"), whenNot: REFUSED, reply: finish("autobio worker and fork verified") },
 				{
 					when: '^tool:.*"name":"longrun"[^}]*"state":"waiting"',
 					whenAny: "DONE-AUTOBIO",
@@ -658,7 +663,7 @@ const D14: Scenario = {
 					},
 				},
 				{
-					when: '^tool:.*(?:DONE-AUTOBIO|"name":"longrun"[^}]*"state":"working")',
+					when: '(?:^tool:|\\[swarm\\]).*(?:DONE-AUTOBIO|"name":"longrun"[^}]*"state":"working")',
 					whenAny: "FOLLOWUP-TURN-2",
 					whenNot: "FORK-BRIEF-MARKER-99",
 					reply: { tools: [tool("swarm", { action: "status" })] },
@@ -672,7 +677,7 @@ const D14: Scenario = {
 					},
 				},
 				{
-					when: '^tool:.*(?:READY-AUTOBIO|"name":"longrun"[^}]*"state":"working")',
+					when: '(?:^tool:|\\[swarm\\]).*(?:READY-AUTOBIO|"name":"longrun"[^}]*"state":"working")',
 					whenNot: "FOLLOWUP-TURN-2",
 					reply: { tools: [tool("swarm", { action: "status" })] },
 				},
@@ -691,7 +696,7 @@ const D14: Scenario = {
 						],
 					},
 				},
-				waitAgain,
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "status" })] },
 		},
@@ -705,7 +710,7 @@ const D14: Scenario = {
 					reply: { tools: [tool("read", { path: "skill://autobio" }), tool("autobio_fold", { force: true })] },
 				},
 				{
-					when: "^tool:",
+					when: LATER,
 					whenAny: all("FAKE-AUTOBIO-SKILL-OK", "FAKE-FOLD-OK", "hasBrief=true"),
 					whenNot: "FOLLOWUP-TURN-2",
 					times: 1,
@@ -714,11 +719,6 @@ const D14: Scenario = {
 				{
 					when: '^tool: \\{"seq":',
 					whenNot: "FOLLOWUP-TURN-2",
-					times: 1,
-					reply: { tools: [tool("swarm_wait", {})] },
-				},
-				{
-					when: '^tool:.*"woke":"end_turn"',
 					times: 1,
 					reply: { text: "Standing by for turn 2." },
 				},
@@ -801,27 +801,18 @@ const D14: Scenario = {
 			k.ok(foldText.includes("hasBrief=true"), "autobio_fold ctx.getSystemPrompt() included Core Identity Profile");
 			k.ok(foldText.includes("model=mock/worker-a"), "autobio_fold ctx.model matched worker model");
 
-			// Prove turn 1 actually ended after woke:"end_turn" BEFORE FOLLOWUP-TURN-2 arrived as a separate idle wake.
+			// Prove turn 1 ended before FOLLOWUP-TURN-2 arrived as a separate idle wake.
 			const entryText = (e: (typeof entries)[number]): string => {
 				const raw = e.message?.content ?? e.content;
 				if (typeof raw === "string") return raw;
 				if (Array.isArray(raw)) return raw.map(b => (b && typeof b === "object" && "text" in b ? String((b as { text?: unknown }).text ?? "") : "")).join("\n");
 				return "";
 			};
-			const endTurnIdx = entries.findIndex(
-				e =>
-					e.type === "message" &&
-					e.message?.role === "toolResult" &&
-					e.message?.toolName === "swarm_wait" &&
-					(e.message?.details?.woke === "end_turn" || entryText(e).includes('"woke":"end_turn"')),
-			);
-			const standbyTextIdx = entries.findIndex(
-				(e, idx) => idx > endTurnIdx && e.type === "message" && e.message?.role === "assistant" && entryText(e).includes("Standing by for turn 2."),
-			);
+			const standbyTextIdx = entries.findIndex(e => e.type === "message" && e.message?.role === "assistant" && entryText(e).includes("Standing by for turn 2."));
 			const turn2WakeIdx = entries.findIndex(
 				(e, idx) => idx > standbyTextIdx && (e.type === "custom_message" || e.message?.role === "custom") && entryText(e).includes("FOLLOWUP-TURN-2") && entryText(e).includes("then end your turn."),
 			);
-			k.ok(endTurnIdx >= 0 && standbyTextIdx > endTurnIdx && turn2WakeIdx > standbyTextIdx, "turn 1 ended after end_turn standby before turn 2 wake arrived");
+			k.ok(standbyTextIdx >= 0 && turn2WakeIdx > standbyTextIdx, "turn 1 ended before the turn 2 wake arrived");
 		}
 
 		// Forked autobio worker from an autobio parent (cross-model worker-a -> worker-b) inherits
@@ -875,7 +866,7 @@ const D14: Scenario = {
 		k.ok(workerReqs.length >= 2, `worker made ${workerReqs.length} requests across two turns`);
 		k.ok(workerReqs[0]?.tools.includes("autobio_fold"), "restricted worker exposes autobio_fold");
 		k.ok(!workerReqs[0]?.last.includes("CORE-BRIEF-MARKER-42"), "turn 1 user prompt does not duplicate brief");
-		k.ok(board(c).some(m => m.agent === "longrun" && m.text.includes("DONE-AUTOBIO")), "worker completed turn 2 after end_turn standby");
+		k.ok(board(c).some(m => m.agent === "longrun" && m.text.includes("DONE-AUTOBIO")), "worker completed turn 2");
 		k.ok(board(c).some(m => m.agent === "forked" && m.text.includes("DONE-FORK")), "forked autobio worker completed with its own brief");
 	},
 };
@@ -963,13 +954,14 @@ const D15: Scenario = {
 					},
 				},
 				{
-					when: "^tool:",
+					when: LATER,
 					whenAny: "GEN2-DONE-55",
+					whenNot: REFUSED,
 					reply: finish("swarm 2 verified"),
 				},
 				{
-					when: '"error":"Cannot finish:',
-					reply: { tools: [tool("swarm_wait", {})] },
+					when: REFUSED,
+					reply: { text: "WAITING" },
 				},
 				{
 					when: '"merged":"branch"',
@@ -993,7 +985,7 @@ const D15: Scenario = {
 					},
 				},
 				{
-					when: '^tool:.*(?:BRANCH-RESULT-77|"name":"branch"[^}]*"state":"working")',
+					when: '(?:^tool:|\\[swarm\\]).*(?:BRANCH-RESULT-77|"name":"branch"[^}]*"state":"working")',
 					whenNot: '"merged":"branch"',
 					reply: { tools: [tool("swarm", { action: "status" })] },
 				},
@@ -1012,7 +1004,7 @@ const D15: Scenario = {
 						],
 					},
 				},
-				waitAgain,
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "status" })] },
 		},
@@ -1112,8 +1104,8 @@ const D16: Scenario = {
 		coord: {
 			rules: [
 				accepted,
-				{ when: '"error":"Cannot finish:', reply: { tools: [tool("swarm_wait", {})] } },
-				{ when: "^tool:", whenAny: "\\[done\\] RESUMED-AFTER-FOLD-OK", reply: finish("worker fold-pause and auto-resume verified") },
+				{ when: REFUSED, reply: { text: "WAITING" } },
+				{ when: LATER, whenAny: "\\[done\\] RESUMED-AFTER-FOLD-OK", whenNot: REFUSED, reply: finish("worker fold-pause and auto-resume verified") },
 				{
 					when: '^tool:.*"autobio_available":true',
 					times: 1,
@@ -1129,7 +1121,7 @@ const D16: Scenario = {
 						],
 					},
 				},
-				waitAgain,
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "status" })] },
 		},
@@ -1228,11 +1220,6 @@ const D17: Scenario = {
 				{
 					when: '"channel":"main"',
 					whenAny: "GEN2-FORK-TASK-99",
-					reply: { tools: [tool("swarm_wait", {})] },
-				},
-				{
-					when: "end_turn",
-					whenAny: "GEN2-FORK-TASK-99",
 					reply: { text: "Standing by in gen 2." },
 				},
 				// Gen 1 specialist: post GEN1-DISCOVERY-88 and stand by.
@@ -1245,12 +1232,6 @@ const D17: Scenario = {
 				},
 				{
 					when: '"channel":"main"',
-					whenAny: "GEN1-TASK-88",
-					whenNot: "GEN2-FORK-TASK-99",
-					reply: { tools: [tool("swarm_wait", {})] },
-				},
-				{
-					when: "end_turn",
 					whenAny: "GEN1-TASK-88",
 					whenNot: "GEN2-FORK-TASK-99",
 					reply: { text: "Standing by in gen 1." },
@@ -1292,19 +1273,19 @@ const D17: Scenario = {
 					reply: { text: "Swarm 2 complete." },
 				},
 				{
-					when: '"error":"Cannot finish:',
-					reply: { tools: [tool("swarm_wait", {})] },
+					when: REFUSED,
+					reply: { text: "WAITING" },
 				},
 				{
-					when: "^tool:",
-					whenAny: '"agent":"specialist"[^}]*GEN2-CARRIED-99',
+					when: LATER,
+					whenAny: "specialist → @you[^#]*GEN2-CARRIED-99",
 					whenNot: '"added":|"error":"Cannot finish:',
 					reply: finish("gen 2 cross-fork verified"),
 				},
 				// Coordinator: Gen 1 specialist done -> finish Swarm #1.
 				{
-					when: "^tool:",
-					whenAny: '"agent":"specialist"[^}]*GEN1-DISCOVERY-88',
+					when: LATER,
+					whenAny: "specialist → @you[^#]*GEN1-DISCOVERY-88",
 					whenNot: '"added":|"generation":2|"error":"Cannot finish:',
 					reply: finish("gen 1 specialist complete"),
 				},
@@ -1324,7 +1305,7 @@ const D17: Scenario = {
 						],
 					},
 				},
-				waitAgain,
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "status" })] },
 		},
@@ -1564,11 +1545,6 @@ const D18: Scenario = {
 				{
 					when: '"channel":"main"',
 					whenAny: "D18-EXACT-READ",
-					reply: { tools: [tool("swarm_wait", {})] },
-				},
-				{
-					when: "end_turn",
-					whenAny: "D18-EXACT-READ",
 					reply: { text: "Exact cross-gen fork standing by." },
 				},
 				// Gen 1 specialist: post done and stand by.
@@ -1581,12 +1557,6 @@ const D18: Scenario = {
 				},
 				{
 					when: '"channel":"main"',
-					whenAny: "D18-GEN1-TASK",
-					whenNot: "D18-EXACT-READ",
-					reply: { tools: [tool("swarm_wait", {})] },
-				},
-				{
-					when: "end_turn",
 					whenAny: "D18-GEN1-TASK",
 					whenNot: "D18-EXACT-READ",
 					reply: { text: "Gen 1 specialist standing by." },
@@ -1630,19 +1600,19 @@ const D18: Scenario = {
 					reply: { text: "D18 complete." },
 				},
 				{
-					when: '"error":"Cannot finish:',
-					reply: { tools: [tool("swarm_wait", {})] },
+					when: REFUSED,
+					reply: { text: "WAITING" },
 				},
 				{
-					when: "^tool:",
+					when: LATER,
 					whenAny: "EXACT-ARCHIVE-READ-OK[\\s\\S]*COLD-ARCHIVE-READ-OK|COLD-ARCHIVE-READ-OK[\\s\\S]*EXACT-ARCHIVE-READ-OK",
 					whenNot: '"added":|"error":"Cannot finish:',
 					reply: finish("d18 archive lineage verified"),
 				},
 				// Coordinator: Gen 1 done -> finish Swarm #1.
 				{
-					when: "^tool:",
-					whenAny: '"agent":"specialist"[^}]*D18-GEN1-DONE',
+					when: LATER,
+					whenAny: "specialist → @you[^#]*D18-GEN1-DONE",
 					whenNot: '"added":|"generation":2|"error":"Cannot finish:',
 					reply: finish("d18 gen 1 complete"),
 				},
@@ -1662,7 +1632,7 @@ const D18: Scenario = {
 						],
 					},
 				},
-				waitAgain,
+				rest,
 			],
 			default: { tools: [tool("swarm", { action: "status" })] },
 		},
@@ -1682,11 +1652,6 @@ const D18: Scenario = {
 				},
 				{
 					when: '"channel":"main"',
-					whenAny: "D18-COLD-READ",
-					reply: { tools: [tool("swarm_wait", {})] },
-				},
-				{
-					when: "end_turn",
 					whenAny: "D18-COLD-READ",
 					reply: { text: "Cold cross-gen fork standing by." },
 				},
@@ -1763,5 +1728,45 @@ const D18: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18];
+const D19: Scenario = {
+	id: "D19",
+	title: "a monitor ticks on its own background sleep; finish ends the next one instead of waiting for it",
+	script: () => ({
+		coord: {
+			rules: [accepted, { when: "\\[swarm\\].*DONE-w", reply: finish("w reported") }, rest],
+			default: {
+				tools: [
+					tool("swarm", { action: "add", name: "w", brief: "take a while", model: "mock/worker-a" }),
+					tool("swarm", { action: "add", role: "monitor", model: "mock/worker-b" }),
+				],
+			},
+		},
+		"worker-a": {
+			rules: [
+				{ when: "You are `w`", reply: { tools: [tool("bash", { command: "sleep 5 && echo SLEPT" })] } },
+				{ when: "^tool: .*SLEPT", reply: { tools: [tool("post_message", { text: "@coordinator [done] DONE-w" })] } },
+			],
+		},
+		"worker-b": {
+			rules: [
+				// Over 1 s: omp reports no background success quicker than that.
+				{ when: "You are `monitor`", reply: { tools: [tool("bash", { command: "sleep 2 &" })] } },
+				{ when: "^(user|developer):", times: 1, reply: { tools: [tool("post_message", { text: "@coordinator [stall] TICK" })] } },
+				{ when: '^tool: \\{"seq":', reply: { tools: [tool("bash", { command: "sleep 293 &", timeout: 300 })] } },
+			],
+		},
+	}),
+	runs: [{ prompt: "watch the swarm" }],
+	check: (c, k) => {
+		k.eq(metrics(c)?.outcome?.value, "complete", "outcome");
+		const b = board(c);
+		const tick = b.findIndex(m => m.agent === "monitor" && m.text.includes("TICK"));
+		k.ok(tick >= 0 && tick < b.findIndex(m => m.text.includes("DONE-w")), "the finished sleep woke the monitor while w worked");
+		k.eq(b.filter(m => m.agent === "monitor").length, 1, "nothing woke the monitor after [done]");
+		k.ok(requests(c, "worker-b").some(q => q.rule === 2), "the monitor started its next timer");
+		k.ok(!coordinatorTranscript(c).includes("Cannot finish"), "the timer did not block finish");
+		k.ok(!running("sleep 293"), "finish ended the timer");
+	},
+};
 
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19];

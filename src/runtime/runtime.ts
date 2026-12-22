@@ -15,14 +15,15 @@ import type {
 	RosterFile,
 	ScoutOverride,
 	StoredSet,
+	WakeMode,
 	WorkspaceMode,
 	WorkspaceRecord,
 } from "../board/types.ts";
 import { LIMITS, raceTimeout, type SwarmEnv, TIMING } from "../env.ts";
 import { messageText } from "./activity.ts";
-import { acknowledge, handoffPrompt, reconcile, release, settleToolDelivery, wakePendingFor } from "./delivery.ts";
-import { completionCurrent, completionLabel, decide, declareIncomplete, doneMarker, evaluateQuiescence, liveTaskWork, liveWorkReason, owed, recordGateCompletion } from "./gate.ts";
-import { type Member, memberFromRecord, Member as MemberClass, type Op, type OpKind, preferredAgentId, roleDefaultMode } from "./member.ts";
+import { acknowledge, cancelRoute, handoffPrompt, reconcile, release, route, settleToolDelivery, wakePendingFor } from "./delivery.ts";
+import { completionCurrent, completionLabel, coordinatorStopped, decide, declareIncomplete, doneMarker, evaluateQuiescence, liveTaskWork, liveWorkReason, owed, recordGateCompletion, recordOutcome } from "./gate.ts";
+import { type Member, memberFromRecord, Member as MemberClass, type Op, type OpKind, preferredAgentId } from "./member.ts";
 import { applyCoordinatorSwitch, QuotaCache } from "./models.ts";
 import {
 	type CoordinatorPort,
@@ -43,12 +44,11 @@ import {
 	WorkerStartupUnstopped,
 } from "./ports.ts";
 import { compactedReminder, deliveryIdOf, isTerminalWorkerReport, onWorkerEvent } from "./settle.ts";
-import { claim, standsByAtTurnEnd, turnEndModel } from "./waits.ts";
 import { addWorktree, cwdInside, type DisposeResult, discardFreshWorktree, disposeWorkspace, type GitRunner, type PreparedGroup, prepareGroup, verifyWorktree, workspaceScope } from "./workspace.ts";
 import { autobioProfileMarkdown, autobioProfileName, directMessageText, forkPinMarker, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { describeBase } from "./workspace.ts";
-import { DEFAULT_WORKER_TOOLS, HARD_EXCLUDED_TOOLS, hasKey, NARRATOR_TOOLS } from "../env.ts";
+import { DEFAULT_WORKER_TOOLS, HARD_EXCLUDED_TOOLS, hasKey, MONITOR_TOOLS, NARRATOR_TOOLS } from "../env.ts";
 
 export interface Outcome {
 	value: "complete" | "complete_with_abandonment" | "quiescent_no_done" | "incomplete" | "coordinator_failed" | "aborted";
@@ -134,9 +134,9 @@ export interface MergeOutcome {
 }
 const MEMBER_TOOLS_BY_ROLE: Record<Role, readonly string[]> = {
 	coordinator: [],
-	worker: ["swarm", "post_message", "read_board", "swarm_wait"],
-	narrator: ["read_board", "swarm_wait"],
-	monitor: ["read_board", "swarm_wait", "post_message"],
+	worker: ["swarm", "post_message", "read_board"],
+	narrator: ["read_board"],
+	monitor: ["read_board", "post_message"],
 };
 
 class OpCancelled extends Error {}
@@ -170,7 +170,12 @@ export class SwarmRuntime {
 	epoch = 0;
 	outcome: Outcome | null = null;
 	readonly gate = { refusals: 0, waiting: false };
-	readonly stall = { timer: undefined as Timer | undefined, counts: new Map<string, number>(), interactiveStalled: false };
+	/**
+	 * The coordinator's one wake for the end of the work it left behind: `armed` when its turn ended
+	 * with work or unread results, or a finish was refused; `told` once that wake was a stall note;
+	 * `stalled` when it then stopped again with nothing running.
+	 */
+	readonly stall = { timer: undefined as Timer | undefined, armed: undefined as "work" | "finish" | undefined, told: false, stalled: false };
 	readonly metrics = { gate_refusals: 0, stall_wakes: 0 };
 	closing = false;
 	finishing = false;
@@ -190,6 +195,9 @@ export class SwarmRuntime {
 	#quiescenceQueued = false;
 	#rootShutdownHadLiveWork = false;
 	#mainAwaiting = false;
+	#mainStopReason: string | undefined;
+	/** Releases the job that keeps a headless run open between the coordinator's turns. */
+	#hold: (() => void) | undefined;
 	#printWakeReleased = false;
 	#noticeSeq = 0;
 	#spendNotified = false;
@@ -213,7 +221,7 @@ export class SwarmRuntime {
 		this.factory = deps.makeFactory(this.sid);
 		this.coordinator = new MemberClass("coordinator", "coordinator", { mode: "inherit", path: binding.cwd }, "idle");
 		// The first swarm tool can create the runtime after the coordinator's agent_start.
-		if (!binding.headless && binding.isStreaming()) {
+		if (binding.isStreaming()) {
 			this.coordinator.phase = "working";
 			this.coordinator.runId = 1;
 			this.coordinator.stats.runs = 1;
@@ -278,6 +286,7 @@ export class SwarmRuntime {
 			if (!rec || typeof rec !== "object") continue;
 			if (name === "coordinator") {
 				this.coordinator.restoreReadState(rec);
+				this.coordinator.restoreWakeMode(rec);
 				this.coordinator.lastNudgedSeq = Number(rec.last_nudged_seq) || 0;
 				this.coordinator.restoreStats(rec);
 				continue;
@@ -300,7 +309,6 @@ export class SwarmRuntime {
 			if (m.role === "coordinator") continue;
 			if (!m.killed) {
 				m.phase = "stopped";
-				m.wakeMode = roleDefaultMode(m.role);
 				if (!m.conversationId && !m.failure)
 					m.failure = { kind: "start", text: "the process ended before this member's session existed", at: new Date().toISOString(), at_seq: head, count: 1 };
 			}
@@ -350,10 +358,55 @@ export class SwarmRuntime {
 			this.#quiescenceQueued = true;
 			queueMicrotask(() => {
 				this.#quiescenceQueued = false;
-				if (!this.closing) evaluateQuiescence(this);
+				if (this.closing) return;
+				if (this.stall.armed && completionCurrent(this)) this.stall.armed = undefined;
+				this.#syncHold();
+				evaluateQuiescence(this);
 			});
 		}
 		this.keepAlive();
+	}
+
+	/** Whether a headless run stays open, so that a wake can reach the idle coordinator. */
+	get held(): boolean {
+		return this.#hold !== undefined;
+	}
+
+	/** omp ends a headless run with the coordinator's turn unless a job of its own is running. */
+	#syncHold(): void {
+		if (!this.binding.headless) return;
+		const c = this.coordinator;
+		const wakeInFlight = !!c.delivery || c.reminders.swarm !== undefined;
+		if (!wakeInFlight && (this.outcome?.terminal || (this.stall.armed === undefined && decide(this) === "ALLOW"))) {
+			this.#releaseHold();
+			return;
+		}
+		if (this.#hold || (c.phase === "idle" && !c.awaiting)) return;
+		const hold = this.binding.holdRun(() => {
+			if (this.#hold !== hold) return;
+			// Cancelled from outside: take a new hold if the run still needs one.
+			this.#hold = undefined;
+			this.changed();
+		});
+		this.#hold = hold;
+		if (this.#hold && c.phase === "idle") {
+			// The run was already paused, on work of the coordinator's own.
+			coordinatorStopped(this);
+			reconcile(this, c);
+		}
+	}
+
+	#releaseHold(): void {
+		const release = this.#hold;
+		this.#hold = undefined;
+		release?.();
+	}
+
+	/** Every wake of a held headless coordinator failed: end the run rather than hang. */
+	coordinatorUnreachable(why: string): void {
+		declareIncomplete(this, `the coordinator could not be woken (${why})`);
+		delete this.coordinator.reminders.swarm;
+		this.changed();
 	}
 
 	/** Activity-only changes (steps, activity line, spend) are coalesced to at most 4 per second. */
@@ -597,11 +650,11 @@ export class SwarmRuntime {
 	// Keep-alive, progress budgets, stuck detection
 	// -------------------------------------------------------------------------
 
-	/** One ref'd interval while any waiter, operation or gate wait exists (§6.2). */
+	/** One ref'd interval while any run, operation or gate wait exists (§6.2). */
 	keepAlive(): void {
 		const needed =
 			!this.closing &&
-			(this.gate.waiting || [...this.members.values()].some(m => !!m.waiter || !!m.op || m.awaiting || m.phase === "working" || m.phase === "starting"));
+			(this.gate.waiting || [...this.members.values()].some(m => !!m.op || m.awaiting || m.phase === "working" || m.phase === "starting"));
 		if (needed && !this.#keepAlive) this.#keepAlive = setInterval(() => this.#tick(), TIMING.keepAliveMs);
 		else if (!needed && this.#keepAlive) {
 			clearInterval(this.#keepAlive);
@@ -613,10 +666,7 @@ export class SwarmRuntime {
 		if (this.closing) return;
 		const now = Date.now();
 		for (const m of this.members.values()) {
-			if (m.role !== "worker" || m.killed) continue;
-			const waiter = m.waiter;
-			if (waiter && m.session?.wakeSources?.queued) claim(this, m, waiter.id, "job");
-			if (m.phase !== "working" || m.stuckNotified) continue;
+			if (m.role !== "worker" || m.killed || m.phase !== "working" || m.stuckNotified) continue;
 			if (m.tracker.lastEventAt && now - m.tracker.lastEventAt > TIMING.stuckMs) {
 				m.stuckNotified = true;
 				this.noticeToCoordinator(m, "stuck", `${m.name} has shown no activity for ${Math.round(TIMING.stuckMs / 60_000)} minutes while working.`);
@@ -624,7 +674,7 @@ export class SwarmRuntime {
 		}
 		if (!this.binding.headless || this.outcome?.terminal) return;
 		const c = this.coordinator;
-		if ((c.phase === "parked" || this.gate.waiting) && this.noProgressExceeded())
+		if ((this.gate.waiting || (this.held && c.phase !== "working")) && this.noProgressExceeded())
 			declareIncomplete(this, `no progress for ${this.env.noProgressSeconds} s`);
 		else if (this.deadlineExceeded()) declareIncomplete(this, `run deadline of ${this.env.deadlineSeconds} s passed`);
 	}
@@ -680,7 +730,7 @@ export class SwarmRuntime {
 	 */
 	#detachForAbandon(m: Member, session: WorkerSession, timedOut: boolean): Promise<void> {
 		if (m.session !== session) return Promise.resolve();
-		this.#detachMember(m, "aborted");
+		this.#detachMember(m);
 		m.phase = "stopped";
 		if (timedOut)
 			m.failure = { kind: "error", text: "did not stop when finish abandoned its work", at: new Date().toISOString(), at_seq: this.board.head, count: (m.failure?.count ?? 0) + 1 };
@@ -702,8 +752,7 @@ export class SwarmRuntime {
 			target.notices.shift();
 			target.droppedNotices++;
 		}
-		if (target.waiter) claim(this, target, target.waiter.id, "notice");
-		else reconcile(this, target);
+		route(this, target);
 		this.changed();
 	}
 
@@ -766,40 +815,30 @@ export class SwarmRuntime {
 	#wakeEngine(p: BoardMessage): { woke: string[]; stopped: string[] } {
 		const woke: string[] = [];
 		const stopped: string[] = [];
+		const done = p.ring.mentions.size === 0 && this.board.donePosts().at(-1) === p.seq;
 		for (const m of this.members.values()) {
 			if (m.name === p.agent || m.killed || m.phase === "starting" || m.op) continue;
 			if (m.role === "worker" && this.finishing) continue;
-			const rings = (mode: string): boolean => (mode === "mentions" ? p.ring.mentions.has(m.name) : p.ring.sees.has(m.name));
-			if (m.phase === "parked" && m.waiter) {
-				if (rings(m.waiter.mode)) {
-					m.lastNudgedSeq = p.seq;
-					if (claim(this, m, m.waiter.id, "post", { trigger: p.seq })) woke.push(m.name);
+			const mode = m.phase === "working" ? "mentions" : m.idleWakeMode;
+			if (!(mode === "mentions" ? p.ring.mentions : p.ring.sees).has(m.name)) continue;
+			if (m.phase === "stopped") {
+				if (done) continue; // Finished work revives nobody, and a notice would reopen it.
+				// SW-09: a post never starts an unattended agent; revival needs swarm{action:"revive"} (exec).
+				stopped.push(m.name);
+				if (!m.reviveNoticeSent) {
+					m.reviveNoticeSent = true;
+					this.coordinatorNotice(
+						"revive_needed",
+						`${m.name} is stopped and has unread posts addressed to it (#${p.seq}); swarm{action:"revive", name:"${m.name}"} starts it again.`,
+					);
 				}
-			} else if (m.phase === "idle") {
-				if (rings(roleDefaultMode(m.role))) {
+			} else if (m.phase === "idle" || m.phase === "working") {
+				if (m.phase === "idle") {
 					m.lastNudgedSeq = p.seq;
 					if (m.failure) m.retryToken = true;
-					m.redeliveryExhausted = false;
-					reconcile(this, m);
-					if (m.delivery) woke.push(m.name);
 				}
-			} else if (m.phase === "working" && rings("mentions")) {
 				m.redeliveryExhausted = false;
-				const previous = m.delivery;
-				reconcile(this, m);
-				if (!previous && m.delivery) woke.push(m.name);
-			} else if (m.phase === "stopped") {
-				if (rings(roleDefaultMode(m.role))) {
-					// SW-09: a post never starts an unattended agent; revival needs swarm{action:"revive"} (exec).
-					stopped.push(m.name);
-					if (!m.reviveNoticeSent) {
-						m.reviveNoticeSent = true;
-						this.coordinatorNotice(
-							"revive_needed",
-							`${m.name} is stopped and has unread posts addressed to it (#${p.seq}); swarm{action:"revive", name:"${m.name}"} starts it again.`,
-						);
-					}
-				}
+				if (route(this, m)) woke.push(m.name);
 			}
 		}
 		return { woke, stopped };
@@ -891,11 +930,9 @@ export class SwarmRuntime {
 			off();
 			off = undefined;
 		}
-		const onAdmitted = (): void => {
+		const sent = session.steer(dmText, images, () => {
 			admitted = true;
-			if (m.gen === gen && m.waiter) claim(this, m, m.waiter.id, "interrupted");
-		};
-		const sent = session.steer(dmText, images, onAdmitted);
+		});
 		void sent.then(
 			accepted => {
 				if (!accepted) {
@@ -1099,7 +1136,7 @@ export class SwarmRuntime {
 					: (forkSourceMember?.autobio ?? group.fork?.archived?.autobio ?? false);
 			const inheritedPrefix = m.autobio && !!group.fork ? sourceAutobio : false;
 			m.inheritedPrefix = inheritedPrefix;
-			const contract = this.#appendPrompt(m, ws, model);
+			const contract = this.#appendPrompt(m, ws);
 			let autobio: CreateWorkerOptions["autobio"];
 			if (m.autobio) {
 				const profilePath = this.#autobioProfilePath(m.name);
@@ -1247,7 +1284,7 @@ export class SwarmRuntime {
 			// Construction failed: free the name and slot; remove a worktree nobody used.
 			if (m.session) {
 				const live = m.session;
-				this.#detachMember(m, "closing");
+				this.#detachMember(m);
 				op.disposal = live.dispose();
 				if (await settleWithin(op.disposal, TIMING.killStopMs)) op.disposal = undefined;
 				if (m.killed || this.closing) {
@@ -1280,7 +1317,7 @@ export class SwarmRuntime {
 		let builtins: readonly string[];
 		if (role === "worker") builtins = this.env.workerTools ?? DEFAULT_WORKER_TOOLS;
 		else if (role === "narrator") builtins = NARRATOR_TOOLS;
-		else builtins = [];
+		else builtins = MONITOR_TOOLS;
 		const allowed = builtins.filter(t => !hasKey(HARD_EXCLUDED_TOOLS, t) && active.has(t));
 		return [...new Set([...allowed, ...MEMBER_TOOLS_BY_ROLE[role]])];
 	}
@@ -1293,7 +1330,7 @@ export class SwarmRuntime {
 		return join(this.dir, "forks", `${name}.json`);
 	}
 
-	#appendPrompt(m: Member, ws: WorkspaceRecord, model: ModelInfo | undefined): string {
+	#appendPrompt(m: Member, ws: WorkspaceRecord): string {
 		const contract = workerContract({
 			name: m.name,
 			addedBy: m.addedBy,
@@ -1301,8 +1338,7 @@ export class SwarmRuntime {
 			cwd: ws.path,
 			baseDesc: describeBase(ws),
 			swarmDir: this.dir,
-			backgroundJobs: m.role === "worker",
-			turnEndStandby: m.autobio || turnEndModel(model),
+			backgroundJobs: m.role !== "narrator",
 			autobio: m.autobio,
 			inheritedPrefix: m.inheritedPrefix,
 		});
@@ -1373,10 +1409,9 @@ export class SwarmRuntime {
 				m.agentId = identity.agentId;
 				m.conversationId = identity.sessionId;
 				m.sessionFile = identity.sessionFile ? basename(identity.sessionFile) : m.sessionFile;
-				if (m.phase === "parked") m.lastPark = { mode: m.wakeMode, since: m.waitSince, until: m.waitUntil };
 				const pending = m.opSettled;
 				this.#trackDrain(m, closed.finally(async () => { await pending; }));
-				this.#detachMember(m, "closing");
+				this.#detachMember(m);
 				m.phase = "stopped";
 				this.flushStructural();
 				this.changed();
@@ -1393,7 +1428,7 @@ export class SwarmRuntime {
 		}, () => { drain.pending = false; });
 	}
 
-	#detachMember(m: Member, reason: "closing" | "killed" | "aborted"): void {
+	#detachMember(m: Member): void {
 		m.gen++;
 		m.awaiting = false;
 		m.runSawError = false;
@@ -1412,13 +1447,9 @@ export class SwarmRuntime {
 		m.foldPauseRunId = -1;
 		m.terminalReportRunId = -1;
 		m.terminalReportEpoch = -1;
-		m.standbyRunId = -1;
-		m.standbyEpoch = -1;
 		delete m.reminders.resume;
 		delete m.reminders.fold;
-		clearTimeout(m.reconcileTimer);
-		m.reconcileTimer = undefined;
-		if (m.waiter) claim(this, m, m.waiter.id, reason);
+		cancelRoute(m);
 		m.session = undefined;
 	}
 
@@ -1431,7 +1462,7 @@ export class SwarmRuntime {
 			m.killedAt = new Date().toISOString();
 			m.killedSeq = this.board.head;
 			m.notices = [];
-			this.#detachMember(m, "killed");
+			this.#detachMember(m);
 			m.phase = "killed";
 			this.flushStructural();
 			const confirmed = stop().then(() => { m.stoppedCleanly = true; });
@@ -1560,7 +1591,7 @@ export class SwarmRuntime {
 				onOwnedUsage: (bill, kind) => this.#recordMeasuredUsage(m, bill.usage, bill.provider, bill.model, kind),
 				toolNames,
 				customTools: this.deps.makeMemberTools(this, m, op.gen),
-				appendSystemPrompt: this.#appendPrompt(m, m.workspace, model),
+				appendSystemPrompt: this.#appendPrompt(m, m.workspace),
 				mode: { kind: "revive", file, conversationId: m.conversationId },
 				enableLsp: m.role === "worker",
 				autobio: m.autobio
@@ -1600,12 +1631,10 @@ export class SwarmRuntime {
 		m.redeliveryExhausted = false;
 		m.redeliveryAttempts = 0;
 		m.notBefore = 0;
-		const endsTurn = standsByAtTurnEnd(this, m);
 		if (m.role === "worker") {
-			m.reminders.resume = `You are live again. Background jobs from the previous session are not resumed (including native scouts); check their outputs before restarting work. For standby, ${endsTurn ? "end your turn" : "call untimed swarm_wait{}"}.`;
+			m.reminders.resume = "You are live again. Background jobs from the previous session are not resumed (including native scouts); check their outputs before restarting work. For standby, end your turn.";
 		} else if (m.briefPresented) {
-			// The monitor's waits are timed, so they keep parking.
-			m.reminders.resume = `You are live again. Unless the posts below need action, ${endsTurn && m.role === "narrator" ? "end your turn" : "call swarm_wait again"}.`;
+			m.reminders.resume = `You are live again${m.role === "monitor" ? ", but your timer is gone" : ""}. Continue in your role.`;
 		}
 		this.flushStructural();
 		handoffPrompt(this, m);
@@ -1640,7 +1669,7 @@ export class SwarmRuntime {
 			m.reminders.resume !== undefined ||
 			m.reminders.fold !== undefined ||
 			m.pendingSteers > 0 ||
-			(m.phase !== "idle" && m.phase !== "parked") ||
+			m.phase !== "idle" ||
 			m.hostWorking ||
 			m.session.isStreaming ||
 			m.session.hasPendingSteering ||
@@ -1722,7 +1751,11 @@ export class SwarmRuntime {
 			const o = owed(this);
 			if (live.length || o.posts.length || o.notices) {
 				const parts: string[] = [];
-				if (live.length) parts.push(live.map(m => liveWorkReason(m, true)).join(" "));
+				if (live.length) {
+					this.stall.armed = "finish";
+					parts.push(live.map(liveWorkReason).join(" "));
+					parts.push("End your turn; you are woken when that work is over, then retry (post to a worker by name to cut it short). Pass abandon:true only to cancel it.");
+				}
 				if (o.posts.length || o.notices) {
 					const unread = [o.posts.length ? `posts ${o.posts.map(s => `#${s}`).join(", ")}` : "", o.notices ? `${o.notices} notices` : ""].filter(Boolean);
 					parts.push(`Read unread ${unread.join(" and ")} before retrying.`);
@@ -1731,6 +1764,7 @@ export class SwarmRuntime {
 			}
 			const r = this.commitPost(this.coordinator, `[done] ${summary}`);
 			if ("error" in r) return r;
+			this.#afterDone(r.msg.seq);
 			return { seq: r.msg.seq, abandoned: [] };
 		}
 		this.finishing = true;
@@ -1749,7 +1783,6 @@ export class SwarmRuntime {
 				let was: string;
 				if (m.op) was = m.op.kind === "start" ? "starting" : m.op.kind === "revive" ? "reviving" : m.op.kind === "merge" ? "merging" : "switching";
 				else if (m.phase === "stopped") was = "stopped";
-				else if (m.phase === "parked") was = m.waiter?.deadline !== undefined ? "waiting with a timeout" : asyncWork ? "in swarm_wait with background work" : pendingSteer ? "pending direct message" : "";
 				else if (asyncWork) was = m.hostWorking || m.phase === "working" ? "working with pending background work" : "waiting on background work";
 				else if (m.phase === "idle") was = pendingSteer ? "pending direct message" : m.delivery || m.reconcileTimer || m.reminders.resume !== undefined || m.reminders.fold !== undefined ? "about to be woken" : m.nudgePending ? "owed a nudge" : "";
 				else was = "working";
@@ -1779,16 +1812,14 @@ export class SwarmRuntime {
 					clearTimeout(d.receiptTimer);
 					m.delivery = undefined;
 				}
-				clearTimeout(m.reconcileTimer);
-				m.reconcileTimer = undefined;
+				cancelRoute(m);
 				m.nudgePending = false;
 				m.autobioNudgeRunId = -1;
 				m.foldPauseRunId = -1;
 				delete m.reminders.resume;
 				delete m.reminders.fold;
 				m.notices = [];
-				if (m.waiter && m.waiter.deadline !== undefined) claim(this, m, m.waiter.id, "aborted");
-				const running = m.phase === "working" || m.phase === "resuming" || m.phase === "starting" || m.phase === "switching";
+				const running = m.phase === "working" || m.phase === "starting" || m.phase === "switching";
 				if (session && (running || sendInFlight || session.isStreaming)) {
 					// Stopped means idle: abort, then wait for the run to settle, bounded.
 					stops.push({ m, session, item, settled: settleWithin(session.abort().then(() => session.waitForIdle()), Math.max(0, deadlineAt - Date.now())) });
@@ -1818,16 +1849,28 @@ export class SwarmRuntime {
 				if (m.role === "worker" && !m.killed) {
 					m.wakeFloor = Math.max(m.wakeFloor, r.msg.seq);
 					m.pruneAddressedRead();
-					if (m.phase !== "stopped" && !m.op && !m.waiter) m.phase = m.hostWorking ? "working" : "idle";
+					if (m.phase !== "stopped" && !m.op) m.phase = m.hostWorking ? "working" : "idle";
 				}
 			}
 			c.wakeFloor = Math.max(c.wakeFloor, r.msg.seq);
 			c.pruneAddressedRead();
+			this.#afterDone(r.msg.seq);
 			this.flushStructural();
 			return { seq: r.msg.seq, abandoned };
 		} finally {
 			this.finishing = false;
 			this.changed();
+		}
+	}
+
+	/** The swarm is done at `seq`: the coordinator awaits nothing, and monitors drop their timers and backlog. */
+	#afterDone(seq: number): void {
+		this.stall.armed = undefined;
+		for (const m of this.workersOf("monitor")) {
+			m.wakeFloor = Math.max(m.wakeFloor, seq);
+			m.pruneAddressedRead();
+			cancelRoute(m);
+			m.session?.cancelBackgroundWork();
 		}
 	}
 
@@ -1863,6 +1906,16 @@ export class SwarmRuntime {
 		return r;
 	}
 
+	/** Unlike a subscription this changes nobody's view, so it is roster state, not a board record. */
+	setWakeMode(targets: readonly Member[], mode: WakeMode): void {
+		for (const m of targets) {
+			m.wakeMode = mode;
+			reconcile(this, m);
+		}
+		this.flushStructural();
+		this.changed();
+	}
+
 	setTitle(title: string): void {
 		this.title = title;
 		this.flushStructural();
@@ -1895,7 +1948,13 @@ export class SwarmRuntime {
 		c.runId++;
 		c.stats.runs++;
 		c.awaiting = false;
-		if (c.phase !== "parked" && c.phase !== "resuming" && c.phase !== "switching") c.phase = "working";
+		if (c.phase === "idle" || c.phase === "starting") {
+			// Awake again, whoever woke it: the note for its last stop is moot unless it is what arrived.
+			this.stall.armed = undefined;
+			this.stall.stalled = false;
+			if (!c.delivery?.reminderKeys.includes("swarm")) delete c.reminders.swarm;
+		}
+		if (c.phase !== "switching") c.phase = "working";
 		this.changed();
 		reconcile(this, c);
 	}
@@ -1909,7 +1968,8 @@ export class SwarmRuntime {
 		c.tracker.touch();
 		this.changedActivity();
 		if (msg.role === "assistant") {
-			if (!this.binding.headless && msg.stopReason === "error") c.runSawError = true;
+			this.#mainStopReason = msg.stopReason;
+			if (msg.stopReason === "error") c.runSawError = true;
 			c.tracker.onAssistant(msg);
 			this.recordUsage(c, msg);
 			return;
@@ -1927,7 +1987,7 @@ export class SwarmRuntime {
 
 	onMainAutoRetryEnd(success: boolean): void {
 		const c = this.coordinator;
-		if (!success || this.binding.headless || !c.runSawError) return;
+		if (!success || !c.runSawError) return;
 		c.runSawError = false;
 		reconcile(this, c);
 	}
@@ -1945,13 +2005,18 @@ export class SwarmRuntime {
 	onMainAgentEnd(ev: { willContinue?: boolean; awaitingAsyncWork?: boolean; mayResume?: boolean }): void {
 		if (ev.willContinue) {
 			this.#mainAwaiting = this.binding.headless && ev.awaitingAsyncWork === true;
-			if (!this.binding.headless && ev.awaitingAsyncWork && this.coordinator.phase === "working") {
-				const c = this.coordinator;
-				c.awaiting = true;
-				c.phase = "idle";
-				this.changed();
-				this.#resumeCoordinator(c);
-			}
+			const c = this.coordinator;
+			if (!ev.awaitingAsyncWork || c.phase !== "working") return;
+			// Another trigger's run can pause before this wake reached it. A queued aside stays owned by the host.
+			if (c.delivery && !c.delivery.addressedSeqs) release(this, c, "the loop paused before the wake was received");
+			c.awaiting = true;
+			c.phase = "idle";
+			c.redeliveryExhausted = false;
+			if (this.binding.headless && (this.#mainStopReason === "error" || this.#mainStopReason === "aborted"))
+				recordOutcome(this, "coordinator_failed", `the coordinator's turn ended with ${this.#mainStopReason}`, true);
+			coordinatorStopped(this);
+			this.changed();
+			this.#resumeCoordinator(c);
 			return;
 		}
 		const endedWithoutResult = this.#mainAwaiting;
@@ -1963,8 +2028,9 @@ export class SwarmRuntime {
 			c.tracker.touch();
 			c.tracker.onRunEnd();
 			if (c.delivery) release(this, c, "the run ended before the wake was received");
-			if (c.phase !== "parked" && c.phase !== "switching") c.phase = "idle";
+			if (c.phase !== "switching") c.phase = "idle";
 			c.redeliveryExhausted = false;
+			coordinatorStopped(this);
 			this.changed();
 		} else if (!this.binding.headless) return;
 		if (this.binding.headless) {
@@ -1973,7 +2039,7 @@ export class SwarmRuntime {
 				else if (this.deadlineExceeded()) declareIncomplete(this, `run deadline of ${this.env.deadlineSeconds} s passed`);
 				else this.binding.sendWake({
 					customType: "swarm-gate-reminder",
-					content: "[swarm] Your native background work ended without waking you. Call swarm_wait{} to continue supervising the swarm, then finish when the work is done.",
+					content: "[swarm] Your native background work ended without waking you, and the swarm still has work. End your turn to wait for it, then finish when the work is done.",
 					display: false, details: {},
 				});
 			}
@@ -1987,11 +2053,16 @@ export class SwarmRuntime {
 	}
 
 	#resumeCoordinator(c: Member): void {
-		if (c.phase === "switching") return;
+		if (c.phase === "switching" || this.outcome?.terminal) return;
 		if (this.coordinatorSwitch) {
 			c.phase = "switching";
 			void applyCoordinatorSwitch(this).then(
-				res => { if (res && res.state !== "ok") this.coordinatorNotice("external_change", res.text.replace(/^\[swarm\] /, "")); },
+				res => {
+					// As in the stop-gate: no headless turn may start while setModel is still mutating.
+					if (this.binding.headless && res?.state === "pending")
+						declareIncomplete(this, `the coordinator's model switch did not finish within ${TIMING.coordinatorSwitchMs / 1000} s`);
+					else if (res && res.state !== "ok") this.coordinatorNotice("external_change", res.text.replace(/^\[swarm\] /, ""));
+				},
 				err => this.coordinatorNotice("external_change", `Your model switch failed: ${err instanceof Error ? err.message : String(err)}`),
 			).finally(() => {
 				if (c.phase === "switching") c.phase = this.binding.isStreaming() ? "working" : "idle";
@@ -2023,7 +2094,6 @@ export class SwarmRuntime {
 		this.epoch++;
 		this.onMainTranscriptReset();
 		if (c.delivery) release(this, c, "the conversation was cleared");
-		if (c.waiter) claim(this, c, c.waiter.id, "closing");
 		c.reminders.restored = "Your conversation was cleared; the swarm continues. read_board{since:0} catches you up.";
 		this.changed();
 	}
@@ -2047,7 +2117,7 @@ export class SwarmRuntime {
 			channels: this.channelsView(m),
 			default_channel: this.defaultChannel(m),
 			workspace: describeWorkspace(m.workspace),
-			wake_mode: m.phase === "parked" ? m.wakeMode : roleDefaultMode(m.role),
+			wake_mode: m.wakeMode,
 			last_read_seq: m.lastReadSeq,
 			unread: this.board.uiUnread(m.name, m.role, m.lastReadSeq, m.addressedRead),
 			owed: m.killed ? [] : wakePendingFor(this, m).map(p => p.seq),
@@ -2113,7 +2183,8 @@ export class SwarmRuntime {
 		clearTimeout(this.stall.timer);
 		clearInterval(this.#keepAlive);
 		this.#keepAlive = undefined;
-		// Checkpoint first, so parks and states are recorded as they were (last_park on reload).
+		this.#releaseHold();
+		// Checkpoint first, so states are recorded as they were.
 		const roster = this.rosterSnapshot();
 		this.#writeRoster(true, roster);
 		this.writeMetrics();
@@ -2121,8 +2192,7 @@ export class SwarmRuntime {
 		for (const m of this.members.values()) {
 			this.#cancelOp(m);
 			m.awaiting = false;
-			if (m.waiter) claim(this, m, m.waiter.id, "closing");
-			clearTimeout(m.reconcileTimer);
+			cancelRoute(m);
 			const d = m.delivery;
 			if (d) clearTimeout(d.receiptTimer);
 			m.unsubscribe?.();
@@ -2145,7 +2215,7 @@ export class SwarmRuntime {
 		} finally {
 			if (this.#lateUsage) {
 				// Drain can finish a real request. Update only totals in the
-				// pre-fence checkpoint, not the intentionally claimed waits/cursors.
+				// pre-fence checkpoint, not states or cursors.
 				for (const [name, m] of this.members) {
 					const saved = roster.members[name]?.stats;
 					if (saved) {
