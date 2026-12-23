@@ -193,6 +193,8 @@ export interface HarnessOptions {
 	root?: string;
 	sid?: string;
 	cwd?: string;
+	/** Where the bundled role skills are read from (default: this repository). */
+	packageDir?: string;
 }
 
 let callSeq = 0;
@@ -222,7 +224,7 @@ export class Harness {
 			makeFactory: () => this.factory,
 			caps: fakeCaps,
 			makeMemberTools: (rt, m, gen) => makeMemberTools(rt, m, gen, { schemas: this.schemas, caps: fakeCaps, binding: () => rt.binding }),
-			packageDir: REPO,
+			packageDir: opts.packageDir ?? REPO,
 			defaultsDir: join(this.root, "defaults"),
 			env,
 			git: defaultGit,

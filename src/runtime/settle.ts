@@ -26,7 +26,7 @@ function isFoldPauseEligible(m: Member, runId: number, stop: string | undefined,
 	return (
 		nudged &&
 		m.autobio &&
-		m.role === "worker" &&
+		m.isTask &&
 		stop === "stop" &&
 		m.stats.posts === m.postsAtAutobioNudge &&
 		!(m.terminalReportRunId === runId && m.terminalReportEpoch === m.workEpoch)
@@ -37,7 +37,7 @@ function isFoldPauseEligible(m: Member, runId: number, stop: string | undefined,
 function nudgeDue(rt: SwarmRuntime, m: Member): boolean {
 	const c = m.cycle;
 	return (
-		!rt.closing && m.role === "worker" && !!c && (c.cause === "brief" || c.direct) && !c.posted
+		!rt.closing && m.isTask && !!c && (c.cause === "brief" || c.direct) && !c.posted
 		&& !m.awaiting && !m.session?.wakeSources
 	);
 }
@@ -64,7 +64,7 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 		return;
 	}
 	if (msg?.role === "custom" && msg.customType === "autobio-nudge") {
-		if (ev.type === "message_end" && m.autobio && m.role === "worker") {
+		if (ev.type === "message_end" && m.autobio && m.isTask) {
 			m.autobioNudgeRunId = m.runId;
 			m.postsAtAutobioNudge = m.stats.posts;
 		}
@@ -92,7 +92,7 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 			m.runId++;
 			m.stats.runs++;
 			if (m.phase === "starting" || m.phase === "idle") m.phase = "working";
-			if (m.role === "worker") rt.progress();
+			if (m.isTask) rt.progress();
 			rt.changed();
 			reconcile(rt, m);
 			return;
@@ -117,7 +117,7 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 		case "tool_execution_end": {
 			if (!("toolCallId" in ev)) return;
 			settleToolDelivery(rt, m, ev.toolCallId, "isError" in ev && ev.isError === true);
-			if (m.role === "worker") rt.progress();
+			if (m.isTask) rt.progress();
 			return;
 		}
 		case "turn_end":
@@ -242,7 +242,7 @@ export function settleRun(rt: SwarmRuntime, m: Member, error?: string): void {
 		!m.delivery.addressedSeqs;
 	if (m.delivery && !keepFoldDelivery) release(rt, m, "the run ended before the wake was received");
 	if (m.op?.kind === "switch") return;
-	if (m.role === "worker") rt.progress();
+	if (m.isTask) rt.progress();
 	if (keepFoldDelivery) {
 		m.failure = null;
 		m.retryToken = false;

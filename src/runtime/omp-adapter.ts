@@ -41,6 +41,7 @@ import { type ImageContent, type Model, type Tool, toolWireSchema, validateToolA
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { DEFAULT_SCOUT_EFFORT, isScoutEffort, MEMBER_TOOL_NAMES, raceTimeout, SCOUT_EFFORTS, TIMING } from "../env.ts";
 import { readBoundedSessionHeaderMeta } from "../board/archive.ts";
+import { isTaskRole } from "../board/roles.ts";
 import { HubBridge } from "./hub-bridge.ts";
 import { preferredAgentId } from "./member.ts";
 import type { CoordinatorBinding } from "./coordinator.ts";
@@ -2436,11 +2437,11 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					) {
 						liveParentSession = main;
 					}
-				} else if (o.autobio?.forkSourceAgentId && o.autobio.forkSourceConversationId) {
-					const worker = registry.get(o.autobio.forkSourceAgentId)?.session;
+				} else if (o.mode.sourceAgentId) {
+					const worker = registry.get(o.mode.sourceAgentId)?.session;
 					if (
 						worker instanceof AgentSession &&
-						worker.sessionManager.getSessionId() === o.autobio.forkSourceConversationId &&
+						worker.sessionManager.getSessionId() === o.mode.expectedSourceConversationId &&
 						worker.sessionManager.getSessionFile() &&
 						sameRealPath(worker.sessionManager.getSessionFile()!, o.mode.sourceFile)
 					) {
@@ -2461,7 +2462,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				}))
 				: undefined;
 			const scoped = sameRealPath(o.cwd, base.getCwd()) ? base : await base.cloneForCwd(o.cwd);
-			const requestedScout = o.role === "worker" && o.toolNames.includes("task");
+			const requestedScout = isTaskRole(o.role) && o.toolNames.includes("task");
 			const override = requestedScout ? o.scoutOverride : undefined;
 			const effort = isScoutEffort(override?.effort) ? override.effort : DEFAULT_SCOUT_EFFORT;
 			const operatorCap = requestedScout && cfgTaskMaxEffort.get(scoped);
@@ -2483,6 +2484,8 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 				// omp applies maxEffort to worker-supplied model pins, not native
 				// configured selectors. Its ceiling cannot express "off".
 				...(pinCap === "off" ? { "task.perCallModel": "off" } : pinCap ? { "task.maxEffort": pinCap } : {}),
+				// A scout runs at the swarm's scout effort, also under a member that thinks less.
+				...(requestedScout ? { "task.capEffortAtParent": false } : {}),
 				...(jobs ? { "task.enableEffort": false } : {}),
 			});
 			mkdirSync(o.sessionsDir, { recursive: true, mode: 0o700 });

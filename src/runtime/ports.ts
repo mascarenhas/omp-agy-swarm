@@ -2,7 +2,7 @@
 // omp-adapter.ts (worker sessions, thinking caps) and coordinator.ts (the main binding); the
 // integration tests supply scripted ones.
 
-import type { ScoutOverride } from "../board/types.ts";
+import type { MemberRole, ScoutOverride } from "../board/types.ts";
 
 /** A host model, identified by `provider/id`. The runtime never relies on object identity. */
 export interface ModelInfo {
@@ -219,7 +219,14 @@ export interface WorkerSession {
 export type SessionMode =
 	| { kind: "new" }
 	| { kind: "revive"; file: string; conversationId: string }
-	| { kind: "fork"; sourceFile: string; canonicalSourceFile?: string; expectedSourceConversationId?: string };
+	| {
+			kind: "fork";
+			sourceFile: string;
+			canonicalSourceFile?: string;
+			expectedSourceConversationId?: string;
+			/** The source's AgentRegistry id when it is a member of this swarm, which may be live. */
+			sourceAgentId?: string;
+	  };
 
 export interface WorkerIdentity {
 	agentId: string;
@@ -257,10 +264,6 @@ export interface AutobioWorkerOptions {
 	forkPinLabel?: string;
 	/** Fork source member name ("coordinator" or worker name). */
 	forkSource?: string;
-	/** Fork source's persisted conversation (session) ID for live registry identity verification. */
-	forkSourceConversationId?: string;
-	/** Fork source's live AgentRegistry id when forking another live worker. */
-	forkSourceAgentId?: string;
 	/** Fork source's saved Option A prefix snapshot path when forking a stopped Option A worker. */
 	forkSourceSnapshotPath?: string;
 	/** Fork source member name (for verifying Option A cold-fork snapshot pin ownership). */
@@ -273,7 +276,7 @@ export interface AutobioWorkerOptions {
 
 export interface CreateWorkerOptions {
 	name: string;
-	role: "worker" | "narrator" | "monitor";
+	role: MemberRole;
 	agentId: string;
 	brief: string;
 	signal: AbortSignal;

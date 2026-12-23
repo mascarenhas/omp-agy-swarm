@@ -1,4 +1,4 @@
-// Deterministic random boards for the channels oracle and the incremental-view parity test.
+// Deterministic random boards for the tests that compare the board's indexes with slower answers.
 
 import type { BoardRecord, Role, StoredSet } from "../../src/board/types.ts";
 
@@ -31,12 +31,15 @@ export function genBoard(seed: number, size = 40): GenBoard {
 	const channels = ["parser", "ui", "infra"];
 	const members: GenMember[] = [
 		{ name: "coordinator", role: "coordinator", stored: null },
+		{ name: "grp", role: "lead", stored: r() < 0.5 ? null : ["parser", "ui"] }, // `@grp` calls its group too.
+		{ name: "audit", role: "reviewer", stored: r() < 0.5 ? null : ["infra"] },
 		{ name: "lexer", role: "worker", stored: r() < 0.5 ? null : ["parser"] },
 		{ name: "grp-1", role: "worker", stored: null },
 		{ name: "grp-2", role: "worker", stored: r() < 0.5 ? ["ui"] : null },
 		{ name: "narrator", role: "narrator", stored: null },
-		{ name: "monitor-2", role: "worker", stored: null },
+		{ name: "monitor-2", role: "worker", stored: null }, // A monitor from before members had roles.
 	];
+	const watchers = ["narrator", "monitor-2"];
 	const names = members.map(m => m.name);
 	const records: BoardRecord[] = [];
 	const created = new Set<string>();
@@ -61,7 +64,7 @@ export function genBoard(seed: number, size = 40): GenBoard {
 			const target = pick(names.filter(n => n !== "coordinator"));
 			const op = r() < 0.6 ? "subscribe" : "unsubscribe";
 			const prev = sets.get(target) ?? null;
-			const base = new Set(prev ?? []);
+			const base = new Set(prev ?? (watchers.includes(target) ? ["*"] : []));
 			if (op === "subscribe") base.add(ch);
 			else base.delete(ch);
 			const next = [...base];
@@ -79,7 +82,7 @@ export function genBoard(seed: number, size = 40): GenBoard {
 		const n = 1 + Math.floor(r() * 5);
 		for (let i = 0; i < n; i++) {
 			const k = r();
-			if (k < 0.25) parts.push(`@${pick([...names, "grp", "all", "nobody", "Lexer"])}`);
+			if (k < 0.25) parts.push(`@${pick([...names, "all", "nobody", "Lexer"])}`);
 			else if (k < 0.4) parts.push(`@#${pick([...channels, "main", "nope"])}`);
 			else parts.push(pick(WORDS));
 		}

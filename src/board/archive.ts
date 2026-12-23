@@ -26,6 +26,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { LIMITS } from "../env.ts";
 import { acquireSharedLease, isLeaseHeld, type OwnerInfo, type SharedLease } from "./lock.ts";
+import { memberRole } from "./roles.ts";
 import {
 	hasRoster,
 	parseRosterFile,
@@ -568,7 +569,7 @@ function extractArchivedMembers(dir: string, roster: RosterFile): ArchivedMember
 	for (const [name, raw] of Object.entries(roster.members)) {
 		const rec = raw as Partial<MemberRecord> | undefined;
 		if (!rec || rec.role === "coordinator") continue;
-		const role: Role = rec.role === "narrator" || rec.role === "monitor" ? rec.role : "worker";
+		const role = memberRole(rec.role);
 		const sessionFile = typeof rec.session_file === "string" ? basename(rec.session_file) : "";
 		const conversationId = typeof rec.conversation_id === "string" ? rec.conversation_id : "";
 		const forkPinEntryId =
@@ -1130,7 +1131,7 @@ export function stageArchivedForkSource(
 				.join(", ") || "none";
 			return { error: `unknown member ${spec.memberName} in generation g${targetGen.generation} (members: ${names})` };
 		}
-		const role: Role = rawRec.role === "narrator" || rawRec.role === "monitor" ? rawRec.role : "worker";
+		const role = memberRole(rawRec.role);
 		const addedBy = typeof rawRec.added_by === "string" ? rawRec.added_by : "coordinator";
 		const autobio = rawRec.autobio === true;
 		const inheritedPrefix = rawRec.inherited_prefix === true;

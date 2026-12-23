@@ -1,5 +1,6 @@
-// The §8.2 permission matrix. PURE: board types only.
+// The §8.2 permission matrix. PURE: board roles and types only.
 
+import { isSystemRole, isTaskRole } from "../board/roles.ts";
 import type { Role } from "../board/types.ts";
 
 export type Operation =
@@ -37,12 +38,12 @@ export interface Target {
 /** Returns null when allowed, else the refusal text. `target` is required for per-member operations. */
 export function permitted(op: Operation, actor: Actor, target?: Target): string | null {
 	const deny = (why: string) => why;
-	if (actor.role === "narrator" || actor.role === "monitor") {
+	if (isSystemRole(actor.role)) {
 		if (op === "read_board" || (op === "post_message" && actor.role === "monitor")) return null;
 		return deny(`${actor.role} members may only read the board${actor.role === "monitor" ? " and post" : ""}`);
 	}
 	const coordinator = actor.role === "coordinator";
-	const ownHelper = !!target && target.addedBy === actor.name && target.role === "worker";
+	const ownHelper = !!target && target.addedBy === actor.name && isTaskRole(target.role);
 	const self = !!target && target.name === actor.name;
 	switch (op) {
 		case "status":
@@ -56,7 +57,7 @@ export function permitted(op: Operation, actor: Actor, target?: Target): string 
 		case "fork":
 			if (!target) return deny("fork needs a source");
 			if (coordinator) return null;
-			return self || ownHelper ? null : deny(`a worker can fork only itself or a helper it added, not ${target.name}`);
+			return self || ownHelper ? null : deny(`${actor.name} can fork only itself or a helper it added, not ${target.name}`);
 		case "kill":
 		case "revive":
 		case "merge":
@@ -90,7 +91,7 @@ export function permitted(op: Operation, actor: Actor, target?: Target): string 
 	}
 }
 
-/** Helper depth of a worker: 1 when the coordinator added it, its adder's depth + 1 otherwise. */
+/** Helper depth of a member: 1 when the coordinator added it, its adder's depth + 1 otherwise. */
 export function helperDepth(name: string, addedByOf: (n: string) => string | undefined): number {
 	let depth = 0;
 	let cur: string | undefined = name;

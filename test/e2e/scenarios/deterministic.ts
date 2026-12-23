@@ -3,11 +3,11 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveOmpBin, stripNodeModulesBins } from "../../../scripts/omp-bin.ts";
+import { resolveOmpBin } from "../../../scripts/omp-bin.ts";
 import { paddedAdd, paddedRead } from "../../fixtures/zero-filled.ts";
-import { board, type Ctx, metrics, requests, roster } from "../check.ts";
+import { board, type Ctx, metrics, readJson, requests, roster } from "../check.ts";
 import type { Rule, Script } from "../mock-llm/server.ts";
-import { REPO, type Scenario, tool } from "../scenario.ts";
+import { ompEnv, REPO, type Scenario, tool } from "../scenario.ts";
 const FAKE_AUTOBIO = join(REPO, "test", "fixtures", "fake-autobio");
 
 const SWARM_TOOLS = ["swarm", "post_message", "read_board"];
@@ -22,6 +22,13 @@ const LATER = "^tool:|\\[swarm\\]";
 const REFUSED = '"error":"Cannot finish:';
 /** Nothing to act on: end the turn and wait to be woken. */
 const rest: Rule = { when: LATER, reply: { text: "WAITING" } };
+
+/** A bundled skill's first heading, as a pattern: the skill was read, whatever its text says. */
+function skillHeading(name: string): string {
+	const heading = /^# .+$/m.exec(readFileSync(join(REPO, "skills", name, "SKILL.md"), "utf8"))?.[0];
+	if (!heading) throw new Error(`skills/${name}/SKILL.md has no heading`);
+	return heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 /** A worker that posts `text` on its brief, then ends its turn (the mock's fallback reply). */
 function reporter(name: string, text: string): Rule[] {
@@ -71,7 +78,7 @@ const D0a: Scenario = {
 			rules: [
 				accepted,
 				{ when: LATER, whenAny: all("DONE-w"), whenNot: REFUSED, reply: finish("w reported") },
-				{ when: LATER, whenAny: all("You are the swarm coordinator", "The swarm.s Overview"), times: 1, reply: { tools: [tool("swarm", { action: "add", name: "w", brief: "report", model: "mock/worker-a" })] } },
+				{ when: LATER, whenAny: all(skillHeading("swarm"), skillHeading("swarm_pane")), times: 1, reply: { tools: [tool("swarm", { action: "add", name: "w", brief: "report", model: "mock/worker-a" })] } },
 				rest,
 			],
 			default: { tools: [tool("read", { path: "skill://swarm" }), tool("read", { path: "skill://swarm_pane" })] },
@@ -91,10 +98,10 @@ const D0b: Scenario = {
 	id: "D0b",
 	title: "launch via `omp plugin link`",
 	setup: c => {
-		execFileSync(resolveOmpBin(), ["plugin", "link", REPO], {
-			env: { ...process.env, PATH: stripNodeModulesBins(process.env.PATH), PI_CODING_AGENT_DIR: c.agent },
-			stdio: "ignore",
-		});
+		execFileSync(resolveOmpBin(), ["plugin", "link", REPO], { cwd: c.repo, env: ompEnv(c), stdio: "ignore" });
+		// Not in the user's own `~/.omp/plugins`, which their running sessions load.
+		const link = join(c.T, "home", ".omp", "plugins", "node_modules", "omp-agy-swarm");
+		if (realpathSync(link) !== realpathSync(REPO)) throw new Error(`${link} is not a link to ${REPO}`);
 	},
 	script: D0a.script,
 	runs: [{ prompt: "start", pluginArgs: [] }],
@@ -1769,4 +1776,79 @@ const D19: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19];
+/**
+ * D20: the lead workflow. A lead that has read its sources forks itself, in the middle of its turn,
+ * into two workers. They start from its cached prefix as workers, not leads; it merges what each
+ * did after the fork.
+ */
+const FORKS = ["core-impl-1", "core-impl-2"] as const;
+const D20: Scenario = {
+	id: "D20",
+	title: "a lead forks itself mid-turn into two workers that reuse its cached prefix, then merges both",
+	script: () => ({
+		coord: {
+			rules: [accepted, { when: LATER, whenAny: "DONE-core", whenNot: REFUSED, reply: finish("core reported") }, rest],
+			default: { tools: [tool("swarm", { action: "add", role: "lead", name: "core", autobio: true, model: "mock/worker-a", brief: "Own the core stream." })] },
+		},
+		// The lead and its forks share this model and the lead's history; the last message tells them apart.
+		"worker-a": {
+			rules: [
+				...FORKS.map(n => ({ when: `^user: .*You are \`${n}\`\\. Begin work`, reply: { tools: [tool("post_message", { text: `@core [done] RESULT-${n}` })] } })),
+				{ when: '^tool: \\{"seq":', reply: { text: "Standing by." } },
+				{ when: "You are `core`\\. Begin work", reply: { tools: [tool("read", { path: "app.txt" })] } },
+				{
+					when: "^tool: .*v1",
+					times: 1,
+					reply: { tools: [tool("swarm", { action: "add", name: "core-impl", fork: "core", autobio: true, brief: "Do your slice.", tasks: ["the first half", "the second half"] })] },
+				},
+				{ when: `"merged":"${FORKS[1]}"`, reply: { tools: [tool("post_message", { text: "@coordinator [done] DONE-core" })] } },
+				{ when: `"merged":"${FORKS[0]}"`, reply: { tools: [tool("swarm", { action: "merge", name: FORKS[1] })] } },
+				{ when: `^tool:${FORKS.map(n => `.*"name":"${n}"[^}]*"state":"waiting"`).join("")}`, reply: { tools: [tool("swarm", { action: "merge", name: FORKS[0] })] } },
+				{ when: LATER, whenAny: all(...FORKS.map(n => `RESULT-${n}`)), reply: { tools: [tool("swarm", { action: "status" })] } },
+				rest,
+			],
+		},
+	}),
+	runs: [{ prompt: "run the core stream", pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO] }],
+	check: (c, k) => {
+		k.eq(metrics(c)?.outcome?.value, "complete", "outcome");
+		const r = roster(c);
+		k.eq([r.core?.role, r.core?.added_by, r.core?.fork || null, !!r.core?.inherited_prefix], ["lead", "coordinator", null, false], "core in the roster");
+		k.eq(readdirSync(join(c.swarm, "profiles")), ["core.md"], "only the lead has a profile of its own");
+
+		type Entry = { id?: string; customType?: string; content?: unknown; message?: { role?: string; toolName?: string; content?: { text?: string }[] } };
+		const transcript = (name: string) =>
+			readFileSync(join(c.swarm, "sessions", r[name]?.session_file ?? ""), "utf8")
+				.split("\n")
+				.filter(Boolean)
+				.map(l => JSON.parse(l) as Entry);
+		const merges = transcript("core")
+			.filter(e => e.message?.role === "toolResult" && e.message.toolName === "swarm")
+			.map(e => JSON.parse(e.message?.content?.[0]?.text ?? "{}") as { merged?: string; from_entry_id?: string; summary?: string });
+		const sent = requests(c, "worker-a");
+		const atFork = sent.find(q => /^tool: .*v1/s.test(q.last));
+		for (const name of FORKS) {
+			const m = r[name];
+			k.eq([m?.role, m?.added_by, m?.fork, m?.inherited_prefix], ["worker", "core", "core", true], `${name} in the roster`);
+
+			const first = sent.find(q => q.last.includes(`You are \`${name}\``));
+			k.eq([first?.systemDigest, first?.toolsDigest], [atFork?.systemDigest, atFork?.toolsDigest], `${name} starts with the lead's system prompt and tools`);
+			const shared = atFork?.messageDigests ?? [];
+			k.eq(first?.messageDigests?.slice(0, shared.length), shared, `${name} starts with the lead's messages up to the fork`);
+			const saved = readJson<{ systemPrompt: string[]; ownerTools: unknown[] }>(join(c.swarm, "forks", `${name}.json`));
+			k.ok(saved?.systemPrompt.some(b => b.includes('<swarm_role name="lead">')), `${name}: the saved prefix is the lead's system prompt`);
+			k.ok(saved?.ownerTools.length, `${name}: the saved prefix has the lead's tools`);
+
+			const pin = transcript(name).find(e => e.id === m?.fork_pin_entry_id);
+			k.eq(pin?.customType, "autobio-pin", `${name} has a fork marker`);
+			k.ok(String(pin?.content).includes("Your role is `worker`"), `${name}: the marker says it is a worker`);
+			k.ok(!String(pin?.content).includes("<swarm_role name="), `${name}: the marker gives it no lead contract`);
+
+			const merged = merges.find(x => x.merged === name);
+			k.eq(merged?.from_entry_id, m?.fork_pin_entry_id, `${name}: merge starts at its fork marker`);
+			k.ok(merged?.summary?.includes(`RESULT-${name}`) && !merged.summary.includes("app.txt"), `${name}: merge covers its own work, not the lead's`);
+		}
+	},
+};
+
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19, D20];

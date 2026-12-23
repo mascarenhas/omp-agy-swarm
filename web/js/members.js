@@ -1,16 +1,19 @@
 // The roster. Only rows whose member changed are redrawn.
 
-import { avatar, condition } from "./capy.js";
+import { avatar, condition, isWatcher } from "./capy.js";
 import { ago, h, money, num, plural, section } from "./dom.js";
 
+// Keyed by role, except where members of several roles share a group.
 const GROUPS = [
-	["lead", "Coordinator"],
-	["workers", "Workers"],
-	["watchers", "Narrator and monitor"],
+	["coordinator", "Coordinator"],
+	["lead", "Leads"],
+	["worker", "Workers"],
+	["reviewer", "Reviewers"],
+	["watcher", "Narrator and monitor"],
 	["gone", "Removed"],
 ];
 
-const groupOf = m => (m.role === "coordinator" ? "lead" : m.killed ? "gone" : m.role === "worker" ? "workers" : "watchers");
+const groupOf = m => (m.killed ? "gone" : isWatcher(m.role) ? "watcher" : m.role);
 
 function place(m) {
 	const w = m.workspace;

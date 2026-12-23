@@ -431,15 +431,53 @@ describe.skipIf(!CHROME)("web board in a browser", () => {
 		fx.post("one from maker");
 		fx.post("one from checker", "checker");
 		await open("#/members");
-		await page.locator(".group.workers .person").first().waitFor(WAIT);
-		expect(await page.locator(".group.lead .open").allTextContents()).toEqual(["coordinator"]);
-		expect(await page.locator(".group.workers .open").allTextContents()).toEqual(["maker", "checker"]);
+		await page.locator(".group.worker .person").first().waitFor(WAIT);
+		expect(await page.locator(".group.coordinator .open").allTextContents()).toEqual(["coordinator"]);
+		expect(await page.locator(".group.worker .open").allTextContents()).toEqual(["maker", "checker"]);
 		expect(await page.locator(".group.gone").isVisible()).toBe(false);
 		await page.check('label:has-text("Show 1 removed member") input');
 		expect(await page.locator(".group.gone .open").textContent()).toBe("gone");
 		await page.locator('.person[data-name="maker"] [data-author]').click();
 		await page.waitForSelector("#view-board:not([hidden]) .post", WAIT);
 		await page.waitForFunction(() => Array.from(document.querySelectorAll(".post")).every(el => el.getAttribute("data-author") === "maker"), undefined, WAIT);
+	});
+
+	test("each role has its place in the spring, its gear, its group and its part in the graph", async () => {
+		await open();
+		// Added in another order than they are shown, to a board that is already open.
+		for (const m of [{ name: "monitor", role: "monitor" }, { name: "critic", role: "reviewer" }, { name: "narrator", role: "narrator" }, { name: "boss", role: "lead" }]) {
+			fx.h.factory.brains.set(m.name, async () => {});
+			await fx.h.swarm({ action: "add", role: m.role, brief: "your part", ...(m.role === "lead" || m.role === "reviewer" ? { name: m.name } : {}) });
+		}
+		await until(() => [...fx.h.rt.members.values()].every(m => !m.op), 2000, "members started");
+		await page.waitForFunction(() => document.querySelectorAll(".spot").length === 7, undefined, WAIT);
+		const spring = await page.locator(".spot").evaluateAll(els =>
+			els.map(el => {
+				const parts = Array.from(el.querySelectorAll("use"), u => u.getAttribute("href") ?? "");
+				return { name: el.getAttribute("data-member"), parts: parts.map(p => p.replace("#capy-", "")), drawn: parts.every(p => document.querySelector(p)) };
+			}),
+		);
+		expect(spring.map(s => s.name)).toEqual(["coordinator", "boss", "maker", "checker", "critic", "narrator", "monitor"]);
+		expect(spring.every(s => s.drawn)).toBe(true);
+		const gear = spring.map(s => s.parts.filter(p => ["yuzu", "towel", "leaf", "magnifier", "glasses", "binoculars"].includes(p)));
+		expect(gear).toEqual([["yuzu"], ["towel", "leaf"], ["towel"], ["towel"], ["towel", "magnifier"], ["towel", "glasses"], ["towel", "binoculars"]]);
+
+		await tab(page, "members");
+		await page.locator(".group.lead .person").waitFor(WAIT);
+		const groups = await page.locator(".group:not([hidden])").evaluateAll(els => els.map(el => [el.querySelector("h3")?.textContent, ...Array.from(el.querySelectorAll(".open"), b => b.textContent)]));
+		expect(groups).toEqual([["Coordinator", "coordinator"], ["Leads", "boss"], ["Workers", "maker", "checker"], ["Reviewers", "critic"], ["Narrator and monitor", "monitor", "narrator"]]);
+
+		await tab(page, "graph");
+		await page.locator('.node[aria-label="boss"]').waitFor(WAIT);
+		const nodes = () => page.locator(".node").evaluateAll(els => els.map(el => el.getAttribute("aria-label")).sort());
+		expect(await nodes()).toEqual(["boss", "checker", "coordinator", "critic", "maker"]);
+		await page.check('label:has-text("Show narrator and monitor") input');
+		expect(await nodes()).toEqual(["boss", "checker", "coordinator", "critic", "maker", "monitor", "narrator"]);
+
+		// Someone who does the work should have told somebody; the others need not.
+		const said = [...["boss", "critic", "maker"].map(n => [fx.post("told nobody", n), "to nobody"] as const), ...["coordinator", "monitor"].map(n => [fx.post("told nobody", n), ""] as const)];
+		await tab(page, "board");
+		for (const [seq, to] of said) expect(await post(page, seq).locator(".to").textContent()).toBe(to);
 	});
 
 	test("the transcript drawer pages back, follows live, and replaces a branch that is gone", async () => {

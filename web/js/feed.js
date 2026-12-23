@@ -2,7 +2,7 @@
 // direction, and drops its far end past CAP. New posts are appended; nothing already on the page
 // is rebuilt.
 
-import { avatar } from "./capy.js";
+import { avatar, isWatcher } from "./capy.js";
 import { add, atBottom, button, clock, dayOf, h, holdStill, num, plural } from "./dom.js";
 import { markdown, memberLink, seqLink } from "./markdown.js";
 import { StaleBoard } from "./store.js";
@@ -390,7 +390,7 @@ export class Feed {
 					if (folded && el.getBoundingClientRect().top < this.scroller.getBoundingClientRect().top) el.scrollIntoView({ block: "start" });
 				}, { class: "quiet unfold", "aria-expanded": "false" })
 			: null;
-		const line = h("span", { class: "to" }, to.length ? "to " : role === "worker" ? "to nobody" : "");
+		const line = h("span", { class: "to" }, to.length ? "to " : role === "coordinator" || isWatcher(role) ? "" : "to nobody");
 		to.forEach((t, i) => add(line, [i > 0 && ", ", t]));
 		const el = h(
 			"article",

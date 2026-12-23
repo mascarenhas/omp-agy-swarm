@@ -1,7 +1,8 @@
 // Worker contract, role block, first message and every runtime-authored text (§8.6, §6.5, §7).
-// PURE: node builtins and board types only.
+// PURE: node builtins, board roles and types only.
 
-import type { BoardMessage, WorkspaceRecord } from "../board/types.ts";
+import { isTaskRole } from "../board/roles.ts";
+import type { BoardMessage, MemberRole, WorkspaceRecord } from "../board/types.ts";
 
 export interface ContractInput {
 	name: string;
@@ -41,22 +42,38 @@ export function autobioProfileMarkdown(input: { name: string; addedBy: string; b
 	return `---\nname: ${JSON.stringify(profileName)}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`;
 }
 
+export interface ForkPaths {
+	/** The other directories its inherited history was written in. */
+	inherited: readonly string[];
+	own: string;
+}
+
+/** Tells a fork that works elsewhere not to use the paths its inherited history shows, else "". */
+function forkPathNote({ inherited, own }: ForkPaths): string {
+	if (!inherited.length) return "";
+	return ` The history above was written in ${inherited.map(d => `\`${d}\``).join(" and ")}, but you work in \`${own}\`. For a project file it names there, use the matching path under \`${own}\`.`;
+}
+
 /** Renders the standalone pinned fork identity marker (`autobio-pin`) separating parent history from a forked worker's own turns. */
 export function forkPinMarker(input: {
 	name: string;
+	role: MemberRole;
 	addedBy: string;
 	forkSource: string;
+	forkPaths: ForkPaths;
 	contract: string;
 	brief: string;
 	task?: string;
 	inheritedPrefix: boolean;
 }): string {
 	const by = input.addedBy || "coordinator";
+	const paths = forkPathNote(input.forkPaths);
 	if (input.inheritedPrefix) {
 		const body = input.task ? `${input.brief.trim()}\n\nYour slice: ${input.task.trim()}` : input.brief.trim();
 		return [
 			"[swarm:fork-identity]",
 			`You were forked from \`${input.forkSource}\`'s conversation to work as swarm worker \`${input.name}\` (added by \`${by}\`). Everything above this marker is \`${input.forkSource}\`'s prior history and memory; your own identity, role, and work begin here. This marker stays pinned in context across autobiographical folds, and your Core Identity Profile in the Foundation Head above is inherited read-only from \`${input.forkSource}\`.`,
+			`Your role is \`${input.role}\`. Every \`<swarm_worker>\`, \`<swarm_role>\` and fork-identity block above this marker describes an earlier member, not you: follow the contract below instead.${paths}`,
 			"",
 			input.contract,
 			"",
@@ -67,7 +84,7 @@ export function forkPinMarker(input: {
 	}
 	return [
 		"[swarm:fork-identity]",
-		`You were forked from \`${input.forkSource}\`'s conversation to work as swarm worker \`${input.name}\` (added by \`${by}\`). Everything above this marker is \`${input.forkSource}\`'s prior history; your own work as \`${input.name}\` begins here. This marker stays pinned in context across autobiographical folds.`,
+		`You were forked from \`${input.forkSource}\`'s conversation to work as swarm worker \`${input.name}\` (added by \`${by}\`). Everything above this marker is \`${input.forkSource}\`'s prior history; your own work as \`${input.name}\` begins here. This marker stays pinned in context across autobiographical folds.${paths}`,
 	].join("\n");
 }
 
@@ -121,8 +138,10 @@ Swarm directory (shared files; save screenshots under its shots/ folder): ${c.sw
 </swarm_worker>`;
 }
 
-export function roleBlock(role: string, swarmDir: string, defaultsDir: string, skillBody: string): string {
-	const lines = [`<swarm_role name="${role}">`, "This role replaces rules 2–6 above.", `SWARM_DIR=${swarmDir}`];
+export function roleBlock(role: MemberRole, swarmDir: string, defaultsDir: string, skillBody: string): string {
+	const lines = [`<swarm_role name="${role}">`];
+	if (isTaskRole(role)) lines.push("This role adds to the rules above; all of them still apply.");
+	else lines.push("This role replaces rules 2–6 above.", `SWARM_DIR=${swarmDir}`);
 	if (role === "narrator") lines.push(`DEFAULTS_DIR=${defaultsDir}`);
 	lines.push(skillBody.trim(), "</swarm_role>");
 	return lines.join("\n");
@@ -142,6 +161,7 @@ export interface FirstMessageInput {
 	brief: string;
 	task?: string;
 	forkSource?: string;
+	forkPaths?: ForkPaths;
 	/** Posts addressed to the member while it was starting (presented with the brief). */
 	early: BoardMessage[];
 	/** When true, the brief is already loaded in the worker's Core Identity Profile (Foundation Head) or pinned fork marker. */
@@ -155,7 +175,7 @@ export interface FirstMessageInput {
 export function firstMessage(f: FirstMessageInput): string {
 	const parts: string[] = [];
 	if (f.forkSource && !f.forkPinned)
-		parts.push(`You were forked from \`${f.forkSource}\`'s conversation; everything above is its history, not yours.`);
+		parts.push(`You were forked from \`${f.forkSource}\`'s conversation; everything above is its history, not yours.${f.forkPaths ? forkPathNote(f.forkPaths) : ""}`);
 	if (f.autobio && f.inheritedPrefix) {
 		parts.push(
 			`[swarm] You are \`${f.name}\`. Begin work on your brief from ${f.addedBy || "coordinator"} (board #${f.briefSeq}), which is pinned in your fork identity marker above.`,

@@ -4,6 +4,7 @@
 import { basename, join } from "node:path";
 import { Board, type BoardMember, boardTime } from "../board/board.ts";
 import { effectiveChannels, MAIN } from "../board/channels.ts";
+import { BOARD_TOOLS, isSystemRole, isTaskRole, memberRole } from "../board/roles.ts";
 import { type LoadResult, type StoreOptions, StorageError, SwarmStore } from "../board/store.ts";
 import type {
 	AbandonedItem,
@@ -11,6 +12,7 @@ import type {
 	ChannelRecord,
 	Control,
 	FinishMeta,
+	MemberRole,
 	Role,
 	RosterFile,
 	ScoutOverride,
@@ -45,7 +47,7 @@ import {
 } from "./ports.ts";
 import { compactedReminder, deliveryIdOf, isTerminalWorkerReport, onWorkerEvent } from "./settle.ts";
 import { addWorktree, cwdInside, type DisposeResult, discardFreshWorktree, disposeWorkspace, type GitRunner, type PreparedGroup, prepareGroup, verifyWorktree, workspaceScope } from "./workspace.ts";
-import { autobioProfileMarkdown, autobioProfileName, directMessageText, forkPinMarker, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
+import { autobioProfileMarkdown, autobioProfileName, directMessageText, type ForkPaths, forkPinMarker, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { describeBase } from "./workspace.ts";
 import { DEFAULT_WORKER_TOOLS, HARD_EXCLUDED_TOOLS, hasKey, MONITOR_TOOLS, NARRATOR_TOOLS } from "../env.ts";
@@ -89,7 +91,7 @@ export interface ReserveSpec {
 }
 
 export interface AddGroup {
-	role: Role;
+	role: MemberRole;
 	brief: string;
 	model: ModelInfo | undefined;
 	effort: string | undefined;
@@ -132,12 +134,6 @@ export interface MergeOutcome {
 	killed?: boolean;
 	workspace?: DisposeResult;
 }
-const MEMBER_TOOLS_BY_ROLE: Record<Role, readonly string[]> = {
-	coordinator: [],
-	worker: ["swarm", "post_message", "read_board"],
-	narrator: ["read_board"],
-	monitor: ["read_board", "post_message"],
-};
 
 class OpCancelled extends Error {}
 
@@ -666,7 +662,7 @@ export class SwarmRuntime {
 		if (this.closing) return;
 		const now = Date.now();
 		for (const m of this.members.values()) {
-			if (m.role !== "worker" || m.killed || m.phase !== "working" || m.stuckNotified) continue;
+			if (!m.isTask || m.phase !== "working" || m.stuckNotified) continue;
 			if (m.tracker.lastEventAt && now - m.tracker.lastEventAt > TIMING.stuckMs) {
 				m.stuckNotified = true;
 				this.noticeToCoordinator(m, "stuck", `${m.name} has shown no activity for ${Math.round(TIMING.stuckMs / 60_000)} minutes while working.`);
@@ -760,11 +756,11 @@ export class SwarmRuntime {
 		this.queueNotice(this.coordinator, kind, text);
 	}
 
-	/** A notice about `subject` for the coordinator and, when it is a live worker, its adder. */
+	/** A notice about `subject` for the coordinator and, when a live member added it, for that adder. */
 	noticeToCoordinator(subject: Member, kind: string, text: string): void {
 		this.coordinatorNotice(kind, text);
 		const adder = this.members.get(subject.addedBy);
-		if (adder && adder.role === "worker" && !adder.killed && adder.phase !== "stopped") this.queueNotice(adder, kind, text);
+		if (adder?.isTask && adder.phase !== "stopped") this.queueNotice(adder, kind, text);
 	}
 
 	// -------------------------------------------------------------------------
@@ -800,11 +796,11 @@ export class SwarmRuntime {
 		if (!posted.control) {
 			author.stats.posts++;
 			if (author.cycle) author.cycle.posted = true;
-			if (author.role === "worker" && isTerminalWorkerReport(text)) {
+			if (author.isTask && isTerminalWorkerReport(text)) {
 				author.terminalReportRunId = author.runId;
 				author.terminalReportEpoch = author.workEpoch;
 			}
-			if (!author.isRoleWorker) this.progress();
+			if (!isSystemRole(author.role)) this.progress();
 		}
 		const { woke, stopped } = posted.control ? { woke: [], stopped: [] } : this.#wakeEngine(posted);
 		this.scheduleFlush();
@@ -818,7 +814,7 @@ export class SwarmRuntime {
 		const done = p.ring.mentions.size === 0 && this.board.donePosts().at(-1) === p.seq;
 		for (const m of this.members.values()) {
 			if (m.name === p.agent || m.killed || m.phase === "starting" || m.op) continue;
-			if (m.role === "worker" && this.finishing) continue;
+			if (m.isTask && this.finishing) continue;
 			const mode = m.phase === "working" ? "mentions" : m.idleWakeMode;
 			if (!(mode === "mentions" ? p.ring.mentions : p.ring.sees).has(m.name)) continue;
 			if (m.phase === "stopped") {
@@ -1021,6 +1017,18 @@ export class SwarmRuntime {
 		return caller.role === "coordinator" ? this.binding.cwd : caller.workspace.path;
 	}
 
+	/**
+	 * Where the conversation `m` was forked from took place, `own` aside: its source's directory, that
+	 * member's own source's, and so on. An archived source is not in the roster and ends the chain.
+	 */
+	forkPaths(m: Member, own: string): ForkPaths {
+		const inherited = new Set<string>();
+		for (let source = this.members.get(m.fork); source; source = this.members.get(source.fork)) inherited.add(this.callerCwd(source));
+		inherited.delete(own);
+		inherited.delete(""); // a roster record without a workspace
+		return { inherited: [...inherited], own };
+	}
+
 	// -------------------------------------------------------------------------
 	// add (§3.5 with SW-01/02)
 	// -------------------------------------------------------------------------
@@ -1111,6 +1119,7 @@ export class SwarmRuntime {
 			if (!this.opValid(m, op)) throw new OpCancelled();
 		};
 		try {
+			const instructions = this.#roleInstructions(group.role); // before anything is created
 			if (group.role === "narrator") ws = { mode: "inherit", path: this.dir };
 			else if (group.workspace === "inherit") ws = { mode: "inherit", path: this.callerCwd(caller) };
 			else {
@@ -1136,7 +1145,7 @@ export class SwarmRuntime {
 					: (forkSourceMember?.autobio ?? group.fork?.archived?.autobio ?? false);
 			const inheritedPrefix = m.autobio && !!group.fork ? sourceAutobio : false;
 			m.inheritedPrefix = inheritedPrefix;
-			const contract = this.#appendPrompt(m, ws);
+			const contract = this.#appendPrompt(m, ws, instructions);
 			let autobio: CreateWorkerOptions["autobio"];
 			if (m.autobio) {
 				const profilePath = this.#autobioProfilePath(m.name);
@@ -1162,11 +1171,6 @@ export class SwarmRuntime {
 					...(group.fork
 						? {
 								forkSource: group.fork.source,
-								forkSourceConversationId:
-									group.fork.source === "coordinator"
-										? this.sid
-										: (forkSourceMember?.conversationId ?? group.fork.archived?.conversationId),
-								forkSourceAgentId: forkSourceMember ? (forkSourceMember.session?.agentId ?? forkSourceMember.agentId) : undefined,
 								forkSourceMemberName: forkSourceMember?.name ?? group.fork.archived?.memberName,
 								forkSourcePinEntryId: forkSourceMember?.forkPinEntryId ?? group.fork.archived?.forkPinEntryId,
 								forkSourceSnapshotPath: forkSourceMember?.inheritedPrefix
@@ -1174,8 +1178,10 @@ export class SwarmRuntime {
 									: group.fork.archived?.snapshotPath,
 								forkPinText: forkPinMarker({
 									name: m.name,
+									role: group.role,
 									addedBy: m.addedBy,
 									forkSource: group.fork.source,
+									forkPaths: this.forkPaths(m, ws.path),
 									contract,
 									brief: m.brief,
 									task: m.task || undefined,
@@ -1187,7 +1193,7 @@ export class SwarmRuntime {
 			}
 			session = await this.factory.create({
 				name: m.name,
-				role: m.role === "narrator" || m.role === "monitor" ? m.role : "worker",
+				role: group.role,
 				agentId: m.agentId,
 				brief: m.task || m.brief,
 				signal: op.abort.signal,
@@ -1212,11 +1218,14 @@ export class SwarmRuntime {
 							...(group.fork.archived?.conversationId
 								? { expectedSourceConversationId: group.fork.archived.conversationId }
 								: forkSourceMember?.conversationId
-									? { expectedSourceConversationId: forkSourceMember.conversationId }
+									? {
+											expectedSourceConversationId: forkSourceMember.conversationId,
+											sourceAgentId: forkSourceMember.session?.agentId ?? forkSourceMember.agentId,
+										}
 									: {}),
 						}
 					: { kind: "new" },
-				enableLsp: m.role === "worker",
+				enableLsp: isTaskRole(m.role),
 				autobio,
 			});
 			check();
@@ -1315,11 +1324,11 @@ export class SwarmRuntime {
 	toolNamesFor(role: Role): string[] {
 		const active = new Set(this.binding.activeTools());
 		let builtins: readonly string[];
-		if (role === "worker") builtins = this.env.workerTools ?? DEFAULT_WORKER_TOOLS;
+		if (isTaskRole(role)) builtins = this.env.workerTools ?? DEFAULT_WORKER_TOOLS;
 		else if (role === "narrator") builtins = NARRATOR_TOOLS;
 		else builtins = MONITOR_TOOLS;
 		const allowed = builtins.filter(t => !hasKey(HARD_EXCLUDED_TOOLS, t) && active.has(t));
-		return [...new Set([...allowed, ...MEMBER_TOOLS_BY_ROLE[role]])];
+		return [...new Set([...allowed, ...BOARD_TOOLS[role]])];
 	}
 
 	#autobioProfilePath(name: string): string {
@@ -1330,7 +1339,21 @@ export class SwarmRuntime {
 		return join(this.dir, "forks", `${name}.json`);
 	}
 
-	#appendPrompt(m: Member, ws: WorkspaceRecord): string {
+	/** The bundled skill body of a role, or "" for a worker, which has none. Throws when it is missing or empty. */
+	#roleInstructions(role: MemberRole): string {
+		if (role === "worker") return "";
+		const path = join(this.deps.packageDir, "skills", `swarm_${role}`, "SKILL.md");
+		let body: string;
+		try {
+			body = skillBody(readFileSync(path, "utf8")).trim();
+		} catch (err) {
+			throw new Error(`the ${role} instructions cannot be read: ${(err as Error).message}`);
+		}
+		if (!body) throw new Error(`the ${role} instructions are empty: ${path}`);
+		return body;
+	}
+
+	#appendPrompt(m: Member, ws: WorkspaceRecord, instructions: string): string {
 		const contract = workerContract({
 			name: m.name,
 			addedBy: m.addedBy,
@@ -1342,12 +1365,7 @@ export class SwarmRuntime {
 			autobio: m.autobio,
 			inheritedPrefix: m.inheritedPrefix,
 		});
-		if (m.role !== "narrator" && m.role !== "monitor") return contract;
-		let body = "";
-		try {
-			body = skillBody(readFileSync(join(this.deps.packageDir, "skills", `swarm_${m.role}`, "SKILL.md"), "utf8"));
-		} catch {}
-		return `${contract}\n${roleBlock(m.role, this.dir, this.deps.defaultsDir, body)}`;
+		return instructions ? `${contract}\n${roleBlock(memberRole(m.role), this.dir, this.deps.defaultsDir, instructions)}` : contract;
 	}
 
 	#attachSession(m: Member, session: WorkerSession, gen: number): void {
@@ -1572,12 +1590,19 @@ export class SwarmRuntime {
 			const transportErr = this.binding.autobioTransportError(model);
 			if (transportErr) return fail("error", transportErr);
 		}
+		const role = memberRole(m.role);
+		let instructions: string;
+		try {
+			instructions = this.#roleInstructions(role);
+		} catch (err) {
+			return fail("error", (err as Error).message); // the transcript is intact: a later revive can succeed
+		}
 		let session: WorkerSession;
 		try {
 			const toolNames = this.toolNamesFor(m.role);
 			session = await this.factory.create({
 				name: m.name,
-				role: m.role === "narrator" || m.role === "monitor" ? m.role : "worker",
+				role,
 				agentId: m.agentId,
 				brief: m.task || m.brief,
 				signal: op.abort.signal,
@@ -1591,9 +1616,9 @@ export class SwarmRuntime {
 				onOwnedUsage: (bill, kind) => this.#recordMeasuredUsage(m, bill.usage, bill.provider, bill.model, kind),
 				toolNames,
 				customTools: this.deps.makeMemberTools(this, m, op.gen),
-				appendSystemPrompt: this.#appendPrompt(m, m.workspace),
+				appendSystemPrompt: this.#appendPrompt(m, m.workspace, instructions),
 				mode: { kind: "revive", file, conversationId: m.conversationId },
-				enableLsp: m.role === "worker",
+				enableLsp: isTaskRole(role),
 				autobio: m.autobio
 					? {
 							profileName: autobioProfileName(m.name),
@@ -1631,7 +1656,7 @@ export class SwarmRuntime {
 		m.redeliveryExhausted = false;
 		m.redeliveryAttempts = 0;
 		m.notBefore = 0;
-		if (m.role === "worker") {
+		if (isTaskRole(role)) {
 			m.reminders.resume = "You are live again. Background jobs from the previous session are not resumed (including native scouts); check their outputs before restarting work. For standby, end your turn.";
 		} else if (m.briefPresented) {
 			m.reminders.resume = `You are live again${m.role === "monitor" ? ", but your timer is gone" : ""}. Continue in your role.`;
@@ -1657,7 +1682,7 @@ export class SwarmRuntime {
 	): Promise<MergeOutcome | { error: string }> {
 		if (this.closing) return { error: "the swarm is shutting down" };
 		if (this.finishing) return { error: "finish is in progress" };
-		if (m.role !== "worker") return { error: `only workers can be merged (${m.name} is ${m.role})` };
+		if (!isTaskRole(m.role)) return { error: `the ${m.role} cannot be merged` };
 		if (m.killed) return { error: `${m.name} is killed` };
 		if (!m.autobio) return { error: `${m.name} does not have omp-autobio enabled; merge requires an autobio worker` };
 		if (this.spendExceeded()) return { error: `the swarm's spend ceiling ($${this.env.maxCostUsd}) was reached` };
@@ -1774,7 +1799,7 @@ export class SwarmRuntime {
 		const stops: { m: Member; session: WorkerSession; item: AbandonedItem; settled: Promise<boolean> }[] = [];
 		try {
 			for (const m of this.members.values()) {
-				if (m.role !== "worker" || m.killed) continue;
+				if (!m.isTask) continue;
 				const unread = wakePendingFor(this, m).map(p => p.seq);
 				const notices = m.notices.length;
 				const session = m.session;
@@ -1846,7 +1871,7 @@ export class SwarmRuntime {
 			const r = this.commitPost(c, text, { finish: { abandon: true, abandoned } });
 			if ("error" in r) return r;
 			for (const m of this.members.values()) {
-				if (m.role === "worker" && !m.killed) {
+				if (m.isTask) {
 					m.wakeFloor = Math.max(m.wakeFloor, r.msg.seq);
 					m.pruneAddressedRead();
 					if (m.phase !== "stopped" && !m.op) m.phase = m.hostWorking ? "working" : "idle";

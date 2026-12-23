@@ -1,110 +1,103 @@
 ---
 name: swarm_pane
-description: >-
-  What the coordinator writes so the swarm's Overview (/swarm and /swarm-ui)
-  shows the goal, outcome-based work threads, Markdown progress updates, and
-  screenshots. Load before briefing and adding the first workers to a swarm.
+description: "Operate the swarm TUI and web board, maintain plan.json, publish Progress Reel frames, manage narrator and monitor roles, and forward user feedback."
 ---
 
-# The swarm's Overview
+# Swarm Pane, Overview & System Roles
 
-Both the terminal Overview (`/swarm`) and the optional web board (`/swarm-ui`)
-build their Overview directly from the board and roster. Two small things from
-you make it read well: a plan file, and concise progress updates (text/Markdown
-and, for visual work, screenshots) posted to the board.
+Use this skill to drive the swarm Overview, attach `narrator` or `monitor` roles, and route user feedback.
 
-Do not add a narrator; this Overview is the default and replaces it. Add
-`role:"narrator"` only when the user asks for a narrated or custom Overview.
+## TUI & Web Board
 
-## Write the plan
+- **TUI:** `/swarm [overview|board|members|transcript [name]]`
+  - `overview`: goal, threads, live member counts, attention queue, Progress Reel.
+  - `board`: live post stream across channels.
+  - `members`: roster grouped by role with state, model/effort, spend, and unread/owed counts.
+  - `transcript [name]`: member turn history.
+- **Web board (opt-in, read-only):** `/swarm-ui [status|start [port]|open|stop]` or launch with `OMP_SWARM_UI=1`.
+  - Displays Overview, optional Narrator page (`view.html`), Board, Members, Graph, Transcripts, Raw JSON, and safe file previews under `<swarm_dir>` or `OMP_SWARM_UI_ROOTS`.
 
-Once the workers are added, write `<swarm_dir>/plan.json` (`swarm_dir` is
-returned in every `swarm{action:"add"}` and `swarm{action:"status"}` result):
+## Swarm Directory & Atomic Writes
+
+- Read `<swarm_dir>` from the `swarm_dir` field returned by `swarm{action:"add"}` or `swarm{action:"status"}`.
+- **No env var exists:** Never write `$SWARM_DIR` in shell commands; use the literal path.
+- **Caps & safety:** `plan.json`, `view.json`, and `view.html` are each **≤ 64 KiB** regular files inside `<swarm_dir>`.
+- **Atomic writes:** Invalid or half-written JSON keeps the last-good state and shows an error banner. Always write `<swarm_dir>/plan.json.tmp`, then `mv` it over `<swarm_dir>/plan.json`.
+
+## Lightweight Overview (`plan.json`)
+
+Write `<swarm_dir>/plan.json` to structure Overview before (or without) a narrator. A narrator's `view.json` supersedes `plan.json`'s threads while keeping `plan.json`'s `goal` as fallback.
 
 ```json
 {
-  "goal": {
-    "title": "Fix Hub split pane layouts",
-    "line": "Audit, fix, then verify in both themes."
-  },
-  "tasks": {
-    "auditor": "Audit split panes across states",
-    "fixer": "Put split panes in one card"
-  },
+  "goal": { "title": "Ship billing v2", "line": "API, migration, load tests green" },
   "threads": [
     {
-      "id": "t-split",
-      "title": "Split pane cards",
-      "goal": "Panes share one card with clean headers.",
-      "tasks": ["auditor", "fixer"]
+      "id": "api",
+      "title": "Billing API",
+      "goal": "Idempotent charges and webhook checks",
+      "tasks": ["api-lead", "api-impl-1", "api-impl-2"]
     }
-  ]
+  ],
+  "tasks": {
+    "api-lead": "Contract + review",
+    "api-impl-1": "Charge endpoint",
+    "api-impl-2": "Webhook verifier"
+  }
 }
 ```
 
-- `goal.title` is 4 to 8 words and `goal.line` is at most 12 words.
-- `tasks` maps each worker's roster name to its piece in a few words.
-- `threads` are 1 to 6 groups organized by the outcome they deliver, never by
-  agent, and every task worker sits in one (`tasks` lists worker roster names).
-- Keep `plan.json` under 64 KB. Write atomically (`plan.json.tmp` then rename
-  over `plan.json`) when possible; the UI keeps the last valid parse if it
-  reads invalid JSON.
-- Rewrite the file only when you add workers, move work, or the goal changes.
-  Status, blockers, and asks come from the board, so never put them here.
+- `goal`: string (`"short goal"`) or `{ "title", "line" }`; falls back to swarm `title`.
+- `threads`: `[{ "id", "title", "goal"?, "tasks": ["<member>", ...] }]` (max **20 threads × 40 members**).
+- `tasks`: `{ "<member>": "<short piece>" }` overriding the row's default brief line (clamped to 80 chars).
+- **Hidden-member warning:** Once `threads` is a non-empty array, Overview shows **only** listed members — unlisted live members disappear. Update `plan.json` whenever members change, or omit `threads` to list all live task members under `Work`.
 
-## Progress updates (Markdown)
+## Progress Reel (Status Posts & Screenshots)
 
-Post concise Markdown status updates to the board's Progress carousel at key
-milestones (initial kickoff, phase completions, test/verification results,
-resolved blockers, and final summary). Both the **coordinator** and **task
-workers** can post progress updates, and they work for every kind of swarm
-(backend, infra, data, docs, or UI).
+Parsed automatically from posts by the **coordinator and task roles** (`worker`, `lead`, `reviewer`). Briefs, control posts, system-role posts, and fenced code blocks (`` ``` `` / `~~~`) are ignored. Only the **newest 24 frames** are kept.
 
-Start a line with `Progress:` (either as its own post with no `@mentions`, so
-it updates the Overview without waking mention-mode workers, or at the end of a
-board post):
+- **Progress update:** Start a line with `Progress: <headline>`; lines below become its Markdown body (**≤ 2000 chars**) until the next `Progress:`/`Screenshot:` line or end of post:
+  ```markdown
+  Progress: Auth middleware green
+  - Token rotation and revocation tests pass
+  - Next: session store load check
+  ```
+- **Screenshot frame:** One line per image (`.png`, `.jpg`, `.jpeg`, `.webp`; optional caption after `|`, ≤ 80 chars):
+  ```markdown
+  Screenshot: /abs/path/to/swarm-dir/shots/home-dark.png | Dark theme check
+  ```
+- Save images under `<swarm_dir>/shots/` using absolute paths (no `.`, `..`, `%`, `\`). Re-posting an image path moves it to the end instead of duplicating it.
+- A narrator's non-empty `view.json` `reel.frames` replaces the board-parsed reel.
 
-```markdown
-Progress: Phase 1 complete — parser and lexer green
-- **lexer**: 18/18 unit tests passing (#4)
-- **parser**: 24/24 unit tests passing (#6)
-- Next: verifier auditing both diffs
+## System Roles (`narrator` and `monitor`)
+
+Only the coordinator may add system roles. Both get `wake_mode: "anything"`, see all channels, and do not block `finish`.
+
+```json
+{ "action": "add", "role": "narrator", "brief": "Track 3 workstreams by milestone." }
 ```
 
-A single-line update works too:
-
-```markdown
-Progress: Verification green — all 42 tests and typecheck pass (#9)
+```json
+{ "action": "add", "role": "monitor", "brief": "Tick every 120s; watch for stalls." }
 ```
 
-- Put the short headline (≤ 90 chars) on the `Progress:` line and optional
-  Markdown details (lists, bold/italic, inline or fenced code, tables) below
-  it; keep each update concise (≤ 2,000 characters).
-- Omit `@` before member names in standalone status updates (board addressing
-  scans raw text, including inline code; note that a narrator or a member
-  whose `wake_mode` is `anything` still wakes for every post).
-- Do not put a literal `Progress:` or `Screenshot:` example outside a fenced
-  code block inside a worker's initial `add` brief.
-- Both `/swarm` and `/swarm-ui` show updates immediately from the first entry
-  (`/swarm` lists the latest 8; `/swarm-ui` keeps up to 24 in the interactive
-  Progress carousel, interleaved chronologically with screenshots).
+- **Call rules:**
+  - Omit `name` (auto-assigned; `narrator-2`/`monitor-2` after a kill).
+  - Optional: `brief`, `model`, `effort`.
+  - Forbidden: `n`, `tasks`, `fork`, `channels`, `workspace`, `autobio`.
+  - Limit: at most **one live** narrator and **one live** monitor at a time.
+- **`narrator`:** Read-only on the board and project; writes only `view.json` (+ optional `view.html`) in `<swarm_dir>` and `prefs.md` in `DEFAULTS_DIR`; cannot post or run background jobs; wakes on all posts including `[done]`.
+- **`monitor`:** Periodic watchdog (`bash`, `read_board`, `post_message`); ticks via background sleep (honors interval in `brief`, else ~180 s), goes dormant when idle, cancels on `finish`.
 
-## Screenshots for the timeline
+## Forwarding User Feedback
 
-When the user asked for a change they can see (UI, layout, visuals), flag
-screenshots (from workers or the coordinator) on their own line of a board post:
+The web board is read-only. Forward user UI feedback on the board verbatim:
 
-```
-Screenshot: <absolute path> | what changed, at most 10 words
+```text
+@narrator user feedback: Group review rows under a QA thread.
+@narrator user feedback: on card api-health: Show p99 next to error rate.
 ```
 
-- Save screenshots under `<swarm_dir>/shots/` as `.png`, `.jpg`, `.jpeg`, or
-  `.webp` (≤ 8 MB each); the UI refuses paths outside `<swarm_dir>` (unless
-  explicitly allowlisted in `OMP_SWARM_UI_ROOTS`).
-- Keep the same screen, window size, and theme across shots so frames align;
-  prefer full windows, never crops or diffs.
-- `/swarm` lists the latest 8 progress updates and flagged screenshots with
-  their `#seq`, author, and summary; `/swarm-ui` renders up to 24 in the
-  interactive Progress carousel.
-- Skip screenshots for backend, infra, data, or docs work — use Markdown
-  `Progress:` updates instead.
+- `@narrator` reaches `narrator` and numbered replacements (`narrator-2`, etc.).
+- The narrator answers via `feedback_ack` in `view.json` (never on the board) and saves durable display preferences across swarms (`prefs.md`).
+- Backticks do **not** escape `@` addresses — omit `@` when naming a member passively.

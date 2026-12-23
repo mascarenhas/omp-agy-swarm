@@ -2,6 +2,8 @@
 // Marked with `__isToolDefinition: true` so `sdk.ts` registers them directly, without `customToolToDefinition`.
 
 import type { ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { BOARD_TOOLS } from "../board/roles.ts";
+import type { SwarmToolName } from "../env.ts";
 import type { Member } from "../runtime/member.ts";
 import type { CoordinatorPort, ThinkingCaps } from "../runtime/ports.ts";
 import type { SwarmRuntime } from "../runtime/runtime.ts";
@@ -23,11 +25,6 @@ import {
 	waitEarlierCalls,
 } from "./ops.ts";
 import { DESCRIPTIONS, type Schemas } from "./schemas.ts";
-const ROLE_TOOLS: Record<string, readonly string[]> = {
-	worker: ["swarm", "post_message", "read_board"],
-	narrator: ["read_board"],
-	monitor: ["read_board", "post_message"],
-};
 
 export interface MemberToolDeps {
 	schemas: Schemas;
@@ -86,10 +83,10 @@ export function makeMemberTools(rt: SwarmRuntime, m: Member, gen: number, deps: 
 		// The host's ToolDefinition generic is keyed to its schema type; ours is the zod-like schema it accepts.
 		return tool as unknown as MemberTool;
 	};
-	const all: Record<string, MemberTool> = {
+	const all: Record<SwarmToolName, MemberTool> = {
 		swarm: wrap<SwarmParams>("swarm", deps.schemas.swarm, "write", swarmOp),
 		post_message: wrap<PostParams>("post_message", deps.schemas.post_message, "write", postMessageOp),
 		read_board: wrap<ReadParams>("read_board", deps.schemas.read_board, "read", readBoardOp, earlierBoardOrEffect),
 	};
-	return (ROLE_TOOLS[m.role] ?? []).map(n => all[n]).filter((t): t is MemberTool => !!t);
+	return BOARD_TOOLS[m.role].map(n => all[n]);
 }

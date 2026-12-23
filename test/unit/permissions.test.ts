@@ -4,15 +4,15 @@ import { describe, expect, test } from "bun:test";
 import { helperDepth, type Operation, permitted } from "../../src/tools/permissions.ts";
 
 const C = { name: "coordinator", role: "coordinator" as const };
-const W = { name: "w", role: "worker" as const };
 const N = { name: "narrator", role: "narrator" as const };
 const M = { name: "monitor", role: "monitor" as const };
-const own = { name: "h", role: "worker" as const, addedBy: "w" };
 const other = { name: "x", role: "worker" as const, addedBy: "coordinator" };
-const self = { name: "w", role: "worker" as const, addedBy: "coordinator" };
 const coordT = { name: "coordinator", role: "coordinator" as const, addedBy: "" };
 
-describe("permissions", () => {
+describe.each([["worker", "worker"], ["lead", "worker"], ["lead", "reviewer"], ["reviewer", "reviewer"]] as const)("permissions of a %s with a %s helper", (role, helper) => {
+	const W = { name: "w", role };
+	const own = { name: "h", role: helper, addedBy: "w" };
+	const self = { ...W, addedBy: "coordinator" };
 	test("read-only operations", () => {
 		for (const op of ["status", "models", "channel_list", "read_board", "post_message"] as Operation[]) {
 			expect(permitted(op, C)).toBeNull();
@@ -25,7 +25,7 @@ describe("permissions", () => {
 		expect(permitted("post_message", M)).toBeNull();
 	});
 
-	test("kill/revive: coordinator any worker; worker own helpers only; never the coordinator", () => {
+	test("kill/revive: coordinator any member; others own helpers only; never the coordinator", () => {
 		for (const op of ["kill", "revive"] as Operation[]) {
 			expect(permitted(op, C, other)).toBeNull();
 			expect(permitted(op, W, own)).toBeNull();
@@ -35,7 +35,7 @@ describe("permissions", () => {
 		}
 	});
 
-	test("model: self and own helpers for workers; any member for the coordinator", () => {
+	test("model: self and own helpers; any member for the coordinator", () => {
 		expect(permitted("model", C, other)).toBeNull();
 		expect(permitted("model", C, coordT)).toBeNull();
 		expect(permitted("model", W, self)).toBeNull();
@@ -61,7 +61,7 @@ describe("permissions", () => {
 		expect(permitted("channel_subscribe", C, coordT)).not.toBeNull();
 	});
 
-	test("wake mode: any member for the coordinator, itself included; self and own helpers for workers", () => {
+	test("wake mode: any member for the coordinator, itself included; self and own helpers for others", () => {
 		expect(permitted("wake_mode", C, coordT)).toBeNull();
 		expect(permitted("wake_mode", C, other)).toBeNull();
 		expect(permitted("wake_mode", W, self)).toBeNull();
@@ -70,11 +70,11 @@ describe("permissions", () => {
 		expect(permitted("wake_mode", W, coordT)).not.toBeNull();
 		expect(permitted("wake_mode", M, { ...self, name: "monitor" })).not.toBeNull();
 	});
+});
 
-	test("helper depth", () => {
-		const added: Record<string, string> = { a: "coordinator", b: "a", c: "b" };
-		expect(helperDepth("a", n => added[n])).toBe(1);
-		expect(helperDepth("b", n => added[n])).toBe(2);
-		expect(helperDepth("c", n => added[n])).toBe(3);
-	});
+test("helper depth", () => {
+	const added: Record<string, string> = { a: "coordinator", b: "a", c: "b" };
+	expect(helperDepth("a", n => added[n])).toBe(1);
+	expect(helperDepth("b", n => added[n])).toBe(2);
+	expect(helperDepth("c", n => added[n])).toBe(3);
 });
