@@ -10,8 +10,9 @@ import {
 	shortSessionId,
 	stageArchivedForkSource,
 } from "../board/archive.ts";
-import { channelMentions, effectiveChannels, MAIN } from "../board/channels.ts";
-import type { Role, WakeMode, WorkspaceMode } from "../board/types.ts";
+import { addressWords, answersTo, channelMentions, effectiveChannels, MAIN } from "../board/channels.ts";
+import { isSystemRole, isTaskRole, MEMBER_ROLES } from "../board/roles.ts";
+import type { WakeMode, WorkspaceMode } from "../board/types.ts";
 import {
 	CHANNEL_RE,
 	DEFAULT_SCOUT_EFFORT,
@@ -428,11 +429,13 @@ function scoutOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 	});
 }
 
+const REVIEWER_FORK = "a reviewer can fork only a reviewer or the coordinator, because a fork of an author inherits the author's view of its own work. Omit fork to start it fresh";
+
 async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 	const caller0 = ctx.caller;
-	if (caller0 && caller0.role !== "coordinator" && caller0.role !== "worker") return fail(`${caller0.role} members cannot add members`);
-	const role: Role = p.role === "narrator" || p.role === "monitor" ? p.role : p.role === undefined || p.role === "worker" ? "worker" : ("bad" as Role);
-	if ((role as string) === "bad") return fail('role must be "worker", "narrator" or "monitor"');
+	if (caller0 && isSystemRole(caller0.role)) return fail(`${caller0.role} members cannot add members`);
+	const role = p.role === undefined ? "worker" : MEMBER_ROLES.find(r => r === p.role);
+	if (!role) return fail(`role must be one of ${MEMBER_ROLES.join(", ")}`);
 	const ws: WorkspaceMode = p.workspace === "share" || p.workspace === "branch" ? p.workspace : "inherit";
 	if (p.workspace !== undefined && p.workspace !== "inherit" && p.workspace !== "share" && p.workspace !== "branch")
 		return fail('workspace must be "inherit", "share" or "branch"');
@@ -442,15 +445,14 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 	const callerRole = ctx.caller?.role ?? "coordinator";
 	if (rt0?.finishing) return fail("finish is in progress");
 	if (rt0?.spendExceeded()) return fail(`the swarm's spend ceiling ($${ctx.env.maxCostUsd}) was reached; no new members are started`);
-	const isRoleAdd = role === "narrator" || role === "monitor";
-	if (callerRole === "worker" && ctx.caller && rt0) {
-		if (isRoleAdd) return fail("only the coordinator adds a narrator or monitor");
+	if (callerRole !== "coordinator" && ctx.caller && rt0) {
+		if (role !== "worker" && role !== "reviewer") return fail(`only the coordinator adds a ${role}`);
 		const depth = helperDepth(ctx.caller.name, n => rt0.members.get(n)?.addedBy);
 		if (depth >= LIMITS.helperDepth) return fail(`helpers can be nested at most ${LIMITS.helperDepth} deep`);
 	}
 	let brief = (p.brief ?? "").trim();
 	const specs: ReserveSpec[] = [];
-	if (isRoleAdd) {
+	if (isSystemRole(role)) {
 		if (p.n !== undefined || p.tasks !== undefined || p.fork !== undefined || p.channels !== undefined || ws !== "inherit" || p.autobio === true)
 			return fail(`n, tasks, fork, channels, workspace and autobio are not available for role ${role}`);
 		const live = rt0?.workersOf(role) ?? [];
@@ -467,7 +469,7 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 	} else {
 		const name = (p.name ?? "").trim();
 		if (!name) return fail("name is required");
-		if (ROLE_WORKER_NAME_RE.test(name)) return fail(`a worker may not be named ${name}; use role:"narrator" or role:"monitor"`);
+		if (ROLE_WORKER_NAME_RE.test(name)) return fail(`a ${role} may not be named ${name}; use role:"narrator" or role:"monitor"`);
 		if (!brief) return fail("brief is required");
 		if (p.tasks !== undefined && p.n !== undefined) return fail("use tasks or n, not both");
 		if (p.tasks !== undefined) {
@@ -518,6 +520,7 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 			if (!rt0 || !src || src.role === "coordinator") return fail(`unknown fork source ${p.fork}`);
 			const denied = permitted("fork", ctx.caller ?? rt0.coordinator, { name: src.name, role: src.role, addedBy: src.addedBy });
 			if (denied) return fail(denied);
+			if (role === "reviewer" && src.role !== "reviewer") return fail(REVIEWER_FORK);
 			const file = src.sessionFile ? join(rt0.dir, "sessions", basename(src.sessionFile)) : "";
 			if (!file || !existsSync(file)) return fail(`${src.name} has no saved transcript`);
 			fork = { source: src.name, file };
@@ -546,6 +549,10 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 			currentGeneration: rt0?.generation,
 		});
 		if ("error" in staged) return fail(staged.error);
+		if (role === "reviewer" && staged.archived.role !== "reviewer") {
+			staged.cleanup();
+			return fail(REVIEWER_FORK);
+		}
 		cleanupStagedFork = staged.cleanup;
 		fork = {
 			source: staged.source,
@@ -908,21 +915,14 @@ function channelOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 // post_message
 // ---------------------------------------------------------------------------
 
-const AT_WORD = /(?<![\p{L}\p{Nd}_-])@(#?)([\p{L}\p{Nd}_-]+)/gu;
-
 function unknownMentions(rt: SwarmRuntime, text: string): string[] {
-	const out: string[] = [];
+	const out = new Set<string>();
 	const names = [...rt.members.keys()];
-	for (const m of text.matchAll(AT_WORD)) {
-		const isChannel = m[1] === "#";
-		const word = (m[2] ?? "").toLowerCase();
-		if (isChannel) {
-			if (word === MAIN || rt.board.channel(word)) continue;
-		} else if (word === "all" || names.includes(word) || names.some(n => new RegExp(`^${word.replace(/[-]/g, "\\-")}-\\d+$`).test(n))) continue;
-		const tok = `@${m[1]}${m[2]}`;
-		if (!out.includes(tok)) out.push(tok);
+	for (const { channel, word, token } of addressWords(text)) {
+		const known = channel ? word === MAIN || !!rt.board.channel(word) : word === "all" || names.some(n => answersTo(n, word));
+		if (!known) out.add(token);
 	}
-	return out;
+	return [...out];
 }
 
 export function postMessageOp(ctx: OpsContext, p: PostParams): ToolResult {
@@ -944,7 +944,7 @@ export function postMessageOp(ctx: OpsContext, p: PostParams): ToolResult {
 		const ch = rt.board.channel(channel);
 		if (!ch) return fail(`channel #${channel} does not exist`);
 		if (ch.archived) return fail(`channel #${channel} is archived`);
-		if (caller.role === "worker") {
+		if (isTaskRole(caller.role)) {
 			const set = effectiveChannels(caller.role, caller.channels, caller.name);
 			if (!set.includes(channel) && !set.includes("*")) return fail(`${caller.name} is not subscribed to #${channel}; post in main or one of your channels`);
 		}

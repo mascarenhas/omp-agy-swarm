@@ -1,6 +1,6 @@
 // Who calls on whom. The coordinator soaks in the middle; lines get thicker with every post.
 
-import { capybara, condition } from "./capy.js";
+import { capybara, condition, isWatcher } from "./capy.js";
 import { button, h, num, plural, s, section } from "./dom.js";
 import { byPlace } from "./spring.js";
 
@@ -53,9 +53,9 @@ export class Graph {
 
 	#draw() {
 		const all = [...this.#store.members.values()];
-		this.watchers.el.hidden = !all.some(m => m.role === "narrator" || m.role === "monitor");
+		this.watchers.el.hidden = !all.some(m => isWatcher(m.role));
 		this.gone.el.hidden = !all.some(m => m.killed);
-		const shown = all.filter(m => (this.gone.input.checked || !m.killed) && (this.watchers.input.checked || m.role === "coordinator" || m.role === "worker")).sort(byPlace);
+		const shown = all.filter(m => (this.gone.input.checked || !m.killed) && (this.watchers.input.checked || !isWatcher(m.role))).sort(byPlace);
 		const names = new Set(shown.map(m => m.name));
 		const broad = this.broad.input.checked;
 		const edges = [...this.#store.edges.values()]

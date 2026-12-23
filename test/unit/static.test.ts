@@ -3,7 +3,9 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative } from "node:path";
+import { YAML } from "bun";
 import { Board } from "../../src/board/board.ts";
+import { MEMBER_ROLES } from "../../src/board/roles.ts";
 import { SUPPORTED_HOST } from "../../src/env.ts";
 import { autobioProfileMarkdown, autobioProfileName, firstMessage, forkPinMarker, roleBlock, skillBody, wakeText, workerContract } from "../../src/runtime/prompts.ts";
 import { REPO } from "../helpers/harness.ts";
@@ -147,11 +149,14 @@ describe("web files", () => {
 });
 
 describe("package", () => {
-	test("stays private while NOTICE.md lists files derived from Antigravity", () => {
+	test("stays private while its history holds Antigravity files; NOTICE.md records what replaced them", () => {
 		const notice = readFileSync(join(REPO, "NOTICE.md"), "utf8");
 		const pkg = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
-		for (const derived of ["src/board/channels.ts", "skills/"]) expect(notice).toContain(derived);
+		for (const replaced of ["src/board/channels.ts", "skills/"]) expect(notice).toContain(replaced);
+		expect(notice).not.toMatch(/^#+ .*derived from/im);
 		expect(notice).not.toContain("web/vendor");
+		// The upstream file that an old test compared against must not become a dependency again.
+		for (const doc of [notice, readFileSync(join(REPO, "README.md"), "utf8")]) expect(doc).not.toContain("AGY_SWARM_REF");
 		expect(pkg.private).toBe(true);
 		expect(pkg.omp.extensions).toEqual(["./src/index.ts"]);
 		expect(pkg.pi.extensions).toEqual(["./src/index.ts"]);
@@ -171,6 +176,24 @@ describe("package", () => {
 	});
 });
 
+describe("skills", () => {
+	const root = join(REPO, "skills");
+	const skills = readdirSync(root).map(dir => {
+		const text = readFileSync(join(root, dir, "SKILL.md"), "utf8");
+		return { dir, meta: YAML.parse(/^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] ?? "") as Record<string, unknown>, body: skillBody(text).trim() };
+	});
+
+	test("each is named after its folder and has a description and a body", () => {
+		for (const { dir, meta, body } of skills)
+			expect([dir, meta?.name, typeof meta?.description === "string" && meta.description.length > 0, body.length > 0]).toEqual([dir, dir, true, true]);
+	});
+
+	test("every role but worker has one, and exactly those are hidden from the skill list", () => {
+		const roles = MEMBER_ROLES.filter(r => r !== "worker").map(r => `swarm_${r}`);
+		expect(skills.filter(s => s.meta?.hide === true).map(s => s.dir).sort()).toEqual(roles.sort());
+	});
+});
+
 describe("prompts", () => {
 	const ws = { mode: "share" as const, path: "/s/workspaces/p", branch: "swarm/sid/p" };
 	test("worker contract names the member, adder, workspace and swarm dir, and says how to wait", () => {
@@ -185,12 +208,14 @@ describe("prompts", () => {
 		expect(t).toContain("Swarm directory (shared files; save screenshots under its shots/ folder): /s");
 	});
 
-	test("role block carries SWARM_DIR, DEFAULTS_DIR (narrator) and the skill body without frontmatter", () => {
+	test("role block: a watching role replaces rules 2–6 and gets its directories, a working role adds to the rules", () => {
 		const body = skillBody("---\nname: x\nhide: true\n---\n\n# Body\ntext");
 		expect(body.trim()).toBe("# Body\ntext");
-		const b = roleBlock("narrator", "/s", "/d", body);
-		expect(b).toContain("SWARM_DIR=/s\nDEFAULTS_DIR=/d");
-		expect(roleBlock("monitor", "/s", "/d", body)).not.toContain("DEFAULTS_DIR");
+		const replaces = "This role replaces rules 2–6 above.\nSWARM_DIR=/s\n";
+		expect(roleBlock("narrator", "/s", "/d", body)).toBe(`<swarm_role name="narrator">\n${replaces}DEFAULTS_DIR=/d\n# Body\ntext\n</swarm_role>`);
+		expect(roleBlock("monitor", "/s", "/d", body)).toBe(`<swarm_role name="monitor">\n${replaces}# Body\ntext\n</swarm_role>`);
+		for (const role of ["lead", "reviewer"] as const)
+			expect(roleBlock(role, "/s", "/d", body)).toBe(`<swarm_role name="${role}">\nThis role adds to the rules above; all of them still apply.\n# Body\ntext\n</swarm_role>`);
 	});
 
 	test("first message and wake text", () => {
@@ -255,14 +280,18 @@ describe("prompts", () => {
 
 		const pin = forkPinMarker({
 			name: "branch-a",
+			role: "worker",
 			addedBy: "coordinator",
 			forkSource: "coordinator",
+			forkPaths: { inherited: ["/repo"], own: ws.path },
 			contract: inheritedContract,
 			brief: "Investigate parser.",
 			task: "slice A",
 			inheritedPrefix: true,
 		});
 		expect(pin).toContain("[swarm:fork-identity]");
+		expect(pin).toContain("Your role is `worker`. Every `<swarm_worker>`, `<swarm_role>` and fork-identity block above this marker describes an earlier member");
+		expect(pin).toContain(`written in \`/repo\`, but you work in \`${ws.path}\`.`);
 		expect(pin).toContain("<swarm_worker>");
 		expect(pin).toContain("Investigate parser.");
 		expect(pin).toContain("Your slice: slice A");

@@ -178,7 +178,12 @@ input[type="checkbox"] { accent-color: var(--water-ink); }
 .yuzu { fill: #f7c62f; }
 .yuzu-shade { fill: #dfa21b; }
 .leaf { fill: #5d9a3e; }
+.leaf.edged { stroke: #2c5a26; stroke-width: 1; stroke-linejoin: round; }
+.leaf-rib { fill: none; stroke: #2c5a26; stroke-width: 1; stroke-linecap: round; }
 .wire { fill: rgb(255 255 255 / 35%); stroke: var(--line-c); stroke-width: 1.2; }
+.lens { fill: rgb(255 255 255 / 40%); stroke: #3f5560; stroke-width: 2; }
+.lens-shine { fill: none; stroke: #fff; stroke-width: 1.1; stroke-linecap: round; }
+.grip { fill: none; stroke: #3f5560; stroke-width: 3.4; stroke-linecap: round; }
 .gear { fill: #3f5560; }
 .gear-lens { fill: #9fd4e6; }
 .pole { fill: none; stroke: var(--ink); stroke-width: 1.6; stroke-linecap: round; }

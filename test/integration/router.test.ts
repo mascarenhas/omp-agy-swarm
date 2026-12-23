@@ -4,7 +4,8 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fastTimers, Harness, settle, until } from "../helpers/harness.ts";
+import { skillBody } from "../../src/runtime/prompts.ts";
+import { fastTimers, Harness, REPO, settle, until } from "../helpers/harness.ts";
 
 const timer = { jobs: ["sleep"], agents: [], queued: false } as const;
 
@@ -284,12 +285,13 @@ describe("monitor", () => {
 		return inputs;
 	}
 
-	test("has a shell and background jobs, and its contract tells it to tick with them", async () => {
+	test("has a shell and background jobs, and its contract carries the shipped monitor skill", async () => {
 		h = new Harness();
 		await addMonitor({ dormant: false });
 		const o = h.session("monitor").opts;
 		expect(o.toolNames).toEqual(["bash", "read_board", "post_message"]);
-		expect(o.appendSystemPrompt).toContain('bash{command: "sleep 180 &"}');
+		expect(o.appendSystemPrompt).toContain("run them in the background via bash");
+		expect(o.appendSystemPrompt).toContain(skillBody(readFileSync(join(REPO, "skills", "swarm_monitor", "SKILL.md"), "utf8")).trim());
 	});
 
 	test("while its timer runs only a mention wakes it early; dormant, any post does", async () => {

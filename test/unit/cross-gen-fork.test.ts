@@ -225,13 +225,13 @@ describe("cross-generation & cross-rollover forking (v0.4.2)", () => {
 			if (lastBetaOpts.mode.kind === "fork") {
 				expect(lastBetaOpts.mode.canonicalSourceFile).toBe(realpathSync(beta2Path));
 				expect(lastBetaOpts.mode.expectedSourceConversationId).toBe(beta2.conversationId);
+				expect(lastBetaOpts.mode.sourceAgentId).toBeUndefined();
 				// Staging dir MUST have been cleaned up after addOp completed!
 				expect(existsSync(lastBetaOpts.mode.sourceFile)).toBe(false);
 			}
 			expect(lastBetaOpts.autobio?.inheritedPrefix).toBe(true);
 			expect(lastBetaOpts.autobio?.forkSource).toBe("g2/beta");
 			expect(lastBetaOpts.autobio?.forkSourceMemberName).toBe("beta");
-			expect(lastBetaOpts.autobio?.forkSourceAgentId).toBeUndefined();
 
 			const forkG1 = await swarmOp(makeOps(registry, binding, deps), {
 				action: "add",

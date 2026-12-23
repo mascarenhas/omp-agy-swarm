@@ -2,6 +2,7 @@
 // hidden until K. Detail in place, or in a right-hand column on wide terminals (§10.2).
 
 import type { Accessor, KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
+import { isSystemRole, isTaskRole } from "../../../board/roles.ts";
 import { type MemberView, spendText } from "../../model.ts";
 import { fit, pad, sanitizeLine } from "../../sanitize.ts";
 import { printable } from "../keys.ts";
@@ -39,7 +40,7 @@ export class MembersView implements View {
 		const rows: Row[] = [];
 		const coord = all.find(m => m.role === "coordinator");
 		if (coord) rows.push({ member: coord, text: "", indent: 0 });
-		const workers = all.filter(m => m.role === "worker");
+		const workers = all.filter(m => isTaskRole(m.role));
 		const workerNames = new Set(workers.map(w => w.name));
 		const byAdder = new Map<string, MemberView[]>();
 		for (const w of workers) {
@@ -73,7 +74,7 @@ export class MembersView implements View {
 			if (!key.startsWith("\0")) rows.push({ text: `${key}-* (${ms.length})`, indent: 0 });
 			for (const m of ms) emit(m, key.startsWith("\0") ? 0 : 1);
 		}
-		for (const m of all.filter(x => x.role === "narrator" || x.role === "monitor")) rows.push({ member: m, text: "", indent: 0 });
+		for (const m of all.filter(x => isSystemRole(x.role))) rows.push({ member: m, text: "", indent: 0 });
 		this.#orderedKey = cache;
 		return this.#rows = rows;
 	}
@@ -102,7 +103,7 @@ export class MembersView implements View {
 			if (!m) return item(`group:${id(groupLabel.split(" ")[0]!)}`, [span(groupLabel, "accent strong")], undefined, undefined, true);
 			const state = m.failure ? "failed" : m.state;
 			return item(`member:${id(m.name)}`, [span(m.name, "strong"), span(` · ${state}`, stateTone(state))],
-				[span(`${m.role === "worker" && indent && m.addedBy !== "coordinator" ? `Helper of ${m.addedBy} · ` : ""}${m.role} · `, "muted"),
+				[span(`${isTaskRole(m.role) && indent && m.addedBy !== "coordinator" ? `Helper of ${m.addedBy} · ` : ""}${m.role} · `, "muted"),
 					span(`${m.model || "?"}${m.effort ? ` · ${m.effort}` : ""}`, "mono"),
 					span(` · ${m.unread} unread · ${m.owed} owed`, "num")], stateTone(state));
 		});

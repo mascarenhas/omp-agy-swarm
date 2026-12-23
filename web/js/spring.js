@@ -4,8 +4,8 @@
 import { capybara, condition } from "./capy.js";
 import { h, section } from "./dom.js";
 
-const ORDER = { coordinator: 0, worker: 1, narrator: 2, monitor: 3 };
-export const byPlace = (a, b) => ORDER[a.role] - ORDER[b.role] || a.briefSeq - b.briefSeq || a.name.localeCompare(b.name);
+const ORDER = ["coordinator", "lead", "worker", "reviewer", "narrator", "monitor"];
+export const byPlace = (a, b) => ORDER.indexOf(a.role) - ORDER.indexOf(b.role) || a.briefSeq - b.briefSeq || a.name.localeCompare(b.name);
 
 export class Spring {
 	#spots = new Map();

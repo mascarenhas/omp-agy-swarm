@@ -37,12 +37,15 @@ export function condition(member, blocked = false) {
 	return { key: "waiting", text: "Waiting" };
 }
 
+/** Watches the swarm rather than working in it. */
+export const isWatcher = role => role === "narrator" || role === "monitor";
+
 const EYES = { working: "awake", failed: "awake", waiting: "calm", stopped: "asleep", gone: "asleep" };
+const GEAR = { lead: "leaf", reviewer: "magnifier", narrator: "glasses", monitor: "binoculars" };
 
 function parts(name, role, key) {
 	const out = ["body", EYES[key] ?? "calm", role === "coordinator" ? "yuzu" : "towel"];
-	if (role === "narrator") out.push("glasses");
-	if (role === "monitor") out.push("binoculars");
+	if (GEAR[role]) out.push(GEAR[role]);
 	return out;
 }
 

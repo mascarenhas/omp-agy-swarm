@@ -1,10 +1,10 @@
 // Board: ring sets fixed at the post, self/control never ring, the three unread questions, pages,
-// and parity of the incremental view with channels.ts memberView on generated boards.
+// and parity of the incremental view with the whole-log model on generated boards.
 
 import { describe, expect, test } from "bun:test";
 import { Board, type BoardMember } from "../../src/board/board.ts";
-import { channelRegistry, currentChannels, memberView } from "../../src/board/channels.ts";
-import type { BoardRecord, Role } from "../../src/board/types.ts";
+import type { BoardMessage, BoardRecord, Role } from "../../src/board/types.ts";
+import { ringOf, viewOf } from "../helpers/channel-model.ts";
 import { genBoard, rng } from "../helpers/gen-board.ts";
 
 function mkBoard(members: { name: string; role: Role; set?: string[] | null }[]) {
@@ -168,31 +168,25 @@ describe("pages", () => {
 });
 
 describe("incremental view parity", () => {
-	test("visibleTo and ring sets equal memberView/mentionsIn on 200 generated boards (log replayed by load)", () => {
+	test("visibility and ring sets equal the whole-log model on 200 generated boards, live and reloaded", () => {
+		const rings = (board: Board) => board.messages.map(({ ring }: BoardMessage) => ({ mentions: [...ring.mentions].sort(), sees: [...ring.sees].sort() }));
 		for (let seed = 1; seed <= 200; seed++) {
 			const g = genBoard(seed, 30);
 			const list: BoardMember[] = g.members.map(m => ({ name: m.name, role: m.role, addedSeq: 0, killedSeq: undefined }));
 			const live = new Board({ boardMembers: () => list });
 			for (const m of g.members) live.seedStoredSet(m.name, m.stored);
 			for (const r of g.records) live.append(r);
+			// A reload starts from the sets the roster saved last, yet every earlier post keeps the
+			// ring that was fixed when it was made.
 			const loaded = new Board({ boardMembers: () => list });
-			for (const m of g.members) loaded.seedStoredSet(m.name, m.stored);
+			for (const m of g.members) loaded.seedStoredSet(m.name, live.storedSet(m.name));
 			loaded.load(g.records);
-			const reg = channelRegistry(g.records);
+			const expected = g.records.map((_, i) => ringOf(g.members, g.records, i));
+			expect([seed, rings(live)]).toEqual([seed, expected]);
+			expect([seed, rings(loaded)]).toEqual([seed, expected]);
 			for (const m of g.members) {
-				const cur = currentChannels(m.name, m.stored, g.records);
-				const view = memberView(m.name, m.role, cur, g.records, reg);
-				const ours = live.messages.map(msg => live.visibleTo(m.name, m.role, msg));
-				expect(ours).toEqual(view.visible);
-				for (let i = 0; i < live.messages.length; i++) {
-					const a = live.messages[i];
-					const b = loaded.messages[i];
-					if (!a || !b) continue;
-					// V4: a reload recomputes each post's ring with the sets and channel state as of
-					// that post, so it equals what the live board fixed at the post.
-					expect([...a.ring.mentions].sort()).toEqual([...b.ring.mentions].sort());
-					expect([...a.ring.sees].sort()).toEqual([...b.ring.sees].sort());
-				}
+				const visible = g.records.map((_, i) => viewOf(m, g.records, i).sees);
+				for (const board of [live, loaded]) expect([seed, m.name, board.messages.map(msg => board.visibleTo(m.name, m.role, msg))]).toEqual([seed, m.name, visible]);
 			}
 		}
 	});

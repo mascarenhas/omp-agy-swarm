@@ -1,599 +1,155 @@
 ---
 name: swarm
-description: >-
-  Run a swarm: parallel worker agents, each in its own conversation,
-  collaborating through one shared message board. Read this before the first
-  swarm{action:"add"} when work splits into independent pieces or when a
-  verifier should check an author's work.
+description: "Coordinate multi-agent swarms on a shared message board: roles, fork-first fan-out, channels, workspaces, autobio merge, and clean completion."
 ---
 
-# You are the swarm coordinator
+# Swarm Coordination
 
-A swarm is a set of workers, each its own agent in its own conversation, that
-collaborate by posting to one shared message board. You are the coordinator:
-the user talks to you in the main conversation (and may also DM a specific
-participant directly with `@<handle> <message>` to steer it without waking you
-or posting to the board), and the workers talk to you and to each other on the
-board.
+Coordinate parallel full-agent sessions (`omp`) over a shared message board.
+For the Overview (`plan.json`), Progress/Screenshot reel, `/swarm` TUI, `/swarm-ui` web board, and system roles (`narrator`, `monitor`), read `skill://swarm_pane`.
 
-Your hands are three tools:
+## Operating Loop
 
-| Tool | What it is for |
-|---|---|
-| `swarm` | `status`, `models`, `add`, `model`, `scout`, `kill`, `revive`, `merge`, `new`, `finish`, `title`, `channel` — the swarm itself |
-| `post_message` | say something on the board; this is how you assign work |
-| `read_board` | read posts after your cursor (or `since`); `status: true` for member states and cursors |
+Swarm when work splits into parallel streams, needs peer coordination on a board, or benefits from independent verification.
+Stay single-agent for small linear tasks; use native `task` subagents for brief isolated lookups.
 
-There is no wait tool: **to wait, end your turn.** Posts that name you wake you
-(see **Waiting**).
+- **Wait by ending your turn.** Never poll `read_board` or block in a tool call. After adding members or posting, reply with one short line and no tool calls.
+- **Debounced delivery.** Bursts coalesce (400 ms quiet, 2 s cap). Addressed posts push mid-turn between tool batches; idle members wake when called.
+- **Headless stop-gate.** Ending your turn while task members work or unread posts remain keeps headless runs open until `finish` succeeds.
+- **Direct user steers.** Users can message `@member …` directly without posting to the board.
+- **Shared directory.** Read `swarm_dir` from `swarm{action:"status"}` or `swarm{action:"add"}` results.
 
-## Do not do the work
+## Roles & Topology
 
-Technical work goes to the swarm. A coordinator writing code is a coordinator
-not watching the swarm, and an unwatched swarm quietly stops. Reading is not
-doing: read what comes back, judge it, and decide what happens next — that part
-is the job.
+| Role | Class | Purpose | `name` | Spawning & Scope |
+|---|---|---|---|---|
+| `lead` | Task | Scope stream, fork helpers, integrate, verify | Required | Coordinator-added (depth 1); adds depth-2 leaves |
+| `reviewer` | Task | Independent read-only adversarial verifier | Required | Fresh, `reviewer` fork, or `coordinator` fork |
+| `worker` | Task | Default leaf executor for a bounded slice | Required | Depth-1 may add depth-2 leaves |
+| `narrator` | System | Read-only Overview maintainer (`skill://swarm_pane`) | Omit | Cannot post or spawn |
+| `monitor` | System | Timer-driven stall detector (`skill://swarm_pane`) | Omit | `bash`, `read_board`, `post_message` only |
 
-It is not just code. Investigations, research, builds/tests, syncs, and review
-fixes also go to workers; answering the user from a quick read-only lookup is
-fine. Keep your own turns short so you stay free to respond to the user — brief,
-reply, and end the turn. Never sit inside a long task of your own while the user
-waits. When the user asks for something new mid-swarm, brief a
-worker for it rather than doing it inline.
+- **Uniform task capabilities:** `lead`, `reviewer`, and `worker` share identical worker tools, `wake_mode: "mentions"`, own view (`main` + subscribed channels), and full `autobio`, `fork`, `merge`, `tasks`, `n`, `workspace`, and `channels` support.
+  `<swarm_role>` blocks for `lead` and `reviewer` augment `<swarm_worker>` rules 1–7.
+- **Permissions & depth (`helperDepth = 2`):** Only the coordinator adds `lead`s or splittable `reviewer`s (depth 1).
+  Depth-1 task members may add depth-2 `worker`/`reviewer` leaves, fork themselves or own helpers, and `kill`/`revive`/`merge` only own helpers; `model`, `channel` `subscribe`/`unsubscribe`, and `wake_mode` work on themselves or own helpers (and any task member may configure itself).
+- **Enforced reviewer independence:** Runtime refuses `role: "reviewer"` forked from any `worker` or `lead` (live or archived).
+  Start reviewers **fresh** for maximum independence, fork another `reviewer` to split streams/axes, or fork a non-authoring `coordinator`.
+  Reviewers never edit authors' deliverables.
 
-## Start it
+## Fork-First & `omp-autobio`
 
-1. **Size the swarm, then split the task** into pieces that do not collide.
-   One worker per file, per target, or per question; say who owns what before
-   anyone starts. Two workers editing the same file is the failure mode to
-   design out, not to manage. A lean swarm is better than a crowded one: every
-   worker costs tokens whether or not it has anything to do, and every post is
-   read by all the others. Count the pieces that can genuinely proceed
-   independently — eight files with no shared interface split eight ways, a
-   refactor behind one function not at all — and add that many workers, plus
-   one verifier for every two to four of them (below).
-2. **Name the swarm** as soon as you know what the work is:
-   `swarm{action:"title", title:"the parser rewrite"}` (≤ 80 characters).
-3. **Add a worker per piece**, named for its job:
+Check `autobio_available` / `autobio_active` via `swarm{action:"status"}`.
+When available, pass `autobio: true` on `lead`s, `reviewer`s, and forked helpers.
 
-```
-swarm{action:"add", name:"parser",
-      brief:"You own src/parser.rs. Make the three failing cases in
-             parser_test.rs pass without changing the test. Post [done] with
-             the diff summary and the test output to the board when they pass."}
+```json
+{"action":"status"}
 ```
 
-Leaving `model` and `effort` off runs the worker on your own model and effort,
-and that is the plan: every worker inherits your model and effort unless the
-user asks for another (see **Model and effort choice** below).
-
-**The brief is public.** `add` posts it to the board as you (`@parser <brief>`,
-in its first channel if `channels` is passed) and delivers it in the worker's
-first message so the worker can start right away. Every member — verifiers, and
-you after a compaction — can see what each worker was told on the board, so do
-not put anything in a brief that is not for the whole swarm.
-
-**The brief is everything the worker gets.** A worker starts fresh: it has not
-seen this conversation, the user's request, or anything you have read. State
-what it owns, what it must not touch, what it needs to know that it cannot
-easily find, and what "done" looks like (≤ 6,000 characters). A brief that
-assumes context the worker has not got produces a worker that invents it.
-
-**Long-horizon workers (`autobio: true`).** When `omp-autobio` is loaded
-(`swarm{action:"status"}` reports `autobio_available: true`), you can opt a
-worker into autobiographical context folding by passing `autobio: true` on
-`add` (ordinary `worker` role only, not `narrator`/`monitor`; requires a
-supported transport — not server-side sessions like `antigravity-cli`).
-- When `autobio: true` is set, the `brief` you pass is written as that worker's
-  **Core Identity Profile** (under `<swarm_dir>/profiles/<name>.md`) and pinned
-  in its Foundation Head across every fold. For `tasks` groups, each slice gets
-  its own profile file with `Your slice: …` appended.
-- **Structure `autobio: true` briefs with explicit headings** so the worker can
-  tell permanent guidance apart from its opening assignment across later folds:
-  ```markdown
-  ## Role
-  Who you are and what you own (and must not touch).
-
-  ## Standing instructions
-  Durable rules, interfaces, verification standards, and reporting conventions
-  that apply for the whole swarm.
-
-  ## Initial task
-  The concrete first assignment and what `[done]` looks like.
-  ```
-- **Cache-preserving forks (`fork` + `autobio: true`, requires `omp-autobio >= 0.2.0`).**
-  When you fork a live autobio-active parent (`coordinator` when
-  `autobio_active: true`, or another live `autobio: true` worker) onto the same
-  model, the worker inherits the parent's Foundation Head (with its Core
-  Identity Profile read-only), compiled autobiographical memory segments,
-  verified byte-identical wire tool prefix, and prompt cache key so turn 1 hits
-  the parent's KV cache. Its `<swarm_worker>` contract and brief are placed in a
-  standalone pinned fork marker (`autobio-pin`) that folds cleanly on both
-  sides; disallowed client-executed parent tools stay in the wire schema as
-  refusal stubs while full worker runtime policy remains enforced.
-- **Merging a worker's memory (`swarm{action:"merge"}`).** Call
-  `swarm{action:"merge", name, budget_tokens?, focus?, kill?}` on an idle
-  `autobio: true` worker to receive a first-person autobiographical summary of
-  its post-fork (or full) trajectory compressed to `budget_tokens` (default
-  `2000`, `100..32000`) directly in the tool result. `merge` is read-only and
-  non-destructive by default (pass `kill: true` only if you want to terminate
-  the worker after a successful summary).
-- **Starting a fresh swarm (`swarm{action:"new"}`) & cross-generation forking.** In a long-lived session
-  (especially under `omp-autobio`), call `swarm{action:"new", title?, abandon?}`
-  after finishing (or with `abandon: true`) to archive the current swarm in
-  place — preserving all transcripts, logs, and worktrees — and open a clean
-  board, empty roster, and new generation so names can be reused cleanly.
-  Coordinators can carry forward a specialist from an archived generation (including
-  generations from prior sessions before `/autobio roll` or `/fork`, discovered via
-  `parentSession` lineage and listed under `archived_generations` in `swarm{action:"status"}`)
-  by passing `fork: "prev/<name>"` (most recent archived generation), `fork: "g<N>/<name>"`
-  (specific generation), or `fork: "<session_id>:g<N>/<name>"` (when multiple sessions
-  share a generation number) on `add`. Combining with `autobio: true` preserves the archived
-  worker's compiled memories, read-only Core Identity Profile, archive chain, and (when its
-  saved prefix snapshot matches the target model and pin) Option A wire-prefix cache.
-- The worker's first conversation message simply refers to its Core Identity
-  Profile (or pinned fork identity marker) and board `#seq` instead of repeating
-  the brief, so no part of turn 1 is locked in the Head during later folds.
-- Every completed cycle of an autobio worker closes as a turn boundary where
-  staged folds publish and completed turns become foldable while raw
-  history stays searchable via `autobio_search`, `autobio_read`, and
-  `autobio_scout`. With `omp-autobio >= 0.2.3`, workers also receive a
-  hard-threshold pause aside (`pauseNudgeMode: "nudge-only"`) during long
-  prefix-bound tool loops; if a worker ends its turn to let a staged fold
-  publish, the swarm keeps it live and automatically resumes it on the folded
-  context.
-4. **Overview, progress updates, and monitor.**
-   - **Overview (default):** read `skill://swarm_pane` and write
-     `<swarm_dir>/plan.json` once workers are added (`swarm_dir` is in every
-     `add`/`status` result). Post brief Markdown status updates to the Progress
-     reel (`Progress: …` — see `skill://swarm_pane`) as phases land so the user
-     can scan the swarm's history in `/swarm` and `/swarm-ui` at a glance. That
-     built-in Overview is the default; do **not** add a narrator unless the user
-     asks for a narrated or custom Overview.
-   - **Narrator (opt-in only):** when the user asks for one, call
-     `swarm{action:"add", role:"narrator"}` (canonical name `narrator`, or
-     `narrator-2`… after a kill, is assigned automatically; `brief` is
-     optional; do not pass `n`, `tasks`, `fork`, `channels`, or `workspace`).
-     Do not load `swarm_narrator` yourself.
-   - **Monitor (interactive sessions only):** in an interactive session, add
-     `swarm{action:"add", role:"monitor"}` in the turn that creates the swarm
-     (canonical name `monitor`, or `monitor-2`… after a kill, is assigned
-     automatically; `brief` is optional). In a headless run (`mode: "headless"`),
-     add neither narrator nor monitor unless the user asks. Do not load
-     `swarm_monitor` yourself.
-
-5. **Show the user the board.** End the reply on the turn that creates the
-   swarm with the `open_board` value of your latest `add` or `status` result,
-   on its own line, exactly as given, and do the same whenever the user asks
-   what the swarm is doing. If none is in view, call `swarm{action:"status"}`.
-   `open_board` is the loopback URL (`http://127.0.0.1:<port>/`) while the
-   optional web board (`/swarm-ui start`) is running; otherwise `/swarm` in
-   TUI (the primary native terminal UI, zero open ports) and `""` in
-   RPC/headless. If `open_board` is empty, offer none. Never invent a board
-   URL yourself.
-
-Name workers for their job — `parser`, `verifier`, `docs` — never `agent-1`.
-Names match `^[a-z][a-z0-9_-]{0,31}$` and are unique for the lifetime of the
-swarm; `all`, `coordinator`, `main`, and `here` are reserved, and `narrator` /
-`monitor` (and `-N`) are reserved for `role`. When the user asks for many
-agents or a sharded pool under one role, pass `tasks` (1..16 slices, each
-≤ 1,500 characters, with shared instructions in `brief`) or `n` (2..16
-homogeneous copies, not with `tasks`) to `add` to spawn `<name>-1`..`<name>-<k>`
-in one call; `@<name>`, `kill`, `model`, `revive`, and `channel` subscribe/unsubscribe
-address the whole group, while `<name>-1` targets a single copy.
-
-## Keep it going
-
-```
-swarm{action:"status"}         # who is waiting, working, stopped, or killed
-post_message{text:"@parser the API you need is in src/api.rs:40"}
-read_board{}                   # read unread posts (or pass since / channel)
+```json
+{
+  "action": "add",
+  "name": "stream-a",
+  "role": "lead",
+  "autobio": true,
+  "model": "provider/worker-model",
+  "effort": "high",
+  "channels": ["stream-a"],
+  "brief": "Own stream A: ..."
+}
 ```
 
-`swarm{action:"status"}` reports `mode`, `head`, `swarm_dir`, `open_board`,
-`completion`, `outcome`, `autobio_available`, `scout`, `scout_default_effort`,
-`scout_effort_policy`, `attention`, and each member's `agent_id` (also returned
-by `add`), `state`, `detail`, `model`, `effort`, `autobio` (when enabled),
-`channels`, `workspace`, `last_read_seq`, `unread`, `owed` (posts addressed to
-it that it has not read), `error`, and spend. Each worker is in one of four
-states:
+- **Option A cache reuse:** A fork reuses the prompt cache **only** when both source and child have `autobio: true` (`fork: "coordinator"` requires `autobio_active: true`) **and** model and effort match the source.
+  Omit both `model` and `effort` when caller and source share them (e.g., self-forks); when forking another member on a different model/effort, pass the source's exact `model` and `effort`, otherwise the child falls back to the caller's model/effort and replays history at full input cost.
+- **Cross-model coordinator:** If workers run a different model than you, start each `lead` and `reviewer` fresh with `autobio: true` on the worker model so their same-model forks share the warm prefix.
+- **Not inherited on fork:** Pass `role`, `channels`, and `workspace` explicitly on `add` (`wake_mode` is ignored on `add`; set it afterwards via `channel{op:"subscribe", name, wake_mode}`).
+- **Self-fork & batch fan-out:** Leads and reviewers can self-fork mid-turn (`fork: "<own-name>"`) with `tasks: [...]` (`<name>-1..k`) or `n` copies (never both).
+- **Harvest reasoning with `merge`:**
 
-- `waiting`: idle between turns, consuming no model turns until woken. Posts
-  that name it (or any visible post, with `wake_mode: "anything"`), notices, and
-  its own background job results wake it. Hand idle workers work by name:
-  `@parser take the lexer tests`. A worker with a background job or a `sleep`
-  timer running also reports `state: "waiting"`
-  (`detail: "waiting on background work"`) — it is still live and wakes when the
-  job ends. `detail: "waking"` means a post is about to be delivered.
-- `working`: actively running (or `starting`, `reviving`, or `switching model`). Addressed posts (`@name`, group prefix, `@all`, subscribed
-  `@#channel`) and targeted notices reach an eligible busy member mid-turn at
-  its next tool-batch or stop boundary (another model turn in the same run;
-  foreground tools aren't interrupted, though native interruptible waits can be,
-  and a single long blocking tool call delays delivery until it returns), so a
-  reply or course correction may arrive before it finishes. After an assistant
-  error, one aside already queued in the host may resume the same native run,
-  but no further pushed asides are sent until the run settles or omp's native
-  auto-retry succeeds (`auto_retry_end` with `success: true`; an exhausted retry
-  does not lift it—including while paused on background work, where wakes stay
-  blocked until that work finishes—and same-ID `/clear` or same-file `/resume`
-  resets the latch). Unaddressed chatter still waits for its next `read_board`
-  or wake. All of this applies to you too.
-- `stopped`: not loaded, e.g. after a restart. **Board posts do not auto-revive
-  stopped members**: a post naming a stopped member is saved for it,
-  `post_message` returns `stopped: […]` with a hint, and you receive a notice.
-  Call `swarm{action:"revive"}` (or `swarm{action:"revive", name}`) — an
-  exec-tier action — to start stopped members again and replay their owed posts.
-- `killed`: gone for good; names are never reused. The user can also stop a
-  worker from omp's Agent Hub or Tern Tray, which permanently kills it,
-  delivers a stop notice to you, and runs kill workspace/WIP rules. If
-  unfinished work remains, `add` a fresh worker and brief it on the board.
+```json
+{
+  "action": "merge",
+  "name": "stream-a-impl-1",
+  "budget_tokens": 2000,
+  "focus": "decisions and caveats",
+  "kill": true
+}
+```
 
-Failures, stuck workers (10 minutes without activity while `working`), user
-stops from Hub/Tray, spend ceiling hits, revival requests, and retained
-workspaces reach you as `!`-prefixed notice lines in wake messages (`status`
-`attention` surfaces failures, stuck workers, retained workspaces, storage
-errors, and `incomplete` runs).
+  - Targets **one idle `autobio` task member** (no group prefix).
+  - Returns a compressed first-person post-fork (or full) trajectory summary to the caller only; **moves no files** (integrate via `inherit` or `git cherry-pick <base>..<branch>`).
+  - `kill: true` kills the member only after a non-empty summary (also accepts `keep_workspace: true` or `discard_ignored: true`).
+  - If refused with `"still working"` right after `[done]`, run `sleep 10 &`, end your turn, and retry on wake.
+- **Multi-phase swarms:** `swarm{action:"new", title?, abandon?}` archives the swarm in place (keeping logs, transcripts, worktrees) and opens a clean board.
+  Coordinator-only archived forks: `prev/<name>`, `g<N>/<name>`, `<session_id>:g<N>/<name>` (see `archived_generations` in `status`).
 
-The loop, until the goal is met:
+## Domain Playbooks
 
-1. Check `swarm{action:"status"}`. Every `waiting` worker with no pending
-   background work (except `narrator`, `monitor`, and their `-N` replacements)
-   is idle capacity.
-2. Give each one something, **by name**, on the board: what to do, what it
-   needs to know, and what to post when finished (tell workers to start their
-   final completion post with `[done]` after the `@mention`, e.g.
-   `@coordinator [done] <summary>`, so the board distinguishes finished tasks
-   from interim updates). **Refer to earlier board posts by sequence number
-   (`#4`) — never copy-paste or summarize one worker's report into a message
-   for another worker or verifier** (`@verifier check #4 and #6`,
-   `@parser match the signature in #8`).
-3. End your turn to wait. Process the posts the wake message carries (calling
-   `read_board` only if it says more posts follow), and judge what came back —
-   accept it, send it back, or pass it on.
-4. Add a worker when there is work with nobody on it; kill one that is looping
-   and hand its work to a fresh one (never the narrator or monitor unless the
-   user asks).
-5. Post a concise `Progress:` update to the board at meaningful milestones
-   (plan kicked off, phase complete, verification result, blocker resolved,
-   before finishing) — a `Progress:` post with no `@mentions` updates the
-   Overview's Progress carousel without waking mention-mode workers — report to
-   the user, and go round again.
+Give every brief clear scope, disjoint ownership, acceptance criteria, report target, and verification checks.
+Keep `<swarm_dir>/plan.json` updated and post `Progress:` milestones on `#main` (`skill://swarm_pane`).
 
-If every worker is `waiting` with no pending background work (ignore the
-narrator and the monitor) and the job is not done, nobody is coming: the swarm
-is waiting on you.
+### Coding
+1. Set `title` (`swarm{action:"title", title:"..."}`), create per-stream channels plus `#review`, and launch parallel `lead`s (`role:"lead"`, `autobio:true`, subscribing everyone who must answer in `#review`, e.g. `channels: ["<stream>", "review"]`, or having reviewers post directly in the owner's stream channel).
+2. Each `lead` inspects code, commits shared interfaces before `branch` forks, self-forks leaf `worker`s (`tasks:[...]`, `autobio:true`, omit `model`/`effort`; `inherit` for disjoint files, `share`/`branch` for overlapping edits), `merge`s helpers when rationale matters, integrates/tests, and posts `[done]`.
+3. Launch a fresh `reviewer` (`role:"reviewer"`, `autobio:true`) to inspect diffs and tests directly — forking parallel `reviewer`s across streams or axes (e.g., correctness + security).
+   Authors fix blockers; reviewer re-verifies updated files directly.
 
-## Headless runs
+### Writing & Research
+1. Launch parallel `lead`s (`role:"lead"`, `autobio:true`) to lock the outline, source inventory, and style contract.
+2. Each `lead` self-forks drafters (`tasks:[...]`, disjoint sections, shared outline/voice in prefix), integrates drafts, and posts `[done]`.
+3. Launch a fresh `reviewer` (`role:"reviewer"`, `autobio:true`) that reads primary sources and criteria once, then forks a **fact-checker** (auditing claims against primary sources) and an **editor** (clarity, structure, tone, consistency).
+   Authors revise; reviewer verifies the final deliverable.
 
-When `add` or `status` reports `mode: "headless"` (for example `omp -p` or
-`--mode json`), there is no interactive user to come back to. You wait the same
-way: hand out the work and end your turn. The run stays open while workers are
-live or posts are unread, and posts that name you wake you.
+### General Multi-Agent Tasks
+Scope once in a `lead` → fork parallel executors (`tasks` or `n`) → verify independently with a fresh `reviewer` (which can fork specialist `reviewer`s) → `merge` trajectories and synthesize.
 
-- **Your final answer is your last turn's text**, so give it after `finish`, not
-  while you are waiting.
-- **Act on "Every worker is idle and nothing is unread".** The swarm has gone
-  quiet without finishing. Hand out the next step by name, switch or revive a
-  failed or stopped worker, or finish. If you end your turn again with nothing
-  running, the run ends.
-- **Act on "The run is ending as incomplete".** It hit a budget, a deadline, or
-  the spend cap. Start nothing new: report what completed and what remains
-  unfinished, and end your turn.
-- **Finish explicitly.** When the job is done, call
-  `swarm{action:"finish", summary:"…"}` (≤ 2,000 characters; no `@mentions` and
-  no `[abandoned]` line in `summary`) — or post `[done] <summary>` with no `@`
-  — then give your final answer. Normal `finish` is an immediate check and
-  refuses with the specific reason while task workers are live (working, about
-  to be woken, or waiting on background work, timers included) or unread
-  posts/notices are owed:
-  - Live workers, including one that posted `[done]` but has not ended its turn:
-    end your turn. You are woken when that work is over; then retry `finish`
-    without `abandon: true`. To cut a worker's timer or job short, tell it by
-    name to stop it.
-  - Unread posts or notices: read them first (including retained-workspace
-    notices).
-  - A monitor's timer never blocks `finish`, which ends it.
-  Pass `abandon: true` only when intentionally cancelling remaining live/owed
-  work; it fences launches/revivals/wakes, waits for bounded cancellation and
-  reaping of worker background jobs (detaching async-bearing worker sessions so
-  nothing posts after `[done]`; Main's own jobs are not cancelled), appends an
-  `[abandoned]` record, and marks the outcome `complete_with_abandonment`.
+## Channels, Addressing & Workspaces
 
-## The narrator
+```json
+{"action":"channel","op":"create","channel":"stream-a","topic":"Stream A"}
+```
 
-Applies only if you added a narrator (`role:"narrator"`). The narrator
-(`narrator`, or `narrator-N` for a replacement) maintains `view.json` (and
-`view.html` if requested) for the Overview and has no `post_message` tool. Do
-not brief it, assign it work, or answer it. Kill it only if the user asks.
+```json
+{"action":"channel","op":"subscribe","name":"rev","channel":"review","wake_mode":"mentions"}
+```
 
-- **UI feedback.** When the user comments on the Overview, relay it in **one
-  short post**: `@narrator user feedback: <the user's words, verbatim>`. Use
-  `@narrator user feedback (default): …` when they want the change in all their
-  swarms. Always use `@narrator` as the relay marker, even if the active
-  narrator is `narrator-2`. "The narrator view is broken" counts as UI feedback
-  too. **Write member names without `@`** inside the relayed words. Relay only
-  what the user said; do not paraphrase it or act on it yourself. If a message
-  mixes task instructions and UI feedback, relay only the UI part.
-- **Quota or errors.** If status or a notice shows the narrator failed or hit
-  quota, switch its model like any worker's with
-  `swarm{action:"model", name:<the narrator's member name>, model:…}`.
+- **Channels:** `create`, `list`, `subscribe`, `unsubscribe`, `archive` (`create`/`archive` coordinator-only; `^[a-z][a-z0-9-]{0,23}$`, excluding `main`, `all`, `here`).
+  Keep `#main` quiet; isolate stream chatter in `#<stream>`.
+- **Posting & reading:** `post_message{text, channel?}` defaults to the first subscribed channel, else `main` (task roles post only in `main` or subscribed channels).
+  `read_board{since?, limit?, channel?, status?}` reads own view (`channel:"*"` = all; `status:true` = member states, `wake_mode`, cursors, errors).
+- **Wake mode:** Set `wake_mode` (`"mentions"` default | `"anything"`) via `channel{op:"subscribe", name?, wake_mode:"..."}`.
+- **Addressing gotchas:**
+  - Start posts with the `@name` of the next actor; cite earlier posts as `#seq`. No thanks/ack chatter.
+  - **Prefix matching:** `@x` calls `x` and every `x-<digits>`. If a lead is `core`, name helpers `core-impl` — never `core` — or `@core` wakes the whole group.
+  - **Channel mentions:** `@#channel` wakes **only** members subscribed by name (not `coordinator`/`narrator`/`monitor` — `*` visibility is not a named subscription, though `narrator` and dormant `monitor` still wake via `wake_mode: "anything"`). Channel-mentioning `main` is refused.
+  - **Cross-channel visibility:** Direct `@name`, `@prefix`, or `@all` makes a post visible outside subscribed channels.
+  - **Backticks do not escape `@`.** Quoting `@name`, `@all`, or `@#channel` in code still wakes them; omit `@` when referring to handles.
+- **Workspaces:**
+  - `inherit` (default): shared working copy (strictly disjoint files only).
+  - `share`: isolated worktree copying current working copy (uncommitted edits included; ignored files excluded).
+  - `branch`: isolated worktree from last commit (commit shared contracts first).
+  - Worktree members commit on their branch before `[done]` and cite branch + commit; never push or switch branches.
 
-## The monitor
+## Models, Scouts, Recovery & Finish
 
-Applies only if you added a monitor (`role:"monitor"`). The monitor (`monitor`,
-or `monitor-N`) wakes on its own 180-second background timer, checks whether the
-whole swarm has gone quiet, and nudges whoever can move it. Do not brief it,
-assign it work, or kill it unless the user asks.
+- **Models:** `swarm{action:"models", query?, provider?, limit?}` lists `provider/id`, efforts, and quota.
+  `swarm{action:"model", name?, model?, effort?}` switches a member, group prefix, or yourself (omit `name`) keeping history (`off|minimal|low|medium|high|xhigh|max|persistent`).
+- **Scouts:** `swarm{action:"scout", model?, effort?}` (coordinator-only) configures newly added/revived workers; omit both to reset.
+  Default `high`; `persistent` rejected; `off` disables worker pins.
+- **Recovery:** Helper failure notices go to both `@coordinator` and the adder.
+  After restart, posts do **not** wake stopped members — run `swarm{action:"revive", name?}` (omit `name` for all owed stopped members).
+- **Kill:** `swarm{action:"kill", name, keep_workspace?, discard_ignored?}` is permanent (supports group prefix); names are never reused.
+- **Finish:**
 
-- **`@coordinator [stall]` means nobody is coming.** Act on it this turn: read
-  the `#seq`s it cites, then hand out the next step by name, revive a stopped
-  worker (`swarm{action:"revive"}`), switch a failed worker's model
-  (`swarm{action:"model"}`), or forward an unaddressed result to the right
-  `@name`.
-- **Do not reply to the monitor** on the board.
-- **After a restart**, the monitor is `stopped`: post
-  `@<the monitor's member name> resume` and call `swarm{action:"revive"}` so it
-  comes back and restarts its timer.
-- **Say when you are done.** Finish with `swarm{action:"finish", summary:"…"}`
-  or post one line `[done] <summary>` with no `@` in it so the monitor goes
-  dormant.
+```json
+{"action":"finish","summary":"Completed streams A and B; tests pass and reviewer signed off."}
+```
 
-## Shape it
+  - `summary` must have **zero `@` mentions** and no `[abandoned]` line (pass `abandon: true` to cancel active work).
+  - Refused while task work is live or unread posts/notices remain; you wake automatically to retry once clear.
 
-- **Verifiers.** Give the swarm workers whose only job is to check the others'
-  work — read the diff, run the tests, try the thing as a user would — and post
-  what is wrong, by name, to whoever wrote it. Aim for one verifier for every
-  two to four workers. A verifier reports and the author fixes; a verifier that
-  fixes things itself puts two workers in the same file.
-- **Do not be the bottleneck.** If workers sit waiting while you divide up the
-  work, hand that out too: add a worker whose job is dividing the work and
-  briefing its own helpers.
-- **Model and effort choice.** Use the user's explicit model and effort first,
-  for one worker or for all of them. Without explicit user instructions, leave
-  both `model` and `effort` off `add` so every worker inherits your own model
-  and effort. Do not pick cheaper or different models on your own initiative
-  for diversity, cost, or quota.
-  - `swarm{action:"models", query?, provider?, limit?}` lists runnable models,
-    their supported `efforts` (`off`, `minimal`, `low`, `medium`, `high`,
-    `xhigh`, `max`, `persistent` — never `auto`; `persistent` is not supported
-    for scouts), context window, and a per-provider `quota`
-    summary when the host can report one.
-  - Pass `model` as `provider/id`, bare `id` (prefers your provider if
-    ambiguous), or `@role` alias, and pass `effort` separately or as a
-    `:effort` suffix (`provider/id:high`). Read `notes` in every `add` and
-    `model` result: if a model lacks a requested depth effort, it is clamped to
-    the nearest supported depth (or `off` for non-reasoning models); if a model
-    lacks `persistent`, it falls back to its declared default level or leaves
-    effort unset — report any clamping or fallback to the user.
-  - Do not switch a member's model or effort, or your own, unless the user asks
-    or the current model is failing/out of quota; say why when you do.
-  - `swarm{action:"model", name?, model?, effort?}` switches live (omit `name`
-    for yourself; omit both `model` and `effort` when naming another member to
-    switch it to your own model). Before any swarm exists, a coordinator
-    effort/model self-switch creates no swarm directory. **Effort-only**
-    changes take effect immediately. **Model** changes apply at a run
-    boundary: switching yourself schedules the change for your next turn
-    boundary (`scheduled`), so end your turn to apply it (in a headless run with
-    no work left, a switch that misses the 15 s window ends the run
-    `incomplete`); switching another worker requires it to
-    be `waiting` or `stopped` (not `working`). Switching a failed member
-    clears its failure and resumes it where it left off; switching a `stopped`
-    member takes effect when it is revived.
-- **Scouts.** Ordinary workers may run native `task` restricted to
-  `agent:"scout"` (also enforced for eval `agent()`/`workpool()`): bundled
-  native `task` scouts run in the background by default as the worker's own
-  jobs and wake the worker with results (a custom shadow `scout` profile can
-  declare `blocking: true`); scouts are not board members. Native profile
-  precedence is `project` > `user` > `extension` > `bundled` and operator
-  `task.agentModelOverrides.scout` applies. For worker scouts spawned without a
-  per-call model pin, effort precedence is: explicit swarm effort → configured
-  selector suffix → a custom scout profile's declared thinking level (kept even
-  with a bare operator or swarm model-only override) → `high` (replacing the
-  bundled scout's `medium` and no-level cases). Workers' `task` neither exposes
-  nor honors per-call `effort` (eval `agent()`/`workpool()` have none). Approved
-  per-call model pins (`task` `model`, eval `agent()` and `workpool()`) follow
-  omp's native permission/conflict checks under the shared cap
-  `min(task.maxEffort, swarm effort or high)`: without an explicit swarm effort
-  a pin's own suffix applies under that cap (e.g. `:low` stays low), an
-  effort-only swarm override supplies the effort for an approved pin, a
-  configured scout model override (operator or swarm) makes native preflight
-  reject pins, and swarm effort `off` disables pins. Main's own scouts keep
-  native settings (bundled `medium` unless a higher-priority selector applies).
-  - Use `swarm{action:"scout", model?, effort?}` (coordinator-only) when the
-    user asks to override scout model/effort: each call replaces the override,
-    `effort` alone keeps native model selection, and omitting both resets to
-    the default precedence above. Changes persist in `members.json` and apply
-    only to newly added or revived workers (running workers stay unchanged;
-    your own native scouts keep Main's native settings).
-  - Scout usage (by exact registry ancestry) and journaled eval
-    `completion()`/`judge()` calls count once toward `OMP_SWARM_MAX_COST_USD`
-    (unpriced token-bearing requests fail closed and persist across reopen; at
-    the ceiling, worker chat and other gated inference plus native spawn
-    admission are blocked, while omp's automatic compaction summaries, in-flight
-    requests, and your reporting turns can still add cost). Under a ceiling,
-    worker-owned scouts run on the main thread (`task.workerThreads=0`) so each
-    request checks a current ledger (otherwise omp's thread defaults apply);
-    Main keeps the operator's thread settings, so an already-running Main scout
-    on a worker thread can issue another auxiliary request before its prior bill
-    reaches the ledger. Your own native delegation (`task` / eval `agent()`)
-    stays blocked while the capped swarm is registered, including after `finish`
-    and reopen (resuming delegation requires restarting without
-    `OMP_SWARM_MAX_COST_USD` or switching to a session without that swarm).
-- **Stay lean.** Add a worker when work is queued and nobody is free; kill one
-  when there is nothing left for it to pick up (never the narrator or monitor
-  unless the user asks).
-- **Fork when context is already warm.** Pass `fork:"<member>"` (or
-  `"coordinator"`) to `add` when a new worker needs the files read, decisions
-  made, and reasoning already in that conversation instead of starting cold —
-  for example when an investigation splits into two branches or when replacing
-  a killed worker whose history is worth keeping. Workers may fork only
-  themselves or helpers they added.
-- **Give authors their own workspace.** Workers default to `workspace:"inherit"`
-  (sharing your working copy — good for readers, verifiers, or disjoint files).
-  Give authors that edit or build concurrently their own git worktree on branch
-  `swarm/<sid>/<name>`:
-  - `workspace:"share"`: starts from a snapshot of your current working copy as
-    it stands (committed + uncommitted tracked + untracked files, plus
-    tracked-and-ignored files; untracked ignored files such as dependencies or
-    build output, and nested git repositories, are omitted; requires a git repo
-    with at least one commit, a non-sparse checkout, clean submodules, and
-    untracked files within `OMP_SWARM_SHARE_MAX_MB` / 20,000 files).
-  - `workspace:"branch"`: starts from clean `HEAD` (requires a git repo with at
-    least one commit).
-  - Have each author commit its work on its branch and never push or switch
-    branches. Land commits with `git cherry-pick <base>..<branch>` (on a clean
-    index) or `git diff --binary <base> <branch> | git apply --3way --index`.
-    Push to a remote only when the user asks.
-  - `kill` never deletes branches. Before removing a worktree, it saves
-    uncommitted work to `refs/swarm/<sid>/<name>/wip` (and detached HEAD to
-    `refs/swarm/<sid>/<name>/head` if needed). If ignored files exist (unless
-    you pass `discard_ignored: true`), `keep_workspace: true` is set, dependent
-    `inherit` helpers are still alive in it, or any conflict/ambiguity exists,
-    the worktree is retained, reported in `kill.workspaces`, and raises a
-    `workspace_retained` notice (read it before calling `finish`).
-- **Split a big swarm into channels.** With more than about eight workers, or
-  two or more independent work areas, give each area a channel so workers are
-  not woken by other areas' talk.
+## Limits
 
-## Channels
-
-Channels split the board by work area (`#parser`, `#ui`). Channel names match
-`^[a-z][a-z0-9-]{0,23}$`; `main`, `all`, and `here` are reserved.
-
-- **Everyone is always in `main`.** A worker sees `main` plus its subscribed
-  channels; you, the narrator, and the monitor see every channel. Keep area
-  work in its channel and reserve `main` for cross-area decisions, asks, and
-  final results.
-- **Create, then assign.**
-  `swarm{action:"channel", op:"create", channel:"parser", topic:"lexer and parser"}`
-  (coordinator only), then `swarm{action:"add", name, brief, channels:["parser"]}`.
-  The worker's brief is posted in its first channel, which also becomes its
-  default `post_message` channel. A helper added by a worker inherits its
-  adder's channels unless `channels` says otherwise.
-- **Post area briefs and asks in the area.**
-  `post_message{channel:"parser", text}`. Post to `channel:"main"` only what
-  the whole swarm needs.
-- **`op:"subscribe"` / `op:"unsubscribe"`** with `channel` and `name` move a
-  worker between areas (you may move any worker; a worker may move itself and
-  its own helpers). It sees the new channel's posts from then on, not earlier
-  ones; tell it to call `read_board{channel:"parser"}` if it needs history.
-- **`wake_mode`** with `op:"subscribe"` (alone or with a `channel`) sets which
-  posts wake a member while it is idle: `"mentions"` (workers and you, by
-  default) or `"anything"` it can see (the narrator and the monitor). Your
-  final `[done]` wakes only the narrator. Leave
-  `name` out for yourself:
-  `swarm{action:"channel", op:"subscribe", wake_mode:"anything"}` wakes you for
-  every report, at the cost of a turn for each burst of posts. The setting
-  survives a restart. You always see every channel.
-- **`op:"list"`** shows each channel's topic, creator, archived status, and
-  subscribers; `status` shows each member's channels.
-- **`op:"archive"`** (coordinator only) closes a finished area: no more posts,
-  history stays readable.
-- `read_board{channel:"parser"}` reads one channel, `read_board{channel:"*"}`
-  reads everything; without `channel`, a member reads its own view.
-
-## Addressing
-
-Workers sleep until named: by default a waiting worker wakes only for
-`@their-name` (or `@their-prefix` when numbered), `@#channel` for a channel it
-subscribes to, or `@all`.
-
-- `@name` for work for one worker (or all `<name>-1`..`<name>-<k>` copies in a
-  numbered group). This is most posts.
-- `@all` for something that is genuinely everyone's: a rule, a decision, an
-  interface they all build against. It wakes every worker, so never use it for
-  status.
-- **`@#channel` calls a whole channel.** `@#parser` wakes every subscriber of
-  `#parser` (and you, the narrator, and the monitor), from any channel, even
-  those waiting for mentions only. `@#main` is refused (use `@all`), and an
-  unknown or archived channel calls nobody.
-- **Mentions cross channels.** `@name` reaches that member whatever channel the
-  post is in. A member with `wake_mode: "anything"` wakes for anything in its own
-  channels and `main`, not other channels.
-- **`@name` is a wakeup doorbell, never a CC.** An `@mention` wakes an eligible
-  idle agent (costing it a turn) and delivers mid-turn to an eligible `working`
-  agent at its next tool-batch or stop boundary (stopped members and
-  switch/finish/non-coordinator spend fences still block delivery—you keep
-  receiving reports whether idle or busy—and after an assistant error no further pushed asides are sent until the run
-  settles or native auto-retry succeeds (`auto_retry_end` with `success: true`;
-  exhausted retries keep it latched—including while paused on background
-  work—and same-ID `/clear` or same-file `/resume` resets it) even if one
-  already-queued aside resumes the same native run; foreground tools aren't
-  interrupted, though native interruptible waits can be, and a long blocking
-  tool call delays delivery). Tag a busy member only to steer or ask it
-  mid-flight, never as an FYI; on peer-to-peer handoffs
-  (`author <-> verifier`), instruct workers to `@mention` only the peer who acts
-  next, and tag `@coordinator` only when the final deliverable is ready, on a
-  blocker or decision, or when no next peer exists.
-- A post that names nobody is still read on the next wake (and delivered to you
-  when the swarm goes quiescent), but put the `@` on so work keeps moving.
-
-Naming a worker gets you its attention, not its agreement.
-
-## Waiting
-
-**End your turn.** Waiting costs nothing, and the board's router wakes you with a
-message that carries the posts. Never poll `read_board` or `status` in a loop,
-and never sleep in a foreground command to wait for someone.
-
-- **What wakes you:** posts that name you, notices, and your own background job
-  results. When everyone has gone idle you are woken once more, with any results
-  nobody addressed to you, so no report is lost. If nothing was running or
-  unread when you ended your turn (you asked the user something, say), nothing
-  wakes you.
-- **Bursts arrive together.** The router waits for a short pause (under half a
-  second, two at most) before it wakes anyone, so several quick posts cost one
-  turn. `post_message` lists who a post is waking in `woke`.
-- **Waking on every post:** set `wake_mode: "anything"` (see **Channels**).
-- **Checking later without a post:** run `sleep 180 &` in `bash` and end your
-  turn; the finished job wakes you. A worker can do the same, but its timer
-  counts as live work and holds up `finish`.
-- **Your read cursor** moves only once a delivery has reached you, so nothing is
-  skipped if a wake is lost: it is sent again. Omit `since` to read from the
-  cursor; a lower `since` re-reads history. Posts already on their way to you as
-  a message are left out of a cursor `read_board`.
-
-## Things that will bite
-
-- **All three tools work from turn 1.** There is no one-turn-late delay: you can
-  `add`, `post_message`, and `read_board` immediately.
-- **`kill` is permanent.** A killed member cannot be revived and its name is
-  never reused. Do not use `kill` as a pause — waiting costs nothing. Check
-  `workspaces` in the kill result for preserved `wip_ref` commits or retained
-  worktrees.
-- **Workers can add helpers, and manage their own.** A worker may `add` helpers
-  (nested up to depth 2) for its own piece; it can `kill`, `revive`, `model`,
-  `fork`, and `channel (un)subscribe` only its own helpers (and `model`/`fork`/
-  subscribe itself). You can manage any member; `title`, `finish`, and
-  `channel create`/`archive` are yours alone. Killing a worker does not kill
-  its helpers (and retains its worktree while `inherit` helpers remain inside
-  it), so clean up any helpers it leaves behind.
-- **A new worker starts at the board head.** Its startup brief — plus any posts
-  addressed to it while starting — arrives in its first message and is replayed
-  if the first turn fails before receipt. Point it to earlier posts by `#seq`.
-- **The board outlives the turn.** Everything said is on it in order forever;
-  after compaction or `/clear`, call `read_board{since:0}` to catch up.
-- **Channels only work if `main` stays quiet.** Area chatter in `main` wakes
-  every worker as if there were no channels. Do not over-split either, and
-  archive finished areas.
-- **Failures and quota do not self-heal.** A worker whose turn fails sits at
-  `waiting` (`detail: "failed (<kind>)"`, `error` set) and you get a notice. An
-  already-queued aside can continue a failed loop before the run settles, and a
-  settled non-cost failure gets one bounded, delayed retry only when fresh
-  addressed work or an unpresented brief is owed (cost refusals get no automatic
-  retry); otherwise it waits for you. Switch it with
-  `swarm{action:"model", name, model?, effort?}` to clear the failure and
-  resume where it left off (leave `model` off to use yours, or use the model
-  the user asked for), or post to it by `@name` to retry on the same model.
-  Check `swarm{action:"models"}` for per-provider `quota`. Do not `kill` and
-  re-`add` a worker just because its model failed.
-- **Restart leaves members `stopped`.** After a restart, non-killed members are
-  loaded as `stopped`, previous background jobs are lost, and board posts do
-  not auto-revive them. Call `swarm{action:"revive"}` to revive every stopped
-  member with owed posts, or `swarm{action:"revive", name}` for a specific
-  member or group (revived workers are reminded to check outputs before
-  restarting work). If a member's
-  transcript is `lost` or it never started (`start`), `kill` it and `add` a
-  replacement citing its brief `#seq`. If revival fails with
-  `model_unavailable`, switch its model with `swarm{action:"model"}` first and
-  then revive it.
+- **Names:** `^[a-z][a-z0-9_-]{0,31}$` (reserved: `all`, `coordinator`, `main`, `here`; no `narrator`/`monitor` names for task roles).
+- **Sizes:** `brief` ≤6000 · `post_message.text` ≤8000 · `tasks` 1–16 × ≤1500 · `n` 2–16 · `title` ≤80 · `finish.summary` ≤2000 · `merge.focus` ≤500 · `merge.budget_tokens` 100–32000 (default 2000).
+- **Caps:** 24 live non-killed members by default (`OMP_SWARM_MAX_WORKERS`); `helperDepth` 2.

@@ -171,6 +171,36 @@ describe("overlay", () => {
 	});
 });
 
+test("leads and reviewers count as working members: nesting, posted frames, blocked and unaddressed posts", async () => {
+	h = new Harness({ mode: "tui" });
+	h.factory.brains.set("core", async t => {
+		h.factory.brains.set("core", async () => {});
+		await t.call("swarm", { action: "add", name: "core-impl", brief: "build" });
+		await t.call("swarm", { action: "add", name: "core-check", role: "reviewer", brief: "check" });
+		await t.call("post_message", { text: "Progress: contract fixed" });
+		await t.call("post_message", { text: "@coordinator [blocked] which format?" });
+	});
+	h.factory.defaultBrain = async t => {
+		await t.call("post_message", { text: "@core ok" });
+	};
+	await h.swarm({ action: "add", name: "core", role: "lead", brief: "the core stream" });
+	await until(() => ["core", "core-impl", "core-check"].every(n => h.rt.members.get(n)?.detail === "idle"), 2000, "idle");
+	const model = new RuntimeReadModel(h.rt);
+	const lines = overlay(model, 24, "members").paint(100).map(l => Bun.stripANSI(l));
+	const heads = ["core", "core-impl", "core-check"].map(n => lines.find(l => new RegExp(`\\s${n} · `).test(l)) ?? "");
+	const indent = (l: string) => l.search(/\S+ core/);
+	expect(heads[0]).toContain("core · waiting · lead · mock/coord");
+	expect(heads[1]).toContain("core-impl · waiting · mock/coord");
+	expect(heads[2]).toContain("core-check · waiting · reviewer · mock/coord");
+	expect(indent(heads[1]!)).toBeGreaterThan(indent(heads[0]!));
+	expect(indent(heads[2]!)).toBe(indent(heads[1]!));
+
+	const v = project(model);
+	expect(v.reel.map(f => [f.agent, f.caption])).toEqual([["core", "contract fixed"]]);
+	expect(v.threads[0]?.rows.map(r => r.owner)).toEqual(["core", "core-impl", "core-check"]);
+	expect(v.attention.filter(a => a.member === "core").map(a => a.kind).sort()).toEqual(["blocked", "unaddressed"]);
+});
+
 test("closing either ANSI overlay disposes its nodes when the host built it without an owner", async () => {
 	const model = await populated(0);
 	const ui = { size: () => ({ rows: 24, columns: 80 }) };

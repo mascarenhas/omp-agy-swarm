@@ -1,6 +1,7 @@
 // The read model both UIs consume, and the SwarmView projection (§10.1). PURE: board types and
 // node builtins only. UIs never touch the runtime's objects and never move a cursor.
 
+import { isTaskRole } from "../board/roles.ts";
 import type { BoardMessage, ChannelRecord, Role } from "../board/types.ts";
 import { LIMITS } from "../env.ts";
 
@@ -362,7 +363,7 @@ export function postedFrames(messages: readonly BoardMessage[], members: readonl
 	while (reel.through < messages.length) {
 		const m = messages[reel.through++]!;
 		const role = roles.get(m.agent);
-		if ((role !== "worker" && role !== "coordinator") || m.control || !FRAME_HINT_RE.test(m.text) || briefSeqs.has(m.seq)) continue;
+		if (!role || !(isTaskRole(role) || role === "coordinator") || m.control || !FRAME_HINT_RE.test(m.text) || briefSeqs.has(m.seq)) continue;
 		collectFrames(m, kept);
 		added = true;
 		for (const key of kept.keys()) {
@@ -418,7 +419,8 @@ function unaddressed(model: SwarmReadModel, byName: ReadonlyMap<string, MemberVi
 	const added: AttentionItem[] = [];
 	while (u.through < messages.length) {
 		const msg = messages[u.through++]!;
-		if (msg.control || msg.ring.mentions.size || byName.get(msg.agent)?.role !== "worker") continue;
+		const author = byName.get(msg.agent);
+		if (msg.control || msg.ring.mentions.size || !author || !isTaskRole(author.role)) continue;
 		const a = model.addressees(msg);
 		if (!a.mentions.length && !a.all && !a.channels.length) added.push({ kind: "unaddressed", member: msg.agent, seq: msg.seq, text: `#${msg.seq} result addressed to nobody` });
 	}
@@ -431,7 +433,7 @@ function systemAttention(model: SwarmReadModel, byName: ReadonlyMap<string, Memb
 	const messages = model.messages();
 	const out: AttentionItem[] = [...model.attention()];
 	for (const m of byName.values()) {
-		if (m.role !== "worker" || m.killed || !m.lastPostSeq) continue;
+		if (!isTaskRole(m.role) || m.killed || !m.lastPostSeq) continue;
 		if (/^\s*(?:@[\w#-]+[\s,:]*)*\[blocked\]/i.test(messages[m.lastPostSeq - 1]?.text ?? ""))
 			out.push({ kind: "blocked", member: m.name, seq: m.lastPostSeq, text: `${m.name} is blocked (#${m.lastPostSeq})` });
 	}
@@ -491,7 +493,7 @@ export function project(model: SwarmReadModel, files = model.files(), compact = 
 		}
 	}
 	if (!threads.length) {
-		const rows = members.filter(m => m.role === "worker" && !m.killed).map(m => rowFor(m.name, ""));
+		const rows = members.filter(m => isTaskRole(m.role) && !m.killed).map(m => rowFor(m.name, ""));
 		if (rows.length) threads.push({ title: "Work", rows });
 	}
 	const restored = model.restored();

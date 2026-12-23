@@ -1,6 +1,11 @@
 // Board, roster and page shapes. PURE: no imports beyond these declarations.
 
-export type Role = "coordinator" | "worker" | "narrator" | "monitor";
+/** Members that do the swarm's work. */
+export type TaskRole = "worker" | "lead" | "reviewer";
+/** Members that only watch it. */
+export type SystemRole = "narrator" | "monitor";
+export type MemberRole = TaskRole | SystemRole;
+export type Role = "coordinator" | MemberRole;
 export type ControlOp = "create" | "archive" | "subscribe" | "unsubscribe";
 export type StoredSet = string[] | null;
 
@@ -27,7 +32,7 @@ export interface FinishMeta {
 	abandoned: AbandonedItem[];
 }
 
-/** One `board.jsonl` line (Antigravity-compatible plus `ts` and `finish`). */
+/** One `board.jsonl` line. */
 export interface BoardRecord {
 	seq: number;
 	agent: string;

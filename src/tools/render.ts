@@ -29,8 +29,8 @@ function callText(tool: string, args: Record<string, unknown>): string {
 				const bits = [shortModel(args.model), effort, args.workspace !== "inherit" && args.workspace !== "omit" && args.workspace, args.autobio === true && "autobio"]
 					.filter(Boolean)
 					.join(" · ");
-				const who = args.role && args.role !== "worker" && args.role !== "omit" ? String(args.role) : name;
-				return `swarm add ${who}${bits ? ` (${bits})` : ""}`;
+				const role = args.role !== "worker" && args.role !== "omit" && args.role;
+				return `${["swarm add", role, name].filter(Boolean).join(" ")}${bits ? ` (${bits})` : ""}`;
 			}
 			if (a === "model") return `swarm model ${name || "self"} → ${shortModel(args.model) || ""}${effort ? ` · ${effort}` : ""}`;
 			if (a === "merge") {

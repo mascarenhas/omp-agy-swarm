@@ -1,9 +1,9 @@
 // In-memory board: committed messages, ring sets fixed at the post, member views, pages and the
 // three unread questions. PURE: node builtins and sibling board modules only.
 //
-// Visibility follows channels.ts exactly (memberView semantics) but is computed incrementally:
-// `setAt` is channelsAt for one message and `activeFor` is activeAt for one message, both over
-// indexes maintained as controls are appended. A test checks the two agree on generated boards.
+// Whom a post calls and who sees it is decided by channels.ts, with each member's channels and the
+// open channels as of that post: `setAt` and `activeFor` answer both from indexes maintained as
+// controls are appended. A test checks them against a scan of the whole log on generated boards.
 
 import {
 	type ActiveTest,
@@ -20,7 +20,6 @@ import type {
 	BoardMessage,
 	BoardRecord,
 	ChannelRecord,
-	Control,
 	Page,
 	PageOptions,
 	RingSets,
@@ -126,7 +125,7 @@ export class Board {
 		return this.#stored.get(name) ?? null;
 	}
 
-	effective(name: string, role: Role): string[] {
+	effective(name: string, role: Role): readonly string[] {
 		return effectiveChannels(role, this.storedSet(name), name);
 	}
 
@@ -178,7 +177,7 @@ export class Board {
 	}
 
 	#applyControl(msg: BoardMessage): void {
-		const c = controlOf(msg) as Control | null;
+		const c = controlOf(msg);
 		if (!c || typeof c.channel !== "string" || !c.channel) return;
 		const index = msg.seq - 1;
 		if (c.op === "create") {
@@ -207,7 +206,7 @@ export class Board {
 		}
 	}
 
-	/** channelsAt for one message: the stored set member `name` had in force at seq. */
+	/** The stored set member `name` had in force at seq. */
 	setAt(name: string, seq: number): StoredSet {
 		const list = this.#touches.get(name);
 		if (!list || list.length === 0) return this.storedSet(name);
@@ -233,7 +232,7 @@ export class Board {
 		return Array.isArray(v) ? v : null;
 	}
 
-	/** activeAt for one message, from the registry at the head. */
+	/** Which channels were open at seq, from the registry at the head. */
 	activeFor(seq: number): ActiveTest {
 		if (this.#registry.size === 0) return null;
 		return (c: string) => {
@@ -265,7 +264,7 @@ export class Board {
 		return { mentions: mentionSet, sees: seeSet };
 	}
 
-	/** memberView visibility of one message for member `name` with role `role`. */
+	/** Whether member `name` with role `role` sees the message. */
 	visibleTo(name: string, role: Role, msg: BoardMessage): boolean {
 		if (channelOf(msg) === MAIN || msg.agent === name) return true; // seesIn needs no set for these.
 		const set = effectiveChannels(role, this.setAt(name, msg.seq), name);
@@ -273,7 +272,7 @@ export class Board {
 	}
 
 	/**
-	 * A page of posts after `since`, ascending. Own view (channel undefined) follows memberView;
+	 * A page of posts after `since`, ascending. Own view (channel undefined) is what the member sees;
 	 * "*" is every post; a name is that channel only. The first matching post is always included
 	 * whole; further posts while count < limit and total text bytes <= maxBytes.
 	 */
@@ -328,7 +327,7 @@ export class Board {
 	}
 
 	/**
-	 * visibleUnread exactly as upstream: visible, not control, own posts included, seq > lastRead.
+	 * Posts the member sees after `lastRead`, its own included, controls not.
 	 * Whether a member sees a given post never changes, so the count is carried forward: a call
 	 * visits only the posts that arrived, or that the cursor passed, since the previous one.
 	 */

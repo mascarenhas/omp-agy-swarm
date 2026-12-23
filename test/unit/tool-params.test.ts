@@ -121,7 +121,7 @@ const enums = {
 	action: ["status", "models", "add", "model", "scout", "kill", "revive", "merge", "new", "finish", "title", "channel"],
 	effort: ["omit", ...EFFORTS],
 	workspace: ["omit", "inherit", "share", "branch"],
-	role: ["omit", "worker", "narrator", "monitor"],
+	role: ["omit", "worker", "lead", "reviewer", "narrator", "monitor"],
 	op: ["omit", "create", "list", "subscribe", "unsubscribe", "archive"],
 	wake_mode: ["omit", "mentions", "anything"],
 };
@@ -199,6 +199,9 @@ test("renderers omit raw null or blank placeholders but show an explicit zero cu
 	expect(callLine("post_message", { text: "hello", channel: " " })).toBe("post");
 	expect(callLine("swarm", { action: "model", name: "" })).toBe(callLine("swarm", { action: "model" }));
 	expect(callLine("swarm", { action: "add", name: "probe", effort: "omit", role: "omit", workspace: "omit" })).toBe("swarm add probe");
+	expect(callLine("swarm", { action: "add", name: "probe", role: "worker" })).toBe("swarm add probe");
+	expect(callLine("swarm", { action: "add", name: "core", role: "lead", workspace: "share" })).toBe("swarm add lead core (share)");
+	expect(callLine("swarm", { action: "add", role: "narrator" })).toBe("swarm add narrator");
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: true })).toBe("swarm add probe (autobio)");
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: false })).toBe("swarm add probe");
 	expect(callLine("swarm", { action: "channel", op: "subscribe", channel: "", wake_mode: "omit" })).toBe("swarm channel subscribe");

@@ -2,11 +2,11 @@
 // fresh temp tree per scenario. `bun test/e2e/run.ts [ids…]`; `--paid` runs the opt-in paid suite.
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveOmpBin } from "../../scripts/omp-bin.ts";
-import { isolatedDaemonEnv, shutdownIsolatedDaemon } from "../helpers/daemon.ts";
+import { shutdownIsolatedDaemon } from "../helpers/daemon.ts";
 import { Checks, type Ctx, treeHash } from "./check.ts";
 import { MockLlm } from "./mock-llm/server.ts";
 import { planPaid, runPaid } from "./paid-runner.ts";
@@ -29,9 +29,8 @@ function fixtureRepo(repo: string): void {
 	git("commit", "-q", "-m", "fixture");
 }
 
-async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
+async function runScenario(s: Scenario, cache: string, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-swarm-e2e-${s.id}-`));
-	const daemonDir = join(T, "daemon");
 	const c: Ctx = {
 		id: s.id,
 		T,
@@ -39,10 +38,13 @@ async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; m
 		swarm: join(T, "swarm"),
 		agent: join(T, "agent"),
 		sessions: join(T, "sessions"),
+		cache,
 		mock: new MockLlm({}, join(T, "mock.jsonl")),
 		runs: [],
 	};
 	mkdirSync(c.agent, { recursive: true });
+	mkdirSync(join(T, "home", ".omp"), { recursive: true });
+	symlinkSync(join(cache, "omp"), join(T, "home", ".omp", "cache")); // Compiled extensions; omp ignores XDG_CACHE_HOME here.
 	// Fast, bounded retries and no usage-reset waits in the isolated agent dir.
 	writeFileSync(join(c.agent, "config.yml"), "retry:\n  maxRetries: 1\n  baseDelayMs: 20\n  maxDelayMs: 50\n  waitForUsageReset: false\n");
 	fixtureRepo(c.repo);
@@ -56,8 +58,7 @@ async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; m
 		for (const run of s.runs) {
 			if (run.script) c.mock.setScript(run.script(c));
 			run.before?.(c);
-			const runEnv = typeof run.env === "function" ? run.env(c) : run.env;
-			const r = await runOmp(c, { ...run, env: { ...isolatedDaemonEnv(daemonDir), ...runEnv } }, !!s.noSwarmDirEnv);
+			const r = await runOmp(c, run, !!s.noSwarmDirEnv);
 			c.runs.push(r);
 			k.ok(r.code !== null, `run ${c.runs.length}: the process did not exit`);
 			k.eq(r.listeners, 0, `run ${c.runs.length}: listening sockets in omp`);
@@ -70,7 +71,7 @@ async function runScenario(s: Scenario, keep: boolean): Promise<{ ok: boolean; m
 	} finally {
 		c.mock.stop();
 		try {
-			await shutdownIsolatedDaemon(daemonDir);
+			await shutdownIsolatedDaemon(join(T, "daemon"));
 		} catch (err) {
 			k.failures.push(`daemon cleanup: ${(err as Error).message ?? err}`);
 		}
@@ -102,12 +103,18 @@ const ompVersion = execFileSync(ompBin, ["--version"], { encoding: "utf8" }).tri
 console.log(`Host omp: ${ompVersion} (${ompBin})`);
 const list = only.length ? DETERMINISTIC.filter(s => only.includes(s.id)) : DETERMINISTIC;
 let failed = 0;
+const cache = mkdtempSync(join(tmpdir(), "omp-swarm-e2e-cache-"));
+mkdirSync(join(cache, "omp"));
 const started = performance.now();
-for (const s of list) {
-	const r = await runScenario(s, keep);
-	console.log(`${r.ok ? "PASS" : "FAIL"} ${s.id} ${s.title} (${(r.ms / 1000).toFixed(1)} s)`);
-	for (const f of r.failures) console.log(`  - ${f}`);
-	if (!r.ok) failed++;
+try {
+	for (const s of list) {
+		const r = await runScenario(s, cache, keep);
+		console.log(`${r.ok ? "PASS" : "FAIL"} ${s.id} ${s.title} (${(r.ms / 1000).toFixed(1)} s)`);
+		for (const f of r.failures) console.log(`  - ${f}`);
+		if (!r.ok) failed++;
+	}
+} finally {
+	rmSync(cache, { recursive: true, force: true });
 }
 console.log(`\n${list.length - failed} passed, ${failed} failed, ${list.length} scenarios in ${((performance.now() - started) / 1000).toFixed(1)} s`);
 process.exit(failed ? 1 : 0);

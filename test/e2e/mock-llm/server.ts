@@ -46,6 +46,8 @@ export interface LoggedRequest {
 	tools: string[];
 	toolsDigest?: string;
 	systemDigest?: string;
+	/** One digest per message: a request whose list starts with another's can reuse its cached prefix. */
+	messageDigests?: string[];
 	promptCacheKey?: string;
 	roles: string[];
 	last: string;
@@ -153,6 +155,7 @@ export class MockLlm {
 			tools: (body.tools ?? []).map(t => t.function?.name ?? "").filter(Boolean),
 			toolsDigest: sha(body.tools ?? []),
 			systemDigest: sha(sysMsgs),
+			messageDigests: messages.map(sha),
 			...(typeof body.prompt_cache_key === "string" ? { promptCacheKey: body.prompt_cache_key } : {}),
 			roles: messages.map(m => m.role),
 			last: render(messages[messages.length - 1]).slice(0, 400),

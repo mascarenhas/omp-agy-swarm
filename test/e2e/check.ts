@@ -21,6 +21,8 @@ export interface Ctx {
 	swarm: string;
 	agent: string;
 	sessions: string;
+	/** What omp and Bun unpack or compile at start-up; one suite run shares it. Default: in the scenario's home. */
+	cache?: string;
 	mock: MockLlm;
 	runs: RunResult[];
 }
@@ -61,6 +63,8 @@ export function metrics(c: SwarmFiles): Metrics | undefined {
 
 export interface RosterMember {
 	role: string;
+	added_by: string;
+	fork?: string;
 	model: string;
 	effort: string;
 	conversation_id: string;

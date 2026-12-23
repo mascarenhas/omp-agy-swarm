@@ -197,7 +197,7 @@ function deliveryAllowed(rt: SwarmRuntime, m: Member, midTurn: boolean): boolean
 	// omp can continue a failed loop with an aside it already owns. Unless host retry
 	// succeeds, block new wakes in that run, including while it awaits background work.
 	if (m.runSawError && (midTurn || m.awaiting)) return false;
-	if (rt.finishing && (midTurn || m.role === "worker")) return false;
+	if (rt.finishing && (midTurn || m.isTask)) return false;
 	// The coordinator can still receive reports and wrap up at the ceiling.
 	// Idle wakes and mid-turn asides use the same policy: the ceiling gates non-coordinator wakes.
 	if (m.role !== "coordinator") return !rt.spendExceeded();
@@ -351,6 +351,7 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 			brief: m.brief || stored || "",
 			task: m.brief ? m.task || undefined : undefined,
 			forkSource: m.fork || undefined,
+			forkPaths: rt.forkPaths(m, m.workspace.path),
 			early,
 			autobio: m.autobio,
 			inheritedPrefix: m.inheritedPrefix,
@@ -375,7 +376,7 @@ export function dispatch(rt: SwarmRuntime, m: Member, id: string): void {
 		const reminderEntries: [ReminderKey, string][] = midTurn
 			? m.reminders.compacted === undefined ? [] : [["compacted", m.reminders.compacted]]
 			: Object.entries(m.reminders) as [ReminderKey, string][];
-		const nudge = d.nudge && m.role === "worker" ? nudgeText(m.addedBy) : undefined;
+		const nudge = d.nudge && m.isTask ? nudgeText(m.addedBy) : undefined;
 		if (!page.messages.length && !notices.length && !reminderEntries.length && !nudge) return cancel(rt, m, d);
 		const trigger = midTurn ? undefined : wakePendingFor(rt, m, m.idleWakeMode, 1)[0]?.seq;
 		const noticeTexts = notices.map(n => n.text);

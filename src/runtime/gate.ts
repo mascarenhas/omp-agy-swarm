@@ -9,15 +9,11 @@ import { applyCoordinatorSwitch } from "./models.ts";
 import { FINISH_RETRY_NOTE, incompleteNote, QUIESCENT_NOTE, stallNote, waitText, wakeText } from "./prompts.ts";
 import type { Outcome, SwarmRuntime } from "./runtime.ts";
 
-export function isTask(m: Member): boolean {
-	return m.role === "worker" && !m.killed;
-}
-
 /** §7.1: active work, including an open routing window and native background work. */
 export function liveTaskWork(rt: SwarmRuntime): Member[] {
 	const out: Member[] = [];
 	for (const m of rt.members.values()) {
-		if (!isTask(m)) continue;
+		if (!m.isTask) continue;
 		const live =
 			m.phase === "starting" ||
 			(m.phase === "working" || (m.phase === "idle" && m.hostWorking)) ||
@@ -84,7 +80,7 @@ export function completionCurrent(rt: SwarmRuntime): boolean {
 		const msg = rt.board.messages[i];
 		if (!msg || msg.control) continue;
 		const author = rt.members.get(msg.agent);
-		if (msg.agent === "coordinator" || (author && isTask(author))) return false;
+		if (msg.agent === "coordinator" || author?.isTask) return false;
 	}
 	if (liveTaskWork(rt).length) return false;
 	return isOwedEmpty(owed(rt, d.abandoned ? d.seq : 0));
@@ -329,7 +325,7 @@ export function evaluateQuiescence(rt: SwarmRuntime, settled = false): void {
 		s.told = true;
 		rt.metrics.stall_wakes++;
 		c.reminders.swarm = stallNote(
-			[...rt.members.values()].filter(isTask).map(m => {
+			[...rt.members.values()].filter(m => m.isTask).map(m => {
 				const last = rt.board.postsBy(m.name).at(-1);
 				return `${m.name} ${m.detail}${last === undefined ? "" : `, last post #${last}`}`;
 			}),

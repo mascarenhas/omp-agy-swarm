@@ -10,6 +10,7 @@ import type {
 	WakeMode,
 	WorkspaceRecord,
 } from "../board/types.ts";
+import { isSystemRole, isTaskRole, memberRole } from "../board/roles.ts";
 import type { DisposeResult } from "./workspace.ts";
 import { ActivityTracker } from "./activity.ts";
 import type { PendingSwitch, WorkerSession } from "./ports.ts";
@@ -92,7 +93,7 @@ export function nextDeliveryId(): string {
 }
 
 export function roleDefaultMode(role: Role): WakeMode {
-	return role === "narrator" || role === "monitor" ? "anything" : "mentions";
+	return isSystemRole(role) ? "anything" : "mentions";
 }
 
 export class Member {
@@ -205,12 +206,9 @@ export class Member {
 		this.phase = phase;
 	}
 
+	/** Does the swarm's work and has not been killed. */
 	get isTask(): boolean {
-		return this.role === "worker" && !this.killed;
-	}
-
-	get isRoleWorker(): boolean {
-		return this.role === "narrator" || this.role === "monitor";
+		return isTaskRole(this.role) && !this.killed;
 	}
 
 	/** The posts that wake it while idle. A monitor's own running timer leaves only mentions to wake it early. */
@@ -340,8 +338,7 @@ export function preferredAgentId(name: string): string {
 
 /** Fields restored from a roster record (on attach). */
 export function memberFromRecord(name: string, rec: MemberRecord): Member {
-	const role: Role = rec.role === "coordinator" || rec.role === "narrator" || rec.role === "monitor" ? rec.role : "worker";
-	const m = new Member(name, role, rec.workspace ?? { mode: "inherit", path: "" }, rec.killed ? "killed" : "stopped");
+	const m = new Member(name, rec.role === "coordinator" ? rec.role : memberRole(rec.role), rec.workspace ?? { mode: "inherit", path: "" }, rec.killed ? "killed" : "stopped");
 	m.conversationId = typeof rec.conversation_id === "string" ? rec.conversation_id : "";
 	m.agentId = typeof rec.agent_id === "string" && rec.agent_id ? rec.agent_id : preferredAgentId(name);
 	// A loaded roster holds no live worker from the previous lease.
