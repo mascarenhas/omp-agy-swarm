@@ -10,6 +10,8 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 const HEAD_MARKER = "# Autobiographical Context (omp-autobio)";
 const SUMMARIZE_RANGE_EVENT = "omp-autobio:summarize-range";
+const IDENTITY_CHANGED_EVENT = "omp-autobio:identity-changed";
+const GET_IDENTITY_EVENT = "omp-autobio:get-identity";
 
 interface ConfigEntry {
 	version?: number;
@@ -227,6 +229,53 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 			const needed = ["autobio_fold", "autobio_read"].filter(t => !tools.includes(t));
 			if (needed.length) await pi.setActiveTools([...tools, ...needed]);
 		}
+		const canonicalProfilePath =
+			profilePath && existsSync(profilePath)
+				? (() => {
+						try {
+							return realpathSync(profilePath);
+						} catch {
+							return profilePath;
+						}
+					})()
+				: (profilePath ?? null);
+		pi.events.emit(IDENTITY_CHANGED_EVENT, {
+			version: 1,
+			sessionId: ctx.sessionManager.getSessionId(),
+			active,
+			agentKind: ctx.agent.kind === "main" ? "main" : "sub",
+			profileName: profileName ?? null,
+			profilePath: canonicalProfilePath,
+			profileReadOnly,
+			personaName: null,
+		});
+	});
+
+	pi.events.on(GET_IDENTITY_EVENT, data => {
+		const payload = data as { version?: number; sessionId?: string; respond?: (snap: Record<string, unknown>) => void };
+		if (!payload || payload.version !== 1 || typeof payload.respond !== "function" || !lastCtx) return;
+		const sid = lastCtx.sessionManager.getSessionId();
+		if (payload.sessionId && payload.sessionId !== sid) return;
+		const canonicalProfilePath =
+			profilePath && existsSync(profilePath)
+				? (() => {
+						try {
+							return realpathSync(profilePath);
+						} catch {
+							return profilePath;
+						}
+					})()
+				: (profilePath ?? null);
+		payload.respond({
+			version: 1,
+			sessionId: sid,
+			active,
+			agentKind: lastCtx.agent.kind === "main" ? "main" : "sub",
+			profileName: profileName ?? null,
+			profilePath: canonicalProfilePath,
+			profileReadOnly,
+			personaName: null,
+		});
 	});
 
 	pi.events.on(SUMMARIZE_RANGE_EVENT, data => {

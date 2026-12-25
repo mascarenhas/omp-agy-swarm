@@ -1425,6 +1425,32 @@ export class SwarmRuntime {
 		m.stoppedCleanly = false;
 		m.drain = undefined;
 		m.unsubscribe = session.subscribe(ev => onWorkerEvent(this, m, gen, ev));
+		if (m.hostWorking) {
+			// An extension's session_start hook (e.g. omp-mattermost offline backlog aside) can start
+			// a turn (or leave a run active) before factory.create returns and subscribe attaches;
+			// mirror agent_start so settleRun handles agent_end and reconciles pending deliveries.
+			if (m.runId <= m.settledRun) {
+				m.runId = m.settledRun + 1;
+				m.stats.runs++;
+			}
+			m.phase = "working";
+			// If a startup aside is dropped during prompt setup before agent_start (so no agent_end
+			// ever arrives), recover once streaming unwinds and reconcile owed startup work.
+			const attachRunId = m.runId;
+			const settled = session.waitForStreamEnd ? session.waitForStreamEnd() : session.waitForIdle();
+			void settled.then(
+				() => {
+					if (this.closing || m.killed || m.gen !== gen || m.session !== session || m.op) return;
+					if (m.phase === "working" && m.runId === attachRunId && m.settledRun < attachRunId && !m.hostWorking) {
+						m.settledRun = attachRunId;
+						m.phase = "idle";
+						this.changed();
+						reconcile(this, m);
+					}
+				},
+				() => {},
+			);
+		}
 		this.flushStructural();
 	}
 
@@ -2060,7 +2086,7 @@ export class SwarmRuntime {
 
 		this.#attachSession(m, session, op.gen);
 		m.op = undefined;
-		m.phase = "idle";
+		m.phase = m.hostWorking ? "working" : "idle";
 		m.failure = null;
 		m.retryToken = false;
 		m.redeliveryExhausted = false;

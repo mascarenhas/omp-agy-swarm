@@ -1,6 +1,6 @@
 {
   "name": "omp-agy-swarm",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "type": "module",
   "description": "Multi-agent swarm extension for omp: parallel worker sessions collaborating on a shared message board, with a native TUI board and an opt-in web board.",

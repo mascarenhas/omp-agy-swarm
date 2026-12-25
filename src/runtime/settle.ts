@@ -263,7 +263,9 @@ export function settleRun(rt: SwarmRuntime, m: Member, error?: string): void {
 		m.cycle = undefined;
 		m.phase = "idle";
 		rt.changed();
-		if (queuedAside) {
+		const briefOwed = m.role !== "coordinator" && m.briefSeq > 0 && !m.briefPresented;
+		const resumeOwed = m.reminders.resume !== undefined;
+		if (queuedAside || briefOwed || resumeOwed) {
 			if (m.pendingSwitch) startBoundarySwitch(rt, m);
 			else reconcile(rt, m);
 		}

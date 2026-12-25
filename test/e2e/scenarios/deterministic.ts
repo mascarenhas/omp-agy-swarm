@@ -9,6 +9,7 @@ import { board, type Ctx, metrics, readJson, requests, roster } from "../check.t
 import type { Rule, Script } from "../mock-llm/server.ts";
 import { ompEnv, REPO, type Scenario, tool } from "../scenario.ts";
 const FAKE_AUTOBIO = join(REPO, "test", "fixtures", "fake-autobio");
+const FAKE_MATTERMOST = join(REPO, "test", "fixtures", "fake-mattermost");
 
 const SWARM_TOOLS = ["swarm", "post_message", "read_board"];
 const NEVER = ["swarm_wait", "wait", "manage_skill", "new_context"];
@@ -2169,4 +2170,442 @@ const D21: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19, D20, D21];
+const D22: Scenario = {
+	id: "D22",
+	title: "omp-mattermost forwards ONLY to writable external-profile members (worker, monitor, in-place attach), never to plain or forked helpers",
+	setup: c => {
+		writeFileSync(
+			join(c.T, "main-whoami.md"),
+			"---\nname: main-persona\ndescription: Coordinator identity\n---\n\nI am the coordinator.\n",
+		);
+		const mkProfile = (dirName: string, profileName: string, mmAgent: string): void => {
+			const d = join(c.T, dirName);
+			mkdirSync(d, { recursive: true, mode: 0o700 });
+			writeFileSync(
+				join(d, "WHOAMI.md"),
+				`---\nname: ${profileName}\ndescription: Persistent identity ${profileName}\n---\n\nI am ${profileName}.\n`,
+				{ mode: 0o600 },
+			);
+			writeFileSync(
+				join(d, "mattermost.json"),
+				JSON.stringify({ agentId: mmAgent, profile: "WHOAMI.md" }) + "\n",
+				{ mode: 0o600 },
+			);
+		};
+		mkProfile("aster-dir", "aster", "aster");
+		mkProfile("watchdog-dir", "watchdog", "watchdog");
+		mkProfile("rhea-dir", "rhea", "rhea");
+	},
+	script: c => {
+		const asterProfile = join(c.T, "aster-dir", "WHOAMI.md");
+		const watchdogProfile = join(c.T, "watchdog-dir", "WHOAMI.md");
+		const rheaProfile = join(c.T, "rhea-dir", "WHOAMI.md");
+		const NOT_WORKER = "You are `(aster|monitor|plain|aster-helper)`|for you \\((aster|monitor|plain|aster-helper)\\)";
+		return {
+			coord: {
+				rules: [
+					// --- Persistent worker `aster` (Gen 1 + Gen 2 continuation): handle real session_start backlog aside + verify tools ---
+					{
+						when: "STARTUP-BACKLOG-ASIDE-42",
+						whenNot: "D22-HELPER-TASK|D22-ASTER-MM-OK|D22-GEN2-ASTER-TASK",
+						times: 1,
+						reply: { tools: [tool("mattermost_post", { message: "ASTER-STARTUP-ASIDE-ACK" })] },
+					},
+					{
+						when: "Posted as aster: ASTER-STARTUP-ASIDE-ACK",
+						whenAny: '"mmAgent":"aster"[\\s\\S]*FAKE-MATTERMOST-SKILL-LOADED[\\s\\S]*Posted as aster: ASTER-MM-HELLO',
+						whenNot: "D22-HELPER-TASK|D22-GEN2-ASTER-TASK",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-ASTER-MM-OK" })] },
+					},
+					{
+						when: "Posted as aster: ASTER-STARTUP-ASIDE-ACK",
+						whenAny: "D22-ASTER-TASK",
+						whenNot: "D22-HELPER-TASK|D22-GEN2-ASTER-TASK|Posted as aster: ASTER-MM-HELLO",
+						times: 1,
+						reply: {
+							tools: [
+								tool("mattermost_status", {}),
+								tool("read", { path: "skill://mattermost" }),
+								tool("mattermost_post", { message: "ASTER-MM-HELLO" }),
+							],
+						},
+					},
+					{
+						when: "Posted as aster: ASTER-STARTUP-ASIDE-ACK",
+						whenNot: "D22-ASTER-TASK|D22-HELPER-TASK|D22-GEN2-ASTER-TASK",
+						times: 1,
+						reply: { text: "Handled Gen 1 startup backlog aside." },
+					},
+					{
+						when: "D22-ASTER-TASK",
+						whenAny: "You are `aster`",
+						whenNot: "D22-HELPER-TASK|D22-GEN2-ASTER-TASK",
+						times: 1,
+						reply: {
+							tools: [
+								tool("mattermost_status", {}),
+								tool("read", { path: "skill://mattermost" }),
+								tool("mattermost_post", { message: "ASTER-MM-HELLO" }),
+							],
+						},
+					},
+					{
+						when: "Posted as aster: ASTER-MM-HELLO",
+						whenAny: '"mmAgent":"aster"[\\s\\S]*FAKE-MATTERMOST-SKILL-LOADED',
+						whenNot: "D22-HELPER-TASK|D22-GEN2-ASTER-TASK",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-ASTER-MM-OK" })] },
+					},
+					// Gen 2 clean continuation `aster` (fork: prev/aster, profile: keep)
+					{
+						when: "STARTUP-BACKLOG-ASIDE-42",
+						whenAny: "D22-GEN2-ASTER-TASK[\\s\\S]*Posted as aster: ASTER-GEN2-MM-PING",
+						whenNot: "D22-HELPER-TASK",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-GEN2-ASTER-MM-OK" })] },
+					},
+					{
+						when: "STARTUP-BACKLOG-ASIDE-42",
+						whenAny: "D22-GEN2-ASTER-TASK",
+						whenNot: "D22-HELPER-TASK",
+						times: 1,
+						reply: {
+							tools: [
+								tool("mattermost_status", {}),
+								tool("mattermost_post", { message: "ASTER-GEN2-MM-PING" }),
+							],
+						},
+					},
+					{
+						when: "STARTUP-BACKLOG-ASIDE-42",
+						whenAny: "D22-ASTER-MM-OK",
+						whenNot: "D22-HELPER-TASK|D22-GEN2-ASTER-TASK",
+						times: 1,
+						reply: { text: "Handled Gen 2 startup backlog aside." },
+					},
+					{
+						when: "D22-GEN2-ASTER-TASK",
+						whenAny: "You are `aster`",
+						whenNot: "D22-HELPER-TASK",
+						times: 1,
+						reply: {
+							tools: [
+								tool("mattermost_status", {}),
+								tool("mattermost_post", { message: "ASTER-GEN2-MM-PING" }),
+							],
+						},
+					},
+					{
+						when: "Posted as aster: ASTER-GEN2-MM-PING",
+						whenAny: 'D22-GEN2-ASTER-TASK[\\s\\S]*"mmAgent":"aster"',
+						whenNot: "D22-HELPER-TASK",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-GEN2-ASTER-MM-OK" })] },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "You are `aster`",
+						whenNot: "D22-HELPER-TASK",
+						reply: { text: "Aster standing by." },
+					},
+					// --- Persistent monitor `watchdog`: verify mattermost_status ---
+					{
+						when: "D22-MON-TASK",
+						whenAny: "You are `monitor`",
+						times: 1,
+						reply: { tools: [tool("mattermost_status", {})] },
+					},
+					{
+						when: '"mmAgent":"watchdog"',
+						whenAny: "You are `monitor`",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-MON-MM-OK" })] },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "You are `monitor`",
+						reply: { text: "Watchdog standing by." },
+					},
+					// --- Plain worker `plain`: initially NO Mattermost, then gets Rhea profile in-place ---
+					{
+						when: "D22-PLAIN-INIT-TASK",
+						whenAny: "You are `plain`",
+						whenNot: "D22-PLAIN-AFTER-ATTACH",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-PLAIN-INIT-OK" })] },
+					},
+					{
+						when: "D22-PLAIN-AFTER-ATTACH",
+						whenAny: "You are `plain`",
+						times: 1,
+						reply: { tools: [tool("mattermost_status", {})] },
+					},
+					{
+						when: '"mmAgent":"rhea"',
+						whenAny: "You are `plain`",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-RHEA-MM-OK" })] },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "You are `plain`",
+						reply: { text: "Plain/Rhea standing by." },
+					},
+					// --- Temporary helper forked from `aster` (NO profile): MUST NOT run omp-mattermost ---
+					{
+						when: "You are `aster-helper`",
+						whenAny: "D22-HELPER-TASK",
+						times: 1,
+						reply: { tools: [tool("mattermost_status", {})] },
+					},
+					{
+						when: "is not available in forked swarm worker",
+						whenAny: "D22-HELPER-TASK",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D22-HELPER-REFUSED-OK" })] },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "D22-HELPER-TASK",
+						reply: { text: "Helper standing by." },
+					},
+					// --- Monitor stays quiet on unaddressed board chatter ---
+					{
+						when: "for you \\(monitor\\)",
+						reply: { text: "Monitor staying quiet." },
+					},
+					// --- Coordinator flow ---
+					{
+						when: '^tool: \\{"completion":"accepted"',
+						whenAny: '"generation":2',
+						whenNot: NOT_WORKER,
+						reply: { text: "D22 complete." },
+					},
+					{
+						when: "D22-GEN2-ASTER-MM-OK",
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: finish("d22 gen2 continuation mattermost verified"),
+					},
+					{
+						when: '^tool: \\{"generation":2',
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: {
+							tools: [
+								tool("swarm", {
+									action: "add",
+									name: "aster",
+									fork: "prev/aster",
+									profile: "keep",
+									brief: "D22-GEN2-ASTER-TASK: verify mattermost_status survives clean cross-gen continuation.",
+								}),
+							],
+						},
+					},
+					{
+						when: '^tool: \\{"completion":"accepted"',
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: { tools: [tool("swarm", { action: "new", title: "D22 Gen 2" })] },
+					},
+					{
+						when: "D22-RHEA-MM-OK",
+						whenAny: "D22-HELPER-REFUSED-OK",
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: finish("d22 gen1 mattermost forwarding verified"),
+					},
+					{
+						when: "D22-HELPER-REFUSED-OK",
+						whenAny: "D22-RHEA-MM-OK",
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: finish("d22 gen1 mattermost forwarding verified"),
+					},
+					{
+						when: '^tool: \\{"member":"plain","profile_name":"rhea"',
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: {
+							tools: [
+								tool("post_message", { text: "@plain D22-PLAIN-AFTER-ATTACH: check mattermost_status now." }),
+							],
+						},
+					},
+					{
+						when: "plain is working; attach the profile when it is waiting",
+						whenNot: NOT_WORKER,
+						reply: {
+							tools: [tool("swarm", { action: "profile", name: "plain", profile: rheaProfile })],
+						},
+					},
+					{
+						when: "D22-PLAIN-INIT-OK",
+						whenAny: "D22-ASTER-MM-OK[\\s\\S]*D22-MON-MM-OK|D22-MON-MM-OK[\\s\\S]*D22-ASTER-MM-OK",
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: {
+							tools: [
+								tool("swarm", {
+									action: "add",
+									name: "aster-helper",
+									fork: "aster",
+									autobio: true,
+									brief: "D22-HELPER-TASK: attempt mattermost_status to prove stub refusal.",
+								}),
+								tool("swarm", { action: "profile", name: "plain", profile: rheaProfile }),
+							],
+						},
+					},
+					{
+						when: "D22-ASTER-MM-OK",
+						whenAny: "D22-PLAIN-INIT-OK[\\s\\S]*D22-MON-MM-OK|D22-MON-MM-OK[\\s\\S]*D22-PLAIN-INIT-OK",
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: {
+							tools: [
+								tool("swarm", {
+									action: "add",
+									name: "aster-helper",
+									fork: "aster",
+									autobio: true,
+									brief: "D22-HELPER-TASK: attempt mattermost_status to prove stub refusal.",
+								}),
+								tool("swarm", { action: "profile", name: "plain", profile: rheaProfile }),
+							],
+						},
+					},
+					{
+						when: "D22-MON-MM-OK",
+						whenAny: "D22-PLAIN-INIT-OK[\\s\\S]*D22-ASTER-MM-OK|D22-ASTER-MM-OK[\\s\\S]*D22-PLAIN-INIT-OK",
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: {
+							tools: [
+								tool("swarm", {
+									action: "add",
+									name: "aster-helper",
+									fork: "aster",
+									autobio: true,
+									brief: "D22-HELPER-TASK: attempt mattermost_status to prove stub refusal.",
+								}),
+								tool("swarm", { action: "profile", name: "plain", profile: rheaProfile }),
+							],
+						},
+					},
+					{
+						when: REFUSED,
+						whenNot: NOT_WORKER,
+						reply: { text: "WAITING" },
+					},
+					{
+						when: '^tool:.*"autobio_active":true',
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: {
+							tools: [
+								tool("swarm", {
+									action: "add",
+									name: "aster",
+									profile: asterProfile,
+									brief: "D22-ASTER-TASK: verify mattermost_status, skill://mattermost, and mattermost_post.",
+								}),
+								tool("swarm", {
+									action: "add",
+									role: "monitor",
+									profile: watchdogProfile,
+									brief: "D22-MON-TASK: verify mattermost_status as persistent monitor.",
+								}),
+								tool("swarm", {
+									action: "add",
+									name: "plain",
+									brief: "D22-PLAIN-INIT-TASK: confirm no Mattermost before attach.",
+								}),
+							],
+						},
+					},
+					rest,
+				],
+				default: { tools: [tool("swarm", { action: "status" })] },
+			},
+		};
+	},
+	runs: [
+		{
+			prompt: "verify omp-mattermost forwarding to writable external-profile swarm members",
+			pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO, "-e", FAKE_MATTERMOST],
+			env: c => ({
+				FAKE_AUTOBIO_MAIN_PROFILE: join(c.T, "main-whoami.md"),
+				FAKE_MATTERMOST_LOG: join(c.T, "mm-events.jsonl"),
+				FAKE_MATTERMOST_STARTUP_ASIDE_AGENT: "aster",
+			}),
+		},
+	],
+	check: (c, k) => {
+		const b = board(c).map(p => p.text).join("\n");
+		k.ok(b.includes("D22-ASTER-MM-OK"), "persistent worker aster got mattermost_status, skill://mattermost, and mattermost_post");
+		k.ok(b.includes("D22-MON-MM-OK"), "persistent monitor watchdog got mattermost_status");
+		k.ok(b.includes("D22-PLAIN-INIT-OK"), "plain worker completed initial turn");
+		k.ok(b.includes("D22-RHEA-MM-OK"), "plain worker gained omp-mattermost after in-place swarm{action:profile}");
+		k.ok(b.includes("D22-HELPER-REFUSED-OK"), "forked temporary helper hit refusal stub instead of real omp-mattermost");
+
+		const m = metrics(c);
+		k.eq(m?.outcome?.value, "complete", "D22 finished cleanly");
+
+		const logFile = join(c.T, "mm-events.jsonl");
+		k.ok(existsSync(logFile), "fake-mattermost event log exists");
+		const events = readFileSync(logFile, "utf8")
+			.split("\n")
+			.filter(Boolean)
+			.map(l => JSON.parse(l) as Record<string, unknown>);
+
+		const boundAgents = new Set(events.filter(e => e.event === "identity" && e.bound === true).map(e => String(e.mmAgent)));
+		k.ok(boundAgents.has("aster"), "aster bound in fake-mattermost");
+		k.ok(boundAgents.has("watchdog"), "watchdog bound in fake-mattermost");
+		k.ok(boundAgents.has("rhea"), "rhea bound in fake-mattermost after in-place profile attach");
+
+		// Temporary forked helper MUST have zero events in fake-mattermost (extension never forwarded to it!).
+		const helperEvents = events.filter(e => String(e.agentId ?? "").includes("aster-helper"));
+		k.eq(helperEvents.length, 0, "forked helper never loaded omp-mattermost");
+
+		// Plain worker's pre-attach request MUST have zero mattermost_* tools advertised on wire!
+		const reqs = requests(c, "coord");
+		const plainInitReq = reqs.find(r => r.last.includes("D22-PLAIN-INIT-TASK"));
+		k.ok(!!plainInitReq, "recorded plain worker initial request");
+		k.ok(
+			!(plainInitReq?.tools ?? []).some(t => t.startsWith("mattermost_")),
+			"plain worker had zero mattermost_* tools before profile attach",
+		);
+
+		// Forked temporary helper MUST preserve byte-identical Option A prefix digests with aster
+		// while refusing mattermost_* tool calls via refusal stubs (zero fake-mattermost load!).
+		const asterReq = reqs.find(r => r.last.includes("You are `aster`") && r.last.includes("D22-ASTER-TASK"));
+		const helperReq = reqs.find(r => r.last.includes("You are `aster-helper`"));
+		k.ok(!!asterReq && !!helperReq, "recorded both aster and aster-helper requests");
+		k.eq(helperReq?.systemDigest, asterReq?.systemDigest, "aster-helper preserved byte-identical systemDigest with aster");
+		k.eq(helperReq?.toolsDigest, asterReq?.toolsDigest, "aster-helper preserved byte-identical toolsDigest (stubbed mattermost_*) with aster");
+
+		// Startup aside fired inside session_start for aster AND did not strand brief delivery.
+		const startupAsides = events.filter(e => e.event === "startup_aside" && e.mmAgent === "aster");
+		k.ok(startupAsides.length >= 2, "startup aside fired in both Gen 1 and Gen 2 aster");
+
+		// Gen 2 clean continuation (fork: prev/aster, profile: keep) also inherited omp-mattermost!
+		const gen2Dir = join(c.swarm, "swarms", "2");
+		k.ok(existsSync(gen2Dir), "Gen 2 directory exists");
+		const board2 = readFileSync(join(gen2Dir, "board.jsonl"), "utf8");
+		k.ok(board2.includes("D22-GEN2-ASTER-MM-OK"), "Gen 2 clean continuation aster verified mattermost_status");
+		const gen2Metrics = readJson<{ outcome?: { value?: string } }>(join(gen2Dir, "metrics.json"));
+		k.eq(gen2Metrics?.outcome?.value, "complete", "Gen 2 completed cleanly");
+
+		// Post events recorded ONLY for aster, proving startup aside, Gen 1 brief, AND Gen 2 continuation.
+		const posts = events.filter(e => e.event === "post");
+		k.ok(posts.length >= 3 && posts.every(p => p.mmAgent === "aster"), "Mattermost posts sent only by aster");
+		k.ok(posts.some(p => p.message === "ASTER-STARTUP-ASIDE-ACK"), "aster handled Gen 1 session_start backlog aside");
+		k.ok(posts.some(p => p.message === "ASTER-MM-HELLO"), "aster completed Gen 1 mattermost_status + skill + mattermost_post");
+		k.ok(posts.some(p => p.message === "ASTER-GEN2-MM-PING"), "aster verified mattermost_status + mattermost_post in Gen 2 continuation");
+	},
+};
+
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19, D20, D21, D22];

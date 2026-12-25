@@ -81,6 +81,9 @@ export const SUMMARIZE_RANGE_EVENT = "omp-autobio:summarize-range";
 const AUTOBIO_HEAD_MARKER = "# Autobiographical Context (omp-autobio)";
 const AUTOBIO_FOLD_TOOL = "autobio_fold";
 const AUTOBIO_TOOL_PREFIX = "autobio_";
+const MATTERMOST_EXTENSION_NAME = "omp-mattermost";
+const MATTERMOST_STATUS_TOOL = "mattermost_status";
+const WORKER_MATTERMOST_HOOK = "<omp-mattermost>";
 const AUTOBIO_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const AUTOBIO_RESERVED_PROFILE_NAMES: Readonly<Record<string, true>> = { main: true, sub: true };
 const MEMBER_TOOL_SET = new Set<string>(MEMBER_TOOL_NAMES);
@@ -171,6 +174,12 @@ export interface AutobioHostExtension {
 	supportsPauseNudge: boolean;
 }
 
+export interface MattermostHostExtension {
+	prepared: PreparedExtension;
+	packageRoot: string;
+	version?: string;
+}
+
 export interface RegisteredToolRef {
 	readonly extensionPath: string;
 	readonly definition: { readonly name: string };
@@ -213,6 +222,41 @@ function findAutobioExtension(sid: string, events?: ExtensionAPI["events"]): Aut
 		main.preparedExtensions ?? [],
 		main.extensionRunner?.getAllRegisteredTools() ?? [],
 		hasRangeListener,
+	);
+}
+
+/**
+ * Matches a loaded `omp-mattermost` extension: requires BOTH a prepared module belonging to the
+ * `omp-mattermost` package AND a registered `mattermost_status` tool owned by that same entrypoint
+ * in the host runner. Works even when Main itself has no Mattermost profile because `omp-mattermost`
+ * registers its tools (`defaultInactive: true`) unconditionally on load.
+ */
+export function matchMattermostExtension(
+	preparedExtensions: readonly PreparedExtension[],
+	registeredTools: readonly RegisteredToolRef[],
+): MattermostHostExtension | undefined {
+	const statusTools = registeredTools.filter(t => t.definition.name === MATTERMOST_STATUS_TOOL);
+	if (!statusTools.length) return undefined;
+	for (const prepared of preparedExtensions) {
+		if (prepared.factory === null || prepared.error !== null) continue;
+		const pkg = findPackageInfo(prepared.resolvedPath, MATTERMOST_EXTENSION_NAME);
+		if (!pkg) continue;
+		const ownsTool = statusTools.some(
+			tool => sameRealPath(prepared.resolvedPath, tool.extensionPath) || sameRealPath(prepared.path, tool.extensionPath),
+		);
+		if (ownsTool) {
+			return { prepared, packageRoot: pkg.root, version: pkg.version };
+		}
+	}
+	return undefined;
+}
+
+function findMattermostExtension(sid: string): MattermostHostExtension | undefined {
+	const main = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
+	if (!(main instanceof AgentSession) || main.sessionManager.getSessionId() !== sid) return undefined;
+	return matchMattermostExtension(
+		main.preparedExtensions ?? [],
+		main.extensionRunner?.getAllRegisteredTools() ?? [],
 	);
 }
 
@@ -1022,6 +1066,42 @@ export function wrapAutobioExtension(prepared: PreparedExtension, sink: CustomTo
 	};
 }
 
+/**
+ * Wraps `omp-mattermost`'s factory for a writable-external-profile swarm member so its
+ * `defaultInactive: true` tools join `toolRegistry` under `restrictToolNames` (starting inactive
+ * until `omp-mattermost` binds a `0600` sidecar and calls `pi.setActiveTools`).
+ * Uses a non-filesystem `<omp-mattermost>` source id so worker-thread scouts cannot re-import the
+ * module over RPC (`isFilesystemSourcePath` is false), while subsequent in-process binds are a
+ * strict no-op so neither in-process nor worker-thread scouts ever load `omp-mattermost`.
+ */
+export function wrapMattermostExtension(prepared: PreparedExtension, sink: CustomTool[]): PreparedExtension {
+	const original = prepared.factory!;
+	let activeSink: CustomTool[] | undefined = sink;
+	return {
+		path: WORKER_MATTERMOST_HOOK,
+		resolvedPath: WORKER_MATTERMOST_HOOK,
+		error: null,
+		factory: api => {
+			const capture = activeSink;
+			activeSink = undefined;
+			if (!capture) return;
+			const proxied = new Proxy(api, {
+				get(target, prop) {
+					if (prop === "registerTool") {
+						return (tool: RegisteredToolDef) => {
+							capture.push(markToolDefinition(tool));
+							return target.registerTool(tool);
+						};
+					}
+					const value: unknown = Reflect.get(target, prop, target);
+					return typeof value === "function" && !Object.hasOwn(target, prop) ? value.bind(target) : value;
+				},
+			});
+			return original(proxied);
+		},
+	};
+}
+
 interface AutobioSessionConfigData {
 	version: 1;
 	enabled?: boolean;
@@ -1724,6 +1804,9 @@ class HostWorkerSession implements WorkerSession {
 	}
 	waitForIdle(): Promise<void> {
 		return this.#s.waitForIdle();
+	}
+	waitForStreamEnd(): Promise<void> {
+		return this.#s.waitForStreamEnd();
 	}
 	async setModelTemporary(model: ModelInfo, effort?: string): Promise<void> {
 		const host = this.#binding.hostModel(model);
@@ -2533,6 +2616,12 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					`inherited-prefix autobio fork requires omp-autobio >= 0.2.0 with profileReadOnly and pinned barrier support (loaded ${autobioHost?.version ?? "unknown"})`,
 				);
 			}
+			// Forward `omp-mattermost` ONLY to members owning a writable external `WHOAMI.md` profile
+			// (never to plain members, brief-only autobio workers, or read-only inherited-prefix forks).
+			const mattermostHost =
+				autobioHost && o.autobio?.externalProfile === true && !o.autobio.inheritedPrefix
+					? findMattermostExtension(coordinatorId)
+					: undefined;
 			const model: Model | undefined = o.model ? binding.hostModel(o.model) : undefined;
 			const targetModelKey = modelKey(model ?? o.model);
 			const targetWireModelKey = wireModelKeyFor(model);
@@ -3100,6 +3189,13 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						});
 					}
 					if (autobioHost) preparedExtensions.push(wrapAutobioExtension(autobioHost.prepared, customTools));
+					if (mattermostHost) preparedExtensions.push(wrapMattermostExtension(mattermostHost.prepared, customTools));
+					const extraExtensionPaths = [
+						...(autobioHost?.packageRoot ? [autobioHost.packageRoot] : []),
+						...(mattermostHost?.packageRoot && mattermostHost.packageRoot !== autobioHost?.packageRoot
+							? [mattermostHost.packageRoot]
+							: []),
+					];
 					const { session, eventBus: workerEventBus } = await createAgentSession({
 						cwd: o.cwd,
 						authStorage: binding.ctx.modelRegistry.authStorage,
@@ -3116,7 +3212,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						toolNames,
 						customTools,
 						disableExtensionDiscovery: true,
-						additionalExtensionPaths: autobioHost?.packageRoot ? [autobioHost.packageRoot] : undefined,
+						additionalExtensionPaths: extraExtensionPaths.length ? extraExtensionPaths : undefined,
 						enableMCP: false,
 						enableIrc: false,
 						enableLsp: exactWireCache && inheritedPlan ? inheritedPlan.ownerTools.some(t => t.name === "lsp") : o.enableLsp,

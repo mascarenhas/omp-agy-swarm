@@ -1,0 +1,10 @@
+{
+  "name": "omp-mattermost",
+  "version": "0.1.0-fixture",
+  "private": true,
+  "type": "module",
+  "omp": {
+    "extensions": ["./index.ts"],
+    "skills": ["./skills"]
+  }
+}
