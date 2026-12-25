@@ -33,6 +33,7 @@ import {
 	latestModelFromBranch,
 	makeRefusalStubTool,
 	matchAutobioExtension,
+	matchMattermostExtension,
 	observeAuxiliaryUsage,
 	readForkSnapshot,
 	resolveColdStandbyForHistory,
@@ -46,6 +47,7 @@ import {
 	wireModelKeyFor,
 	wireRouteKey,
 	wrapAutobioExtension,
+	wrapMattermostExtension,
 	wrapToolWithOwnerWireSchema,
 } from "../../src/runtime/omp-adapter.ts";
 import { type ModelInfo, WorkerAutobioError, WorkerStartupUnstopped } from "../../src/runtime/ports.ts";
@@ -3356,6 +3358,351 @@ test("v0.8.0 Round 1 regressions: B1 kill/shutdown disposal, B2 cancel/split, B3
 				expect(m.phase).toBe("stopped");
 			} finally {
 				await h13.close();
+			}
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("v0.8.1: matchMattermostExtension requires package identity + tool ownership; wrapMattermostExtension binds once (no-op on nested scouts)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "swarm-mm-match-"));
+	try {
+		const realDir = join(dir, "real-mm");
+		const decoyDir = join(dir, "decoy-mm");
+		mkdirSync(join(realDir, "src", "extension"), { recursive: true });
+		mkdirSync(decoyDir, { recursive: true });
+		writeFileSync(join(realDir, "package.json"), JSON.stringify({ name: "omp-mattermost", version: "0.1.0" }));
+		writeFileSync(join(decoyDir, "package.json"), JSON.stringify({ name: "other-plugin", version: "1.0.0" }));
+		const realEntry = join(realDir, "src", "extension", "index.ts");
+		const decoyEntry = join(decoyDir, "index.ts");
+		writeFileSync(realEntry, "export default function () {}\n");
+		writeFileSync(decoyEntry, "export default function () {}\n");
+
+		let bindCalls = 0;
+		const realPrepared = {
+			path: realEntry,
+			resolvedPath: realEntry,
+			error: null,
+			factory: (api: { registerTool: (tool: unknown) => void }) => {
+				bindCalls++;
+				api.registerTool({
+					name: "mattermost_status",
+					label: "Mattermost Status",
+					description: "status",
+					defaultInactive: true,
+					parameters: {},
+					execute: async () => ({ content: [], details: {} }),
+				});
+			},
+		};
+		const erroredPrepared = { ...realPrepared, error: "load failed" };
+		const decoyPrepared = { path: decoyEntry, resolvedPath: decoyEntry, error: null, factory: () => {} };
+
+		expect(matchMattermostExtension([realPrepared as never], [])).toBeUndefined();
+		expect(
+			matchMattermostExtension([erroredPrepared as never], [
+				{ extensionPath: realEntry, definition: { name: "mattermost_status" } },
+			]),
+		).toBeUndefined();
+		expect(
+			matchMattermostExtension([realPrepared as never, decoyPrepared as never], [
+				{ extensionPath: decoyEntry, definition: { name: "mattermost_status" } },
+			]),
+		).toBeUndefined();
+
+		const matched = matchMattermostExtension([decoyPrepared as never, realPrepared as never], [
+			{ extensionPath: realEntry, definition: { name: "mattermost_status" } },
+		]);
+		expect(matched?.packageRoot).toBe(realDir);
+		expect(matched?.version).toBe("0.1.0");
+
+		// First bind captures ToolDefinition preserving defaultInactive + __isToolDefinition;
+		// second bind (nested in-process scout) is a strict no-op (never calls factory or mutates sink).
+		const sink: unknown[] = [];
+		const wrapped = wrapMattermostExtension(realPrepared as never, sink as never);
+		expect(wrapped.path).toBe("<omp-mattermost>");
+		expect(wrapped.resolvedPath).toBe("<omp-mattermost>");
+		const registeredOnHost: unknown[] = [];
+		const fakeApi = { registerTool: (t: unknown) => registeredOnHost.push(t) };
+		wrapped.factory!(fakeApi as never);
+		expect(bindCalls).toBe(1);
+		expect(sink).toHaveLength(1);
+		expect(registeredOnHost).toHaveLength(1);
+		expect((sink[0] as Record<string, unknown>).__isToolDefinition).toBe(true);
+		expect((sink[0] as Record<string, unknown>).defaultInactive).toBe(true);
+
+		wrapped.factory!(fakeApi as never);
+		expect(bindCalls).toBe(1);
+		expect(sink).toHaveLength(1);
+		expect(registeredOnHost).toHaveLength(1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("v0.8.1: startup extension aside already streaming before attach does not strand startup brief; idle external wake emits no swarm scold", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "swarm-mm-stream-"));
+	const profA = join(dir, "aster.md");
+	writeFileSync(profA, "---\nname: aster\ndescription: Aster\n---\n\nI am Aster.\n");
+	try {
+		const h = new Harness({ mode: "print" });
+		h.binding.autobio = true;
+		try {
+			// Intercept factory.create to simulate an extension (omp-mattermost) starting an
+			// autonomous offline-backlog turn during initializeExtensions BEFORE factory.create returns.
+			const origCreate = h.factory.create.bind(h.factory);
+			let extStreaming = false;
+			let extLastAssistant: { role: "assistant"; content: { type: "text"; text: string }[]; stopReason: string } | undefined;
+			let injectStartupStream = true;
+			h.factory.create = async o => {
+				const sess = await origCreate(o);
+				if (injectStartupStream) {
+					injectStartupStream = false;
+					const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(sess), "isStreaming")!;
+					const origLast = sess.getLastAssistantMessage.bind(sess);
+					extStreaming = true;
+					Object.defineProperty(sess, "isStreaming", {
+						configurable: true,
+						get: () => extStreaming || Boolean(protoDesc.get?.call(sess)),
+					});
+					sess.getLastAssistantMessage = () => extLastAssistant ?? origLast();
+				}
+				return sess;
+			};
+
+			h.factory.brains.set("aster", async t => {
+				await t.call("post_message", { text: "@coordinator [done] BRIEF-DELIVERED" });
+			});
+			await h.swarm({ action: "add", name: "aster", profile: profA, brief: "SWARM-BRIEF-AFTER-BACKLOG" });
+			const m = h.member("aster");
+			const sess = h.session("aster");
+			// Member must stay working (NOT idle!) while startup backlog turn is streaming, and
+			// must not have called prompt() yet.
+			expect(m.phase).toBe("working");
+			expect(sess.inputs).toHaveLength(0);
+
+			// Now the startup backlog turn finishes cleanly: agent_end MUST settle and deliver the brief!
+			extStreaming = false;
+			extLastAssistant = { role: "assistant", content: [{ type: "text", text: "Handled Mattermost backlog." }], stopReason: "stop" };
+			sess.emit({ type: "message_end", message: extLastAssistant });
+			sess.emit({ type: "agent_end" });
+			extLastAssistant = undefined;
+			await until(() => sess.inputs.length >= 1 && m.phase === "idle");
+			expect(sess.inputs[0]).toContain("SWARM-BRIEF-AFTER-BACKLOG");
+			expect(m.briefPresented).toBe(true);
+
+			// Now simulate a live Mattermost aside waking the IDLE member (m.cycle is undefined):
+			// it must transition idle -> working -> idle with ZERO silent-finish scold!
+			const inputsBefore = sess.inputs.length;
+			extStreaming = true;
+			sess.emit({ type: "agent_start" });
+			expect(m.phase).toBe("working");
+			extStreaming = false;
+			extLastAssistant = { role: "assistant", content: [{ type: "text", text: "Replied on Mattermost." }], stopReason: "stop" };
+			sess.emit({ type: "message_end", message: extLastAssistant });
+			sess.emit({ type: "agent_end" });
+			extLastAssistant = undefined;
+			await until(() => m.phase === "idle");
+			await Bun.sleep(40);
+			expect(m.nudgePending).toBe(false);
+			expect(sess.inputs.length).toBe(inputsBefore);
+		} finally {
+			await h.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("v0.8.1 Round 2 regressions: aborted startup backlog reconciles brief & revive resume; paused-run and dropped-aside startup states recover", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "swarm-mm-r2-"));
+	const profA = join(dir, "aster.md");
+	writeFileSync(profA, "---\nname: aster\ndescription: Aster\n---\n\nI am Aster.\n");
+	try {
+		// 1. Aborted startup backlog turn BEFORE brief delivery MUST still reconcile and deliver brief,
+		//    while aborting a normal post-brief turn stays idle without re-waking.
+		{
+			const h = new Harness({ mode: "print" });
+			h.binding.autobio = true;
+			try {
+				const origCreate = h.factory.create.bind(h.factory);
+				let extStreaming = false;
+				let extLast: { role: "assistant"; content: { type: "text"; text: string }[]; stopReason: string } | undefined;
+				let inject = true;
+				h.factory.create = async o => {
+					const sess = await origCreate(o);
+					if (inject) {
+						inject = false;
+						const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(sess), "isStreaming")!;
+						const origLast = sess.getLastAssistantMessage.bind(sess);
+						extStreaming = true;
+						Object.defineProperty(sess, "isStreaming", {
+							configurable: true,
+							get: () => extStreaming || Boolean(protoDesc.get?.call(sess)),
+						});
+						sess.getLastAssistantMessage = () => extLast ?? origLast();
+					}
+					return sess;
+				};
+				h.factory.brains.set("aster", async t => {
+					await t.call("post_message", { text: "@coordinator [done] BRIEF-AFTER-ABORT" });
+				});
+				await h.swarm({ action: "add", name: "aster", profile: profA, brief: "SWARM-BRIEF-AFTER-ABORT" });
+				const m = h.member("aster");
+				const sess = h.session("aster");
+				expect(m.phase).toBe("working");
+				expect(sess.inputs).toHaveLength(0);
+
+				extStreaming = false;
+				extLast = { role: "assistant", content: [{ type: "text", text: "" }], stopReason: "aborted" };
+				sess.emit({ type: "message_end", message: extLast });
+				sess.emit({ type: "agent_end" });
+				extLast = undefined;
+				await until(() => sess.inputs.length >= 1 && m.phase === "idle");
+				expect(sess.inputs[0]).toContain("SWARM-BRIEF-AFTER-ABORT");
+				expect(m.briefPresented).toBe(true);
+
+				// Aborting an idle external wake AFTER brief is presented must stay idle without re-waking.
+				const inputsBefore = sess.inputs.length;
+				extStreaming = true;
+				sess.emit({ type: "agent_start" });
+				extStreaming = false;
+				extLast = { role: "assistant", content: [{ type: "text", text: "" }], stopReason: "aborted" };
+				sess.emit({ type: "message_end", message: extLast });
+				sess.emit({ type: "agent_end" });
+				extLast = undefined;
+				await until(() => m.phase === "idle");
+				await Bun.sleep(40);
+				expect(sess.inputs.length).toBe(inputsBefore);
+
+				// Same aborted startup backlog on revive MUST reconcile reminders.resume!
+				await h.rt.shutdown();
+				h.reopen();
+				const origCreate2 = h.factory.create.bind(h.factory);
+				let revStreaming = false;
+				let revLast: { role: "assistant"; content: { type: "text"; text: string }[]; stopReason: string } | undefined;
+				let revInject = true;
+				h.factory.create = async o => {
+					const sess2 = await origCreate2(o);
+					if (revInject) {
+						revInject = false;
+						const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(sess2), "isStreaming")!;
+						const origLast = sess2.getLastAssistantMessage.bind(sess2);
+						revStreaming = true;
+						Object.defineProperty(sess2, "isStreaming", {
+							configurable: true,
+							get: () => revStreaming || Boolean(protoDesc.get?.call(sess2)),
+						});
+						sess2.getLastAssistantMessage = () => revLast ?? origLast();
+					}
+					return sess2;
+				};
+				h.factory.brains.set("aster", async t => {
+					await t.call("post_message", { text: "@coordinator [done] REVIVED-AFTER-ABORT" });
+				});
+				await h.swarm({ action: "revive", name: "aster" });
+				await until(() => h.member("aster").phase === "working", 2000, "revived aster streaming");
+				const m2 = h.member("aster");
+				const s2 = h.session("aster");
+				expect(m2.phase).toBe("working");
+				expect(m2.reminders.resume).toBeDefined();
+				revStreaming = false;
+				revLast = { role: "assistant", content: [{ type: "text", text: "" }], stopReason: "aborted" };
+				s2.emit({ type: "message_end", message: revLast });
+				s2.emit({ type: "agent_end" });
+				revLast = undefined;
+				await until(() => s2.inputs.length >= 1 && m2.phase === "idle");
+				expect(s2.inputs[0]).toContain("You are live again");
+				expect(m2.reminders.resume).toBeUndefined();
+			} finally {
+				await h.close();
+			}
+		}
+
+		// 2. Paused run at attach (isRunActive=true, isStreaming=false) bumps runId and reconciles on agent_end.
+		{
+			const h = new Harness({ mode: "print" });
+			h.binding.autobio = true;
+			try {
+				const origCreate = h.factory.create.bind(h.factory);
+				let extRunActive = false;
+				let extLast: { role: "assistant"; content: { type: "text"; text: string }[]; stopReason: string } | undefined;
+				let inject = true;
+				h.factory.create = async o => {
+					const sess = await origCreate(o);
+					if (inject) {
+						inject = false;
+						const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(sess), "isRunActive")!;
+						const origLast = sess.getLastAssistantMessage.bind(sess);
+						extRunActive = true;
+						Object.defineProperty(sess, "isRunActive", {
+							configurable: true,
+							get: () => extRunActive || Boolean(protoDesc.get?.call(sess)),
+						});
+						sess.getLastAssistantMessage = () => extLast ?? origLast();
+					}
+					return sess;
+				};
+				h.factory.brains.set("aster", async t => {
+					await t.call("post_message", { text: "@coordinator [done] BRIEF-AFTER-PAUSED" });
+				});
+				await h.swarm({ action: "add", name: "aster", profile: profA, brief: "SWARM-BRIEF-AFTER-PAUSED" });
+				const m = h.member("aster");
+				const sess = h.session("aster");
+				expect(m.phase).toBe("working");
+				expect(sess.inputs).toHaveLength(0);
+				extRunActive = false;
+				extLast = { role: "assistant", content: [{ type: "text", text: "Done paused." }], stopReason: "stop" };
+				sess.emit({ type: "message_end", message: extLast });
+				sess.emit({ type: "agent_end" });
+				extLast = undefined;
+				await until(() => sess.inputs.length >= 1 && m.phase === "idle");
+				expect(sess.inputs[0]).toContain("SWARM-BRIEF-AFTER-PAUSED");
+			} finally {
+				await h.close();
+			}
+		}
+
+		// 3. Startup aside dropped during prompt setup before agent_start (no agent_end ever arrives):
+		//    waitForStreamEnd() settles and delivers the startup brief.
+		{
+			const h = new Harness({ mode: "print" });
+			h.binding.autobio = true;
+			try {
+				const origCreate = h.factory.create.bind(h.factory);
+				let extStreaming = false;
+				const streamEnd = Promise.withResolvers<void>();
+				let inject = true;
+				h.factory.create = async o => {
+					const sess = await origCreate(o);
+					if (inject) {
+						inject = false;
+						const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(sess), "isStreaming")!;
+						extStreaming = true;
+						Object.defineProperty(sess, "isStreaming", {
+							configurable: true,
+							get: () => extStreaming || Boolean(protoDesc.get?.call(sess)),
+						});
+						(sess as unknown as { waitForStreamEnd: () => Promise<void> }).waitForStreamEnd = () => streamEnd.promise;
+					}
+					return sess;
+				};
+				h.factory.brains.set("aster", async t => {
+					await t.call("post_message", { text: "@coordinator [done] BRIEF-AFTER-DROPPED-ASIDE" });
+				});
+				await h.swarm({ action: "add", name: "aster", profile: profA, brief: "SWARM-BRIEF-AFTER-DROPPED-ASIDE" });
+				const m = h.member("aster");
+				const sess = h.session("aster");
+				expect(m.phase).toBe("working");
+				expect(sess.inputs).toHaveLength(0);
+				// Drop the startup aside without emitting agent_start or agent_end:
+				extStreaming = false;
+				streamEnd.resolve();
+				await until(() => sess.inputs.length >= 1 && m.phase === "idle");
+				expect(sess.inputs[0]).toContain("SWARM-BRIEF-AFTER-DROPPED-ASIDE");
+			} finally {
+				await h.close();
 			}
 		}
 	} finally {

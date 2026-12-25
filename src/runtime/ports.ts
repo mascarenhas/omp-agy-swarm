@@ -203,6 +203,8 @@ export interface WorkerSession {
 	sendCustomMessage(message: CustomWakeMessage, options: { deliverAs: "aside" }): Promise<boolean>;
 	abort(): Promise<void>;
 	waitForIdle(): Promise<void>;
+	/** Resolves once `isStreaming` becomes false (also waits out pre-loop in-flight prompt setup). */
+	waitForStreamEnd?(): Promise<void>;
 	setModelTemporary(model: ModelInfo, effort?: string): Promise<void>;
 	setThinkingLevel(effort: string | undefined): void;
 	subscribe(listener: (event: WorkerEvent) => void): () => void;
