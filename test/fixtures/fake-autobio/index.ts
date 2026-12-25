@@ -145,10 +145,10 @@ export default function fakeAutobioExtension(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text",
-						text: `FAKE-FOLD-OK sid=${sid} hasBrief=${hasBrief} readOnly=${profileReadOnly} pauseNudgeMode=${pauseNudgeMode ?? "none"} models=${modelCount} model=${modelId}`,
+						text: `FAKE-FOLD-OK sid=${sid} hasBrief=${hasBrief} readOnly=${profileReadOnly} pauseNudgeMode=${pauseNudgeMode ?? "none"} models=${modelCount} model=${modelId} profile=${profileName ?? "none"}`,
 					},
 				],
-				details: { status: "folded", sid, hasBrief, profileReadOnly, pauseNudgeMode, modelCount, modelId },
+				details: { status: "folded", sid, hasBrief, profileReadOnly, pauseNudgeMode, modelCount, modelId, profileName, profilePath },
 			};
 		},
 	});

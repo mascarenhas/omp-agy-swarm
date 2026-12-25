@@ -3,7 +3,9 @@
 // execution, tool_execution_start/end, custom/user message_end receipts, turn_end, agent_end).
 // Sends can be told to drop, delay, reject or fold.
 
+import { mkdirSync, writeFileSync } from "node:fs";
 import type {
+	AttachProfileOptions,
 	CreateWorkerOptions,
 	CustomWakeMessage,
 	HostMessage,
@@ -88,6 +90,7 @@ export class ScriptedSession implements WorkerSession {
 	readonly steers: { text: string; images?: readonly ImageAttachment[] }[] = [];
 	readonly opts: CreateWorkerOptions;
 	readonly forkPinEntryId?: string;
+	readonly mergeFromEntryId?: string;
 	readonly inheritedPrefix?: boolean;
 	readonly summaryRequests: RangeSummaryRequest[] = [];
 
@@ -104,6 +107,8 @@ export class ScriptedSession implements WorkerSession {
 		this.inheritedPrefix = opts.autobio?.inheritedPrefix;
 		if (opts.mode.kind === "fork" && opts.autobio?.forkPinText) {
 			this.forkPinEntryId = `pin-${opts.name}-${id}`;
+		} else if (opts.mode.kind === "fork" && opts.autobio?.externalProfile) {
+			this.mergeFromEntryId = `cont-${opts.name}-${id}`;
 		}
 	}
 	get isStreaming(): boolean {
@@ -442,6 +447,8 @@ export class ScriptedFactory implements SessionFactory {
 	/** Gates construction per name (resolve to let it finish). */
 	readonly gates = new Map<string, Promise<void>>();
 	readonly failCreate = new Map<string, string | Error>();
+	readonly failAttachProfile = new Map<string, string | Error>();
+	readonly attachedProfiles: AttachProfileOptions[] = [];
 	readonly summaryHandlers = new Map<string, (req: RangeSummaryRequest, session: ScriptedSession) => Promise<RangeSummaryResult> | RangeSummaryResult>();
 	/** Usage every assistant message of a member reports (default: priced). */
 	readonly usage = new Map<string, HostMessage["usage"]>();
@@ -462,6 +469,12 @@ export class ScriptedFactory implements SessionFactory {
 		return this.switchModes.get(name) ?? "ok";
 	}
 
+	async attachProfile(o: AttachProfileOptions): Promise<void> {
+		const fail = this.failAttachProfile.get(o.name);
+		if (fail) throw typeof fail === "string" ? new Error(fail) : fail;
+		this.attachedProfiles.push(o);
+	}
+
 	async create(o: CreateWorkerOptions): Promise<WorkerSession> {
 		this.created.push(o);
 		const gate = this.gates.get(o.name);
@@ -470,6 +483,10 @@ export class ScriptedFactory implements SessionFactory {
 		if (fail) throw typeof fail === "string" ? new Error(fail) : fail;
 		const id = o.mode.kind === "revive" ? o.mode.conversationId : `conv-${o.name}-${++this.#ids}`;
 		const s = new ScriptedSession(this, o, id);
+		if (o.mode.kind !== "revive" && s.sessionFile) {
+			mkdirSync(o.sessionsDir, { recursive: true });
+			writeFileSync(s.sessionFile, `${JSON.stringify({ type: "session", version: 3, id, cwd: o.cwd })}\n`);
+		}
 		this.sessions.set(o.name, s);
 		this.all.push(s);
 		return s;

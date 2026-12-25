@@ -1,8 +1,8 @@
 // swarm / post_message / read_board implementations shared by the main-session and
 // member wrappers (§8). Host-agnostic: the wrappers supply an OpsContext.
 
-import { existsSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import {
 	discoverArchivedGenerations,
 	parseCrossGenForkSpec,
@@ -146,6 +146,7 @@ export interface SwarmParams {
 	channels?: string[];
 	role?: string;
 	autobio?: boolean;
+	profile?: string;
 	budget_tokens?: number;
 	focus?: string;
 	kill?: boolean;
@@ -210,6 +211,8 @@ export async function swarmOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResu
 			return modelOp(ctx, p);
 		case "scout":
 			return scoutOp(ctx, p);
+		case "profile":
+			return profileOp(ctx, p);
 		case "kill":
 			return killOp(ctx, p);
 		case "revive":
@@ -235,7 +238,7 @@ export async function swarmOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResu
 		default:
 			return fail(
 				`unknown action ${JSON.stringify(p.action)}`,
-				"status | models | add | model | scout | kill | revive | merge | new | finish | title | channel",
+				"status | models | add | model | scout | profile | kill | revive | merge | new | finish | title | channel",
 			);
 	}
 }
@@ -285,6 +288,8 @@ function archivedGenerationsView(ctx: OpsContext): Array<Record<string, unknown>
 					name: m.name,
 					role: m.role,
 					autobio: m.autobio ? true : undefined,
+					profile: m.profilePath,
+					profile_name: m.profileName,
 					forkable: m.hasTranscript && !g.locked && !g.missingLock ? true : false,
 				}),
 			),
@@ -450,11 +455,19 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 		const depth = helperDepth(ctx.caller.name, n => rt0.members.get(n)?.addedBy);
 		if (depth >= LIMITS.helperDepth) return fail(`helpers can be nested at most ${LIMITS.helperDepth} deep`);
 	}
+	const crossGen = p.fork !== undefined && p.fork !== "coordinator" ? parseCrossGenForkSpec(p.fork) : null;
 	let brief = (p.brief ?? "").trim();
 	const specs: ReserveSpec[] = [];
 	if (isSystemRole(role)) {
-		if (p.n !== undefined || p.tasks !== undefined || p.fork !== undefined || p.channels !== undefined || ws !== "inherit" || p.autobio === true)
-			return fail(`n, tasks, fork, channels, workspace and autobio are not available for role ${role}`);
+		if (p.n !== undefined || p.tasks !== undefined || p.channels !== undefined || ws !== "inherit")
+			return fail(`n, tasks, channels and workspace are not available for role ${role}`);
+		if (p.fork !== undefined && (!crossGen || crossGen.kind === "invalid")) {
+			return fail(
+				crossGen?.kind === "invalid"
+					? crossGen.reason
+					: `fork on role ${role} only accepts an archived generation (prev/<name>, g<N>/<name>, or <session_id>:g<N>/<name>)`,
+			);
+		}
 		const live = rt0?.workersOf(role) ?? [];
 		if (live.length) return fail(`a ${role} is already live (${live.map(m => m.name).join(", ")})`);
 		let next = role as string;
@@ -504,7 +517,14 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 			if (!channels.includes(c)) channels.push(c);
 		}
 	}
-	const crossGen = p.fork !== undefined && p.fork !== "coordinator" ? parseCrossGenForkSpec(p.fork) : null;
+	const rawProfileSpec = p.profile?.trim();
+	if (rawProfileSpec !== undefined) {
+		if (callerRole !== "coordinator") return fail("only the coordinator can bind an agent profile");
+		if (p.autobio === false) return fail("profile requires autobio (omit autobio or set autobio: true)");
+		if (p.n !== undefined || p.tasks !== undefined) {
+			return fail("profile cannot be combined with n or tasks (at most one member per swarm may own a writable profile)");
+		}
+	}
 	let fork: AddGroup["fork"];
 	if (p.fork !== undefined) {
 		if (p.fork === "coordinator") {
@@ -532,10 +552,14 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 	const me = resolveModelAndEffort(ctx, p.model, p.effort, fallbackModel, fallbackEffort);
 	if ("error" in me) return fail(me.error);
 	if (me.model && !ctx.binding.hasAuth(me.model)) return fail(`no credentials are configured for ${modelKey(me.model)}`);
-	if (p.autobio === true) {
+	const wantAutobio = p.autobio === true || rawProfileSpec !== undefined;
+	if (wantAutobio) {
 		if (!ctx.binding.autobioAvailable()) return fail("autobio is requested, but omp-autobio is not loaded in this omp session");
 		const transportErr = ctx.binding.autobioTransportError(me.model);
 		if (transportErr) return fail(transportErr);
+	}
+	if (rawProfileSpec !== undefined && rawProfileSpec.toLowerCase() === "keep" && (!crossGen || crossGen.kind === "invalid")) {
+		return fail('profile:"keep" requires forking an archived member (prev/<name>, g<N>/<name>, or <session_id>:g<N>/<name>) that has a recorded profile');
 	}
 	let cleanupStagedFork: (() => void) | undefined;
 	if (crossGen && crossGen.kind !== "invalid") {
@@ -564,6 +588,8 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 				memberName: staged.archived.memberName,
 				autobio: staged.archived.autobio,
 				inheritedPrefix: staged.archived.inheritedPrefix,
+				profileName: staged.archived.profileName,
+				profilePath: staged.archived.profilePath,
 				conversationId: staged.archived.conversationId,
 				forkPinEntryId: staged.archived.forkPinEntryId,
 				snapshotPath: staged.stagedSnapshotPath,
@@ -571,12 +597,49 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 		};
 	}
 	try {
+		let validatedProfile: { name: string; path: string } | undefined;
+		if (rawProfileSpec !== undefined) {
+			let specToResolve = rawProfileSpec;
+			if (rawProfileSpec.toLowerCase() === "keep") {
+				if (!fork?.archived?.profilePath) {
+					return fail(`${fork?.source ?? p.fork} has no recorded persistent profile to keep; pass an explicit profile path instead`);
+				}
+				specToResolve = fork.archived.profilePath;
+			}
+			const resolved = ctx.binding.validateAutobioProfile
+				? ctx.binding.validateAutobioProfile(specToResolve, ctx.binding.cwd)
+				: { error: "profile validation is unavailable in this host" };
+			if ("error" in resolved) return fail(resolved.error);
+			const coordPath = ctx.binding.autobioProfilePath?.();
+			if (coordPath) {
+				let sameAsCoord = false;
+				try {
+					sameAsCoord = realpathSync(resolved.path) === realpathSync(coordPath);
+				} catch {
+					sameAsCoord = resolve(resolved.path) === resolve(coordPath);
+				}
+				if (sameAsCoord) {
+					return fail("cannot bind the coordinator's own profile as a writable member profile; omit profile on a fork to inherit it read-only");
+				}
+			}
+			if (rt0) {
+				const conflict = rt0.externalProfileConflict(resolved.path);
+				if (conflict) return fail(conflict);
+			}
+			validatedProfile = resolved;
+		}
 		const rtOrErr = rt0 ?? ctx.ensure();
 		if ("error" in rtOrErr) return fail(rtOrErr.error);
 		const rt = rtOrErr;
 		const caller = ctx.caller ?? rt.coordinator;
-		// A swarm opened just now (an interrupted earlier open of this session) may already hold names.
-		if (!rt0) for (const s of specs) if (rt.members.has(s.name)) return fail(`${s.name} is already used (names are never reused, killed members included)`);
+		// A swarm opened just now (an interrupted earlier open of this session) may already hold names or profile bindings.
+		if (!rt0) {
+			for (const s of specs) if (rt.members.has(s.name)) return fail(`${s.name} is already used (names are never reused, killed members included)`);
+			if (validatedProfile) {
+				const conflict = rt.externalProfileConflict(validatedProfile.path);
+				if (conflict) return fail(conflict);
+			}
+		}
 		const inheritUnsetEffort =
 			me.unsetEffort === true ||
 			(callerKnown && me.effort === undefined && p.effort === undefined && me.suffixEffort === undefined && fallbackEffort === undefined);
@@ -589,7 +652,8 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 			workspace: ws,
 			channels,
 			fork,
-			autobio: p.autobio === true,
+			autobio: wantAutobio,
+			...(validatedProfile ? { profile: validatedProfile } : {}),
 		};
 		if (caller.role === "coordinator") rt.gate.refusals = 0;
 		const reserved = rt.reserve(caller, specs, group);
@@ -603,6 +667,8 @@ async function addOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
 					model: m.model,
 					effort: m.effort,
 					autobio: m.autobio ? true : undefined,
+					profile: m.profilePath || undefined,
+					profile_name: m.profileName || undefined,
 					workspace: prune({ mode: m.workspace.mode, path: m.workspace.path, branch: m.workspace.branch, base: m.workspace.base?.slice(0, 9) }),
 					channels: rt.channelsView(m),
 					brief_seq: m.briefSeq,
@@ -751,6 +817,34 @@ function reviveOp(ctx: OpsContext, p: SwarmParams): ToolResult {
 	}
 	if (caller.role === "coordinator") rt.gate.refusals = 0;
 	return ok({ reviving, skipped: skipped.length ? skipped : undefined });
+}
+
+async function profileOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {
+	const rt = ctx.rt;
+	const caller = ctx.caller;
+	if (!rt || !caller) return fail("no swarm yet");
+	const name = (p.name ?? "").trim();
+	if (!name) return fail("name is required");
+	const profileSpec = (p.profile ?? "").trim();
+	if (!profileSpec) return fail("profile path is required");
+	const target = rt.members.get(name);
+	if (!target) {
+		const expanded = rt.expand(name);
+		if (expanded.length > 1) return fail(`profile targets one member at a time; specify a single member instead of group prefix ${name}`);
+		return fail(`no member named ${name}`);
+	}
+	const denied = permitted("profile", caller, { name: target.name, role: target.role, addedBy: target.addedBy });
+	if (denied) return fail(denied);
+	const out = await rt.attachProfile(target, profileSpec, ctx.binding.cwd);
+	if ("error" in out) return fail(out.error);
+	return ok({
+		member: out.member,
+		profile_name: out.profileName,
+		profile: out.profilePath,
+		reloaded: out.reloaded,
+		unchanged: out.unchanged,
+		note: out.note,
+	});
 }
 
 async function mergeOp(ctx: OpsContext, p: SwarmParams): Promise<ToolResult> {

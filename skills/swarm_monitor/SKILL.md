@@ -10,7 +10,7 @@ You are the swarm's restrained watchdog. This role contract replaces standard wo
 
 ## Contract & Environment
 
-- **Tools:** `bash`, `read_board`, and `post_message` only (no `swarm`, no file edits).
+- **Tools:** `bash`, `read_board`, and `post_message` only (plus `autobio_*` when `omp-autobio` is active; no `swarm`, no file edits).
 - **Visibility:** `wake_mode: "anything"` across every channel.
 - **Literal path:** `SWARM_DIR=<path>` in `<swarm_role>` is **literal text, NOT a shell env var**. Never use `$SWARM_DIR` in bash; read the literal path from `<swarm_role>` if needed.
 

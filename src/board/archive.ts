@@ -60,6 +60,8 @@ export interface ArchivedMemberInfo {
 	addedBy: string;
 	autobio: boolean;
 	inheritedPrefix: boolean;
+	profileName?: string;
+	profilePath?: string;
 	conversationId: string;
 	forkPinEntryId?: string;
 	sessionFile: string;
@@ -106,6 +108,8 @@ export interface ResolvedArchivedFork {
 		addedBy: string;
 		autobio: boolean;
 		inheritedPrefix: boolean;
+		profileName?: string;
+		profilePath?: string;
 		conversationId: string;
 		forkPinEntryId?: string;
 		snapshotPath?: string;
@@ -576,6 +580,15 @@ function extractArchivedMembers(dir: string, roster: RosterFile): ArchivedMember
 			typeof rec.fork_pin_entry_id === "string" && rec.fork_pin_entry_id.trim().length > 0
 				? rec.fork_pin_entry_id.trim()
 				: undefined;
+		const hasOwnedProfile =
+			rec.autobio === true &&
+			rec.inherited_prefix !== true &&
+			typeof rec.profile_name === "string" &&
+			rec.profile_name.trim().length > 0 &&
+			typeof rec.profile_path === "string" &&
+			rec.profile_path.trim().length > 0;
+		const profileName = hasOwnedProfile ? rec.profile_name!.trim() : undefined;
+		const profilePath = hasOwnedProfile ? rec.profile_path!.trim() : undefined;
 		const transcriptPath = sessionFile ? resolveRegularFileInside(dir, "sessions", sessionFile) : undefined;
 		const header = transcriptPath ? readBoundedSessionHeaderMeta(transcriptPath) : null;
 		const hasTranscript = !!transcriptPath && !!conversationId && header?.id === conversationId;
@@ -585,6 +598,7 @@ function extractArchivedMembers(dir: string, roster: RosterFile): ArchivedMember
 			addedBy: typeof rec.added_by === "string" ? rec.added_by : "coordinator",
 			autobio: rec.autobio === true,
 			inheritedPrefix: rec.inherited_prefix === true,
+			...(profileName && profilePath ? { profileName, profilePath } : {}),
 			conversationId,
 			...(forkPinEntryId ? { forkPinEntryId } : {}),
 			sessionFile,
@@ -1031,6 +1045,9 @@ export function resolveArchivedForkSource(
 			addedBy: member.addedBy,
 			autobio: member.autobio,
 			inheritedPrefix: member.inheritedPrefix,
+			...(member.profileName && member.profilePath
+				? { profileName: member.profileName, profilePath: member.profilePath }
+				: {}),
 			conversationId: member.conversationId,
 			...(member.forkPinEntryId ? { forkPinEntryId: member.forkPinEntryId } : {}),
 			...(snapshotPath ? { snapshotPath } : {}),
@@ -1135,6 +1152,15 @@ export function stageArchivedForkSource(
 		const addedBy = typeof rawRec.added_by === "string" ? rawRec.added_by : "coordinator";
 		const autobio = rawRec.autobio === true;
 		const inheritedPrefix = rawRec.inherited_prefix === true;
+		const hasOwnedProfile =
+			autobio &&
+			!inheritedPrefix &&
+			typeof rawRec.profile_name === "string" &&
+			rawRec.profile_name.trim().length > 0 &&
+			typeof rawRec.profile_path === "string" &&
+			rawRec.profile_path.trim().length > 0;
+		const profileName = hasOwnedProfile ? rawRec.profile_name!.trim() : undefined;
+		const profilePath = hasOwnedProfile ? rawRec.profile_path!.trim() : undefined;
 		const conversationId = typeof rawRec.conversation_id === "string" ? rawRec.conversation_id : "";
 		const forkPinEntryId =
 			typeof rawRec.fork_pin_entry_id === "string" && rawRec.fork_pin_entry_id.trim().length > 0
@@ -1196,6 +1222,7 @@ export function stageArchivedForkSource(
 				addedBy,
 				autobio,
 				inheritedPrefix,
+				...(profileName && profilePath ? { profileName, profilePath } : {}),
 				conversationId,
 				...(forkPinEntryId ? { forkPinEntryId } : {}),
 				...(stagedSnapshotPath ? { snapshotPath: stagedSnapshotPath } : {}),

@@ -12,10 +12,16 @@ export interface ContractInput {
 	baseDesc: string;
 	swarmDir: string;
 	backgroundJobs?: boolean;
-	/** Whether omp-autobio context folding is active (brief lives in Foundation Head or pinned fork marker). */
+	/** Whether omp-autobio context folding is active (brief lives in Foundation Head or pinned fork marker, or an external identity profile lives in Head). */
 	autobio?: boolean;
 	/** True when an autobio fork inherited its parent's Foundation Head & Core Identity Profile (contract + brief live in pinned fork marker). */
 	inheritedPrefix?: boolean;
+	/** True when the member owns an external persistent Core Identity Profile (`WHOAMI.md`), so the swarm brief arrives as a regular Turn-1 message. */
+	externalProfile?: boolean;
+	/** True when the member's transcript still holds a pinned `autobio-pin` fork marker carrying its brief (e.g. after an in-place profile attach on a prefix fork). */
+	hasForkPin?: boolean;
+	/** Brief carried durably in `<swarm_worker>` when an in-place profile attach replaced an internal brief-only profile. */
+	carriedBrief?: { brief: string; task?: string; briefSeq: number };
 }
 
 export function workspaceParagraph(ws: WorkspaceRecord, cwd: string, baseDesc: string): string {
@@ -107,7 +113,13 @@ How you work
 1. ${c.autobio
 		? c.inheritedPrefix
 			? "Your brief is in your pinned fork identity marker (alongside this contract) and is also on the board. It stays pinned in context across folds. Do that piece; never edit files another member owns."
-			: "Your brief is in your Core Identity Profile (Foundation Head above) and is also on the board. It stays pinned in context across folds. Do that piece; never edit files another member owns."
+			: c.externalProfile
+				? c.carriedBrief
+					? `Your brief is carried in the \`<swarm_brief>\` section at the end of this contract and is also on the board (#${c.carriedBrief.briefSeq}), while your enduring Core Identity Profile lives in the Foundation Head above. Do that piece; never edit files another member owns.`
+					: c.hasForkPin
+						? "Your brief is in your pinned fork identity marker and is also on the board, while your enduring Core Identity Profile lives in the Foundation Head above. Do that piece; never edit files another member owns."
+						: "Your brief is your first message and is also on the board (your enduring Core Identity Profile lives separately in the Foundation Head above). Do that piece; never edit files another member owns."
+				: "Your brief is in your Core Identity Profile (Foundation Head above) and is also on the board. It stays pinned in context across folds. Do that piece; never edit files another member owns."
 		: "Your brief is your first message and is also on the board. It is everything you own. Do that piece; never edit\n   files another member owns."}
 2. Report on the board, not in your reply: nobody reads your reply text. When the piece is finished, post once:
    the @name your brief tells you to report to (default @${by}), then \`[done]\`, then what changed, where, and
@@ -130,11 +142,13 @@ brief asks for yourself. Your output is your files and your board posts.
 ${c.autobio
 		? c.inheritedPrefix
 			? "Autobiographical context (omp-autobio) is active: you inherited your parent's Foundation Head and compiled memories (read-only profile), and your fork identity marker stays pinned across folds while new turns condense into first-person memory segments. End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
-			: "Autobiographical context (omp-autobio) is active: your brief is pinned in your Core Identity Profile in the Foundation Head across folds while completed turns condense into first-person memory segments (no part of turn 1 is locked). End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
+			: c.externalProfile
+				? "Autobiographical context (omp-autobio) is active: your enduring Core Identity Profile is loaded in the Foundation Head (writable via `autobio_profile`) while completed turns condense into first-person memory segments (no part of turn 1 is locked). End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
+				: "Autobiographical context (omp-autobio) is active: your brief is pinned in your Core Identity Profile in the Foundation Head across folds while completed turns condense into first-person memory segments (no part of turn 1 is locked). End your turn for standby so completed turns can fold; if a pause aside asks you to close your turn so a staged fold can publish at the hard threshold, end your turn with a brief line and no tool calls and the swarm will automatically wake you on the folded context to continue. Use `autobio_fold` at natural pauses (or let auto-folding handle long runs) and `autobio_search` / `autobio_read` / `autobio_scout` / `autobio_timeline` to inspect history (see `skill://autobio`).\n"
 		: ""}\
 ${c.backgroundJobs ? `For long or noisy commands, run them in the background via bash (\`cmd &\`) rather than blocking. Your jobs share your working copy while you edit. Use read proc:// to list your jobs, read proc://<id> to inspect one, or write proc://<id>/kill with empty content to cancel it. End your turn while work runs; omp delivers results, so do not poll. To check on something later, run \`sleep 180 &\` (beyond 300 s, also raise bash's \`timeout\`) and end your turn: it wakes you when it finishes.\n` : ""}\
 ${workspaceParagraph(c.workspace, c.cwd, c.baseDesc)}
-Swarm directory (shared files; save screenshots under its shots/ folder): ${c.swarmDir}
+Swarm directory (shared files; save screenshots under its shots/ folder): ${c.swarmDir}${c.carriedBrief ? `\n\n<swarm_brief seq="${c.carriedBrief.briefSeq}">\n${c.carriedBrief.brief.trim()}${c.carriedBrief.task ? `\n\nYour slice: ${c.carriedBrief.task.trim()}` : ""}\n</swarm_brief>` : ""}
 </swarm_worker>`;
 }
 
@@ -164,23 +178,32 @@ export interface FirstMessageInput {
 	forkPaths?: ForkPaths;
 	/** Posts addressed to the member while it was starting (presented with the brief). */
 	early: BoardMessage[];
-	/** When true, the brief is already loaded in the worker's Core Identity Profile (Foundation Head) or pinned fork marker. */
+	/** When true, the brief is already loaded in the worker's Core Identity Profile (Foundation Head) or pinned fork marker (unless `externalProfile` is true). */
 	autobio?: boolean;
 	/** When true, the brief and fork identity notice live in the pinned `autobio-pin` fork marker above. */
 	inheritedPrefix?: boolean;
 	/** When true, a pinned `autobio-pin` fork marker already introduces the fork boundary above. */
 	forkPinned?: boolean;
+	/** When true, the member owns an external persistent profile (`WHOAMI.md`) and receives the swarm brief as a regular Turn-1 message. */
+	externalProfile?: boolean;
+	/** When true, `forkSource` is an archived member from a prior swarm generation (clean cross-swarm continuation). */
+	forkArchived?: boolean;
 }
 
 export function firstMessage(f: FirstMessageInput): string {
 	const parts: string[] = [];
-	if (f.forkSource && !f.forkPinned)
-		parts.push(`You were forked from \`${f.forkSource}\`'s conversation; everything above is its history, not yours.${f.forkPaths ? forkPathNote(f.forkPaths) : ""}`);
+	if (f.forkSource && !f.forkPinned) {
+		if (f.externalProfile && f.forkArchived) {
+			parts.push(`Continuing your conversation from \`${f.forkSource}\` in this new swarm.${f.forkPaths ? forkPathNote(f.forkPaths) : ""}`);
+		} else {
+			parts.push(`You were forked from \`${f.forkSource}\`'s conversation; everything above is its history, not yours.${f.forkPaths ? forkPathNote(f.forkPaths) : ""}`);
+		}
+	}
 	if (f.autobio && f.inheritedPrefix) {
 		parts.push(
 			`[swarm] You are \`${f.name}\`. Begin work on your brief from ${f.addedBy || "coordinator"} (board #${f.briefSeq}), which is pinned in your fork identity marker above.`,
 		);
-	} else if (f.autobio) {
+	} else if (f.autobio && !f.externalProfile) {
 		parts.push(
 			`[swarm] You are \`${f.name}\`. Begin work on your brief from ${f.addedBy || "coordinator"} (board #${f.briefSeq}), which is loaded in your Core Identity Profile above.`,
 		);

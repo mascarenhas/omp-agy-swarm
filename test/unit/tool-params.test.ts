@@ -36,6 +36,7 @@ const swarmEmpty = {
 	workspace: "omit",
 	role: "omit",
 	autobio: null,
+	profile: "",
 	budget_tokens: 0,
 	focus: "",
 	kill: null,
@@ -50,6 +51,7 @@ const cases: [string, Tool, Record<string, unknown>, Record<string, unknown>][] 
 	["model", "swarm", { ...swarmEmpty, action: "model", effort: " omit\t", model: "mock/coord" }, { action: "model", model: "mock/coord" }],
 	["scout set", "swarm", { ...swarmEmpty, action: "scout", effort: " omit\t", model: "mock/worker-b:low" }, { action: "scout", model: "mock/worker-b:low" }],
 	["scout reset", "swarm", { ...swarmEmpty, action: "scout" }, { action: "scout" }],
+	["profile", "swarm", { ...swarmEmpty, action: "profile", name: "probe", profile: "~/.aster/WHOAMI.md" }, { action: "profile", name: "probe", profile: "~/.aster/WHOAMI.md" }],
 	["kill", "swarm", { ...swarmEmpty, action: "kill", name: "probe" }, { action: "kill", name: "probe" }],
 	["revive", "swarm", { ...swarmEmpty, action: "revive" }, { action: "revive" }],
 	["merge", "swarm", { ...swarmEmpty, action: "merge", name: "probe" }, { action: "merge", name: "probe" }],
@@ -118,7 +120,7 @@ test("Codex can pad optional enums without selecting an operation or effort", ()
 });
 
 const enums = {
-	action: ["status", "models", "add", "model", "scout", "kill", "revive", "merge", "new", "finish", "title", "channel"],
+	action: ["status", "models", "add", "model", "scout", "profile", "kill", "revive", "merge", "new", "finish", "title", "channel"],
 	effort: ["omit", ...EFFORTS],
 	workspace: ["omit", "inherit", "share", "branch"],
 	role: ["omit", "worker", "lead", "reviewer", "narrator", "monitor"],
@@ -130,7 +132,7 @@ const fields: Record<Tool, Record<string, string>> = {
 	swarm: {
 		action: "string", name: "string", brief: "string", model: "string", effort: "string",
 		tasks: "array", n: "integer", fork: "string", workspace: "string", channels: "array", role: "string", autobio: "boolean",
-		budget_tokens: "integer", focus: "string", kill: "boolean",
+		profile: "string", budget_tokens: "integer", focus: "string", kill: "boolean",
 		discard_ignored: "boolean", keep_workspace: "boolean", summary: "string", abandon: "boolean", title: "string",
 		op: "string", channel: "string", wake_mode: "string", topic: "string", query: "string", provider: "string", limit: "integer",
 	},
@@ -203,6 +205,8 @@ test("renderers omit raw null or blank placeholders but show an explicit zero cu
 	expect(callLine("swarm", { action: "add", name: "core", role: "lead", workspace: "share" })).toBe("swarm add lead core (share)");
 	expect(callLine("swarm", { action: "add", role: "narrator" })).toBe("swarm add narrator");
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: true })).toBe("swarm add probe (autobio)");
+	expect(callLine("swarm", { action: "add", name: "probe", profile: "~/.aster/WHOAMI.md" })).toBe("swarm add probe (profile)");
+	expect(callLine("swarm", { action: "profile", name: "probe", profile: "~/.aster/WHOAMI.md" })).toBe("swarm profile probe → ~/.aster/WHOAMI.md");
 	expect(callLine("swarm", { action: "add", name: "probe", autobio: false })).toBe("swarm add probe");
 	expect(callLine("swarm", { action: "channel", op: "subscribe", channel: "", wake_mode: "omit" })).toBe("swarm channel subscribe");
 	expect(callLine("swarm", { action: "channel", op: "subscribe", name: "w", channel: "ui", wake_mode: "anything" })).toBe("swarm channel subscribe w #ui wakes on anything");

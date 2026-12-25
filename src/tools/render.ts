@@ -26,11 +26,16 @@ function callText(tool: string, args: Record<string, unknown>): string {
 			const a = String(args.action ?? "");
 			const effort = args.effort === "omit" ? undefined : args.effort;
 			if (a === "add") {
-				const bits = [shortModel(args.model), effort, args.workspace !== "inherit" && args.workspace !== "omit" && args.workspace, args.autobio === true && "autobio"]
+				const profile = typeof args.profile === "string" && args.profile.trim() ? "profile" : false;
+				const bits = [shortModel(args.model), effort, args.workspace !== "inherit" && args.workspace !== "omit" && args.workspace, profile || (args.autobio === true && "autobio")]
 					.filter(Boolean)
 					.join(" · ");
 				const role = args.role !== "worker" && args.role !== "omit" && args.role;
 				return `${["swarm add", role, name].filter(Boolean).join(" ")}${bits ? ` (${bits})` : ""}`;
+			}
+			if (a === "profile") {
+				const prof = typeof args.profile === "string" ? args.profile.trim() : "";
+				return `swarm profile ${name}${prof ? ` → ${prof}` : ""}`;
 			}
 			if (a === "model") return `swarm model ${name || "self"} → ${shortModel(args.model) || ""}${effort ? ` · ${effort}` : ""}`;
 			if (a === "merge") {
@@ -82,6 +87,10 @@ function resultText(tool: string, details: Record<string, unknown> | undefined):
 		case "swarm": {
 			if (Array.isArray(details.added)) return `added ${(details.added as { name: string }[]).map(a => a.name).join(", ") || "nobody"}`;
 			if (Array.isArray(details.killed)) return `killed ${(details.killed as string[]).join(", ")}`;
+			if (typeof details.member === "string" && typeof details.profile_name === "string") {
+				const state = details.unchanged ? "unchanged" : details.reloaded ? "reloaded" : "saved";
+				return `profile ${details.member} → ${details.profile_name} (${state})`;
+			}
 			if (typeof details.merged === "string") {
 				const tok = typeof details.summary_tokens === "number" ? ` (${details.summary_tokens} tok)` : "";
 				return `merged ${details.merged}${tok}${details.killed ? " · killed" : ""}`;

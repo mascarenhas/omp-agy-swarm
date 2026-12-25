@@ -194,6 +194,8 @@ export interface WorkerSession {
 	readonly costCapRefusal: { readonly message: string } | undefined;
 	/** Entry ID of the pinned fork identity marker (`autobio-pin`) written on fork, if any. */
 	readonly forkPinEntryId?: string;
+	/** Metadata-only `omp-autobio:config` entry ID written when continuing a persistent member into a new swarm. */
+	readonly mergeFromEntryId?: string;
 	/** True when this worker inherited its parent's Foundation Head, profile, and wire prefix. */
 	readonly inheritedPrefix?: boolean;
 	prompt(text: string): Promise<unknown>;
@@ -252,8 +254,10 @@ export class WorkerAutobioError extends Error {
 export interface AutobioWorkerOptions {
 	/** Valid omp-autobio profile name (never "main" or "sub"); used when not inheriting parent prefix. */
 	profileName: string;
-	/** Absolute path to the worker's core identity profile file (<swarm_dir>/profiles/<name>.md). */
+	/** Absolute path to the worker's core identity profile file (<swarm_dir>/profiles/<name>.md or external WHOAMI.md). */
 	profilePath: string;
+	/** True when `profilePath` is an external persistent identity file (writable, never created/deleted by swarm, brief delivered as a regular message). */
+	externalProfile?: boolean;
 	/** Absolute path to the worker's saved Option A prefix snapshot (<swarm_dir>/forks/<name>.json). */
 	forkSnapshotPath?: string;
 	/** True when the worker inherits its parent's Foundation Head, profile (read-only), and prefix. */
@@ -305,8 +309,20 @@ export interface CreateWorkerOptions {
 	autobio?: AutobioWorkerOptions;
 }
 
+export interface AttachProfileOptions {
+	name: string;
+	file: string;
+	conversationId: string;
+	cwd: string;
+	profileName: string;
+	profilePath: string;
+	wasInheritedPrefix: boolean;
+}
+
 export interface SessionFactory {
 	create(options: CreateWorkerOptions): Promise<WorkerSession>;
+	/** Appends a writable external profile `omp-autobio:config` binding + cold prefix fence directly to a stopped/flushed member transcript. */
+	attachProfile?(options: AttachProfileOptions): Promise<void>;
 	setPrintWake(active: boolean): void;
 	observeCoordinatorUsage?(onUsage: (bill: RequestBill, kind?: UsageKind) => void): void;
 	dispose(deadlineAt: number): Promise<void>;
@@ -352,6 +368,10 @@ export interface CoordinatorPort {
 	autobioAvailable(): boolean;
 	/** Whether omp-autobio is currently active in the main (coordinator) session. */
 	autobioActive?(): boolean;
+	/** Canonical path of the coordinator's own active `omp-autobio` profile, if any. */
+	autobioProfilePath?(): string | undefined;
+	/** Resolves and validates an external `omp-autobio` profile path (regular file + valid frontmatter). */
+	validateAutobioProfile?(spec: string, cwd: string): { name: string; path: string } | { error: string };
 	autobioTransportError(model: ModelInfo | undefined): string | undefined;
 	setModel(model: ModelInfo): Promise<boolean>;
 	setThinkingLevel(effort: string): void;

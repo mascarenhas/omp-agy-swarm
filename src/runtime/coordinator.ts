@@ -16,6 +16,8 @@ export class CoordinatorBinding implements CoordinatorPort {
 	readonly #autobio: {
 		available: (sid: string) => boolean;
 		active: (sid: string) => boolean;
+		profilePath: (sid: string) => string | undefined;
+		validateProfile: (spec: string, cwd: string) => { name: string; path: string } | { error: string };
 		transportError: (model: ModelInfo | undefined) => string | undefined;
 	};
 
@@ -26,10 +28,14 @@ export class CoordinatorBinding implements CoordinatorPort {
 		autobio: {
 			available: (sid: string) => boolean;
 			active?: (sid: string) => boolean;
+			profilePath?: (sid: string) => string | undefined;
+			validateProfile?: (spec: string, cwd: string) => { name: string; path: string } | { error: string };
 			transportError: (model: ModelInfo | undefined) => string | undefined;
 		} = {
 			available: () => false,
 			active: () => false,
+			profilePath: () => undefined,
+			validateProfile: () => ({ error: "profile validation is unavailable" }),
 			transportError: () => undefined,
 		},
 	) {
@@ -39,6 +45,8 @@ export class CoordinatorBinding implements CoordinatorPort {
 		this.#autobio = {
 			available: autobio.available,
 			active: autobio.active ?? (() => false),
+			profilePath: autobio.profilePath ?? (() => undefined),
+			validateProfile: autobio.validateProfile ?? (() => ({ error: "profile validation is unavailable" })),
 			transportError: autobio.transportError,
 		};
 	}
@@ -128,6 +136,14 @@ export class CoordinatorBinding implements CoordinatorPort {
 
 	autobioActive(): boolean {
 		return this.#autobio.active(this.sessionId);
+	}
+
+	autobioProfilePath(): string | undefined {
+		return this.#autobio.profilePath(this.sessionId);
+	}
+
+	validateAutobioProfile(spec: string, cwd: string): { name: string; path: string } | { error: string } {
+		return this.#autobio.validateProfile(spec, cwd);
 	}
 
 	autobioTransportError(model: ModelInfo | undefined): string | undefined {

@@ -72,7 +72,10 @@ export interface RosterMember {
 	gen?: number;
 	autobio?: boolean;
 	inherited_prefix?: boolean;
+	profile_name?: string;
+	profile_path?: string;
 	fork_pin_entry_id?: string;
+	merge_from_entry_id?: string;
 	session_file: string | null;
 	killed: boolean;
 	killed_at?: string | null;

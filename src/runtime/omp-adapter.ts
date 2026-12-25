@@ -3,6 +3,7 @@
 // imports (H1). Restricted workers register in the host's process-global registry with CAS.
 
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -48,6 +49,7 @@ import type { CoordinatorBinding } from "./coordinator.ts";
 import { modelKey, WorkerAutobioError, WorkerStartupUnstopped } from "./ports.ts";
 import { leasePrintWake } from "./print-wake.ts";
 import type {
+	AttachProfileOptions,
 	CreateWorkerOptions,
 	CustomWakeMessage,
 	ImageAttachment,
@@ -226,6 +228,53 @@ export function autobioActive(sid: string): boolean {
 	if (main.systemPrompt.some(b => b.includes(AUTOBIO_HEAD_MARKER))) return true;
 	const cfg = effectiveAutobioConfig(main.sessionManager.getBranch() as readonly { type?: string; customType?: string; data?: unknown }[]);
 	return cfg?.enabled === true;
+}
+
+/** Canonical path of the main session's currently bound `omp-autobio` profile, if any. */
+export function autobioProfilePath(sid: string): string | undefined {
+	if (!findAutobioExtension(sid)) return undefined;
+	const main = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
+	if (!(main instanceof AgentSession) || main.sessionManager.getSessionId() !== sid) return undefined;
+	const cfg = effectiveAutobioConfig(main.sessionManager.getBranch() as readonly { type?: string; customType?: string; data?: unknown }[]);
+	const rawPath =
+		cfg?.agentProfile === null
+			? undefined
+			: cfg?.agentProfile?.path ?? extractProfileFromSystemPrompt(main.systemPrompt)?.path;
+	if (!rawPath) return undefined;
+	try {
+		return realpathSync(rawPath);
+	} catch {
+		return resolve(rawPath);
+	}
+}
+
+/**
+ * Resolves a user-supplied external profile path (expanding `~`), rejects symlinks and non-regular
+ * files, canonicalizes via `realpathSync`, and validates YAML frontmatter + non-empty body.
+ */
+export function resolveExternalAutobioProfile(
+	spec: string,
+	cwd: string,
+): { name: string; path: string } | { error: string } {
+	const trimmed = spec.trim();
+	if (!trimmed) return { error: "profile path is required" };
+	const expanded = trimmed === "~" || trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(1)) : trimmed;
+	const candidate = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
+	let canonical: string;
+	try {
+		const st = lstatSync(candidate);
+		if (st.isSymbolicLink()) return { error: `autobio profile must be a regular file, not a symlink: ${candidate}` };
+		if (!st.isFile()) return { error: `autobio profile is not a regular file: ${candidate}` };
+		canonical = realpathSync(candidate);
+	} catch (err) {
+		return { error: `autobio profile unavailable (${candidate}): ${err instanceof Error ? err.message : String(err)}` };
+	}
+	try {
+		const parsed = validateAutobioProfileFile(canonical);
+		return { name: parsed.name, path: canonical };
+	} catch (err) {
+		return { error: err instanceof Error ? err.message : String(err) };
+	}
 }
 
 /** Extracts `{ name, path }` from an active Autobio Core Identity Profile Head block when no session-local config entry exists. */
@@ -1025,6 +1074,7 @@ export function validateRevivedAutobioBinding(
 		profileName: string;
 		profilePath: string;
 		inheritedPrefix?: boolean;
+		externalProfile?: boolean;
 		inheritedProfile?: { name: string; path: string } | null;
 		forkPinEntryId?: string;
 		expectedPinEntryId?: string;
@@ -1116,6 +1166,9 @@ export function validateRevivedAutobioBinding(
 	}
 	if (cfg.overrides?.headConversationTokens !== 0) {
 		throw new WorkerAutobioError(`worker "${expected.workerName}" transcript omp-autobio:config does not preserve overrides.headConversationTokens === 0`);
+	}
+	if (expected.externalProfile && cfg.overrides?.profileReadOnly === true) {
+		throw new WorkerAutobioError(`worker "${expected.workerName}" transcript omp-autobio:config has profileReadOnly === true for an owned persistent profile`);
 	}
 	const profile = cfg.agentProfile;
 	if (!profile || !profile.path.trim() || profile.name !== expected.profileName) {
@@ -1255,6 +1308,7 @@ interface HostWorkerExtra {
 	onOwnedUsage?: (bill: RequestBill, kind?: UsageKind) => void;
 	checkSwarmSpend?: () => SpendRefusal | undefined;
 	forkPinEntryId?: string;
+	mergeFromEntryId?: string;
 	inheritedPrefix?: boolean;
 	exactWire?: ExactWireGuardHandle;
 }
@@ -1601,6 +1655,7 @@ class HostWorkerSession implements WorkerSession {
 	readonly #checkSwarmSpend?: () => SpendRefusal | undefined;
 	readonly #exactWire?: ExactWireGuardHandle;
 	readonly forkPinEntryId?: string;
+	readonly mergeFromEntryId?: string;
 	readonly inheritedPrefix?: boolean;
 
 	constructor(session: AgentSession, binding: CoordinatorBinding, host: WorkerRegistration, extra: HostWorkerExtra) {
@@ -1612,6 +1667,7 @@ class HostWorkerSession implements WorkerSession {
 		this.#checkSwarmSpend = extra.checkSwarmSpend;
 		this.#exactWire = extra.exactWire;
 		this.forkPinEntryId = extra.forkPinEntryId;
+		this.mergeFromEntryId = extra.mergeFromEntryId;
 		this.inheritedPrefix = extra.inheritedPrefix;
 	}
 	get agentId(): string {
@@ -2401,6 +2457,69 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			}
 			return factoryDisposal;
 		},
+		async attachProfile(o: AttachProfileOptions): Promise<void> {
+			const coordinatorId = binding.sessionId;
+			const autobioHost = findAutobioExtension(coordinatorId, events);
+			if (!autobioHost) throw new WorkerAutobioError("omp-autobio is not loaded in this omp session");
+			const parsed = validateAutobioProfileFile(o.profilePath);
+			if (parsed.name !== o.profileName) {
+				throw new WorkerAutobioError(
+					`autobio profile "${o.profilePath}" declares name "${parsed.name}", expected "${o.profileName}"`,
+				);
+			}
+			const sessionManager = await SessionManager.open(o.file, undefined, undefined, {
+				throwIfMissing: true,
+				initialCwd: o.cwd,
+				suppressBreadcrumb: true,
+			});
+			try {
+				if (sessionManager.getSessionId() !== o.conversationId) {
+					throw new WorkerAutobioError(
+						`the transcript's conversation ${sessionManager.getSessionId()} does not match ${o.conversationId}`,
+					);
+				}
+				if (!sameRealPath(sessionManager.getCwd(), o.cwd)) {
+					throw new WorkerAutobioError(
+						`the transcript's cwd ${sessionManager.getCwd()} does not match the workspace ${o.cwd}`,
+					);
+				}
+				const existingCfg = effectiveAutobioConfig(
+					sessionManager.getBranch() as readonly { type?: string; customType?: string; data?: unknown }[],
+				);
+				const nextOverrides: Record<string, unknown> = { ...(existingCfg?.overrides ?? {}) };
+				delete nextOverrides.personaName;
+				if (!autobioHost.supportsPauseNudge) delete nextOverrides.pauseNudgeMode;
+				sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
+					version: 1,
+					enabled: true,
+					agentProfile: { name: o.profileName, path: o.profilePath },
+					overrides: {
+						...nextOverrides,
+						enableInSubagents: true,
+						profileReadOnly: false,
+						headConversationTokens: 0,
+						...(autobioHost.supportsPauseNudge ? { pauseNudgeMode: "nudge-only" } : {}),
+					},
+				});
+				appendColdPrefixFence(sessionManager);
+				if (o.wasInheritedPrefix) {
+					const headerKey = sessionManager.getHeader()?.providerPromptCacheKey;
+					if (headerKey) {
+						await sessionManager.dropProviderPromptCacheKey(headerKey).catch(() => {});
+					}
+				}
+				await sessionManager.flush();
+				const flushedId = sessionManager.getSessionId();
+				const flushedFile = sessionManager.getSessionFile();
+				if (flushedId !== o.conversationId || !flushedFile || !sameRealPath(flushedFile, o.file)) {
+					throw new WorkerAutobioError(
+						`transcript flush moved session ownership (expected ${o.conversationId} at ${o.file}, got ${flushedId} at ${flushedFile ?? "none"})`,
+					);
+				}
+			} finally {
+				await sessionManager.close().catch(() => {});
+			}
+		},
 		async create(o: CreateWorkerOptions): Promise<WorkerSession> {
 			o.signal.throwIfAborted();
 			const coordinatorId = binding.sessionId;
@@ -2597,6 +2716,19 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 			let inheritedPlan: InheritedPrefixPlan | undefined;
 			let revivedSnapshot: ForkPrefixSnapshot | undefined;
 			let forkPinEntryId: string | undefined;
+			let mergeFromEntryId: string | undefined;
+			let rawBranchForAutobio:
+				| readonly {
+						id?: string;
+						type?: string;
+						customType?: string;
+						details?: unknown;
+						data?: unknown;
+						model?: string;
+						role?: string;
+						message?: { role?: string; provider?: string; model?: string };
+				  }[]
+				| undefined;
 			if (o.autobio) {
 				const transportErr = autobioTransportError(model ?? o.model);
 				if (transportErr) {
@@ -2613,6 +2745,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					role?: string;
 					message?: { role?: string; provider?: string; model?: string };
 				}[];
+				rawBranchForAutobio = rawBranch;
 				if (o.mode.kind === "revive" && o.autobio.inheritedPrefix) {
 					if (!o.autobio.forkSnapshotPath) {
 						await sessionManager.close().catch(() => {});
@@ -2691,6 +2824,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 							profileName: o.autobio.profileName,
 							profilePath: o.autobio.profilePath,
 							inheritedPrefix: false,
+							externalProfile: o.autobio.externalProfile === true,
 						});
 					} catch (err) {
 						await sessionManager.close().catch(() => {});
@@ -2831,7 +2965,12 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 					}
 				} else {
 					try {
-						validateAutobioProfileFile(o.autobio.profilePath);
+						const parsed = validateAutobioProfileFile(o.autobio.profilePath);
+						if (o.autobio.externalProfile && parsed.name !== o.autobio.profileName) {
+							throw new WorkerAutobioError(
+								`autobio profile "${o.autobio.profilePath}" declares name "${parsed.name}", expected "${o.autobio.profileName}"`,
+							);
+						}
 					} catch (err) {
 						await sessionManager.close().catch(() => {});
 						throw err;
@@ -3145,20 +3284,47 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 								appendColdPrefixFence(sessionManager);
 								coldFenceAppended = true;
 							}
-						} else {
-							// Seed AFTER createAgentSession so new sessions keep native model_change and
-							// thinking_level_change journaling, and BEFORE initializeExtensions emits
-							// session_start so omp-autobio reads the binding on startup.
-							sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
+						} else if (o.mode.kind === "fork" && o.autobio.externalProfile) {
+							// Continuing a persistent agent into a new swarm: keep all prior memories and
+							// archiveChain, unlock profile self-editing, omit `autobio-pin`, and record the
+							// metadata-only config entry ID as the default `merge` boundary for this swarm.
+							const parentCfg = rawBranchForAutobio ? effectiveAutobioConfig(rawBranchForAutobio) : undefined;
+							const nextOverrides: Record<string, unknown> = { ...(parentCfg?.overrides ?? {}) };
+							delete nextOverrides.personaName;
+							if (!autobioHost?.supportsPauseNudge) delete nextOverrides.pauseNudgeMode;
+							mergeFromEntryId = sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
 								version: 1,
 								enabled: true,
 								agentProfile: { name: o.autobio.profileName, path: o.autobio.profilePath },
 								overrides: {
+									...nextOverrides,
 									enableInSubagents: true,
+									profileReadOnly: false,
 									headConversationTokens: 0,
-									personaName: o.name,
 									...pauseOverride,
 								},
+							});
+							appendColdPrefixFence(sessionManager);
+							coldFenceAppended = true;
+						} else {
+							// Seed AFTER createAgentSession so new sessions keep native model_change and
+							// thinking_level_change journaling, and BEFORE initializeExtensions emits
+							// session_start so omp-autobio reads the binding on startup.
+							const overrides: Record<string, unknown> = {
+								enableInSubagents: true,
+								headConversationTokens: 0,
+								...pauseOverride,
+							};
+							if (o.autobio.externalProfile) {
+								overrides.profileReadOnly = false;
+							} else {
+								overrides.personaName = o.name;
+							}
+							sessionManager.appendCustomEntry(AUTOBIO_CONFIG_ENTRY_TYPE, {
+								version: 1,
+								enabled: true,
+								agentProfile: { name: o.autobio.profileName, path: o.autobio.profilePath },
+								overrides,
 							});
 							if (o.mode.kind === "fork") {
 								// Forking a non-autobio parent: retain raw history, fence prefix at fork point,
@@ -3269,6 +3435,7 @@ export function createSessionFactory(binding: CoordinatorBinding, events: Worker
 						onOwnedUsage: o.onOwnedUsage,
 						checkSwarmSpend: o.checkSwarmSpend,
 						forkPinEntryId,
+						mergeFromEntryId,
 						inheritedPrefix: o.autobio?.inheritedPrefix,
 						exactWire: exactWireGuard,
 					});
