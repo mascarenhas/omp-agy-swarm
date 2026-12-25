@@ -131,8 +131,16 @@ export interface MemberRecord {
 	autobio?: boolean;
 	/** True when an autobio fork inherited its parent's Foundation Head, profile, and wire prefix. */
 	inherited_prefix?: boolean;
+	/** Validated frontmatter name of an external persistent `omp-autobio` profile (`WHOAMI.md`). */
+	profile_name?: string;
+	/** Canonical path to an external persistent `omp-autobio` profile (`WHOAMI.md`). */
+	profile_path?: string;
+	/** True when an in-place profile attach replaced an internal brief profile, so the brief is carried in the worker contract. */
+	brief_in_contract?: boolean;
 	/** Entry ID of the worker's pinned fork identity marker (`autobio-pin`), used by `merge`. */
 	fork_pin_entry_id?: string;
+	/** Metadata-only `omp-autobio:config` entry ID marking where a continued persistent thread joined this swarm, used by `merge`. */
+	merge_from_entry_id?: string;
 	channels: StoredSet;
 	session_file: string | null;
 	workspace: WorkspaceRecord;

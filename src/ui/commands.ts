@@ -148,16 +148,68 @@ export function registerCommands(pi: ExtensionAPI, host: UiHost): CommandsHandle
 	};
 
 	pi.registerCommand("swarm", {
-		description: "Open the read-only swarm dashboard (overview | board | members | transcript [name])",
-		getArgumentCompletions: prefix =>
-			Object.keys(VIEWS)
+		description: "Swarm dashboard (overview | board | members | transcript [name]) or attach a profile (profile <member> <path>)",
+		getArgumentCompletions: prefix => {
+			if (prefix.includes(" ")) return null;
+			return [...Object.keys(VIEWS), "profile"]
 				.filter(v => v.startsWith(prefix))
-				.map(v => ({ value: v, label: v })),
+				.map(v => ({ value: v, label: v }));
+		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			if (ctx.agent.kind !== "main") return;
 			const b = host.bind(ctx);
 			const rt = host.runtime(b.sessionId);
-			const [viewArg, name] = args.trim().split(/\s+/).filter(Boolean);
+			const trimmed = args.trim();
+			const firstSpace = trimmed.search(/\s/);
+			const viewArg = firstSpace < 0 ? trimmed : trimmed.slice(0, firstSpace);
+			const rest = firstSpace < 0 ? "" : trimmed.slice(firstSpace).trim();
+			if (viewArg === "profile") {
+				if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
+				if (!rt) {
+					ctx.ui.notify(host.refusal(b.sessionId) ?? "No swarm in this session yet.", "warning");
+					return;
+				}
+				rt.rebind(b);
+				const nextSpace = rest.search(/\s/);
+				const memberName = nextSpace < 0 ? rest : rest.slice(0, nextSpace);
+				let rawPath = nextSpace < 0 ? "" : rest.slice(nextSpace).trim();
+				if (
+					rawPath.length >= 2 &&
+					((rawPath.startsWith('"') && rawPath.endsWith('"')) || (rawPath.startsWith("'") && rawPath.endsWith("'")))
+				) {
+					rawPath = rawPath.slice(1, -1).trim();
+				}
+				if (!memberName || !rawPath) {
+					ctx.ui.notify("usage: /swarm profile <member> <path>", "warning");
+					return;
+				}
+				const target = rt.members.get(memberName);
+				if (!target || target.role === "coordinator") {
+					ctx.ui.notify(
+						target?.role === "coordinator"
+							? "Use /autobio attach <path> to bind the coordinator's own profile."
+							: `No member named "${memberName}".`,
+						"warning",
+					);
+					return;
+				}
+				const out = await rt.attachProfile(target, rawPath, ctx.cwd);
+				if ("error" in out) {
+					ctx.ui.notify(`Could not attach profile to ${memberName}: ${out.error}`, "error");
+					return;
+				}
+				const suffix = out.unchanged
+					? "already bound (unchanged)"
+					: out.reloaded
+						? "session reloaded; joins Foundation Head on next turn"
+						: "saved; joins Foundation Head when revived";
+				ctx.ui.notify(
+					`Profile "${out.profileName}" (${out.profilePath}) → ${out.member}: ${suffix}.${out.note ? ` ${out.note}.` : ""}`,
+					"info",
+				);
+				return;
+			}
+			const name = rest.split(/\s+/).filter(Boolean)[0];
 			const view = (viewArg && VIEWS[viewArg]) || "overview";
 			if (ctx.mode !== "tui") {
 				if (ctx.mode === "rpc") ctx.ui.notify(rt ? summary(modelOf(rt)) : host.refusal(b.sessionId) ?? "No swarm in this session yet.", "info");

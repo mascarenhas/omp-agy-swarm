@@ -54,6 +54,11 @@ describe.each([["worker", "worker"], ["lead", "worker"], ["lead", "reviewer"], [
 			expect(permitted(op, C)).toBeNull();
 			expect(permitted(op, W)).not.toBeNull();
 		}
+		expect(permitted("profile", C, other)).toBeNull();
+		expect(permitted("profile", C, coordT)).not.toBeNull();
+		expect(permitted("profile", W, self)).not.toBeNull();
+		expect(permitted("profile", W, own)).not.toBeNull();
+		expect(permitted("profile", M, other)).not.toBeNull();
 		expect(permitted("channel_subscribe", C, other)).toBeNull();
 		expect(permitted("channel_subscribe", W, self)).toBeNull();
 		expect(permitted("channel_subscribe", W, own)).toBeNull();

@@ -2,7 +2,8 @@
 // creation & rollback, minimal turn-1 firstMessage, turn-end standby, and restart/revive behavior.
 
 import { afterEach, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -35,6 +36,7 @@ import {
 	observeAuxiliaryUsage,
 	readForkSnapshot,
 	resolveColdStandbyForHistory,
+	resolveExternalAutobioProfile,
 	resolveModelForToolCheck,
 	revivalNeedsColdPrefixFence,
 	supportsAutobioForkFeatures,
@@ -50,6 +52,7 @@ import { type ModelInfo, WorkerAutobioError, WorkerStartupUnstopped } from "../.
 import { isTerminalWorkerReport } from "../../src/runtime/settle.ts";
 import { workspaceScope } from "../../src/runtime/workspace.ts";
 import { swarmApproval } from "../../src/tools/main-tools.ts";
+import { registerCommands } from "../../src/ui/commands.ts";
 import { fastTimers, Harness, until } from "../helpers/harness.ts";
 const AGY: ModelInfo = { provider: "antigravity-cli", id: "gemini-4-neon", api: "antigravity-acp", reasoning: true };
 
@@ -82,16 +85,18 @@ test("status reports autobio_available before and after swarm creation; add refu
 	expect(after.details.autobio_available).toBe(true);
 });
 
-test("autobio is refused for narrator/monitor and unsupported transports, while autobio:false stays allowed", async () => {
+test("autobio is allowed for narrator/monitor, while unsupported transports and disallowed system-role options remain refused", async () => {
 	harness(true);
 	for (const role of ["narrator", "monitor"] as const) {
-		const denied = await h.swarm({ action: "add", role, autobio: true });
-		expect(denied.isError).toBe(true);
-		expect(String(denied.details.error)).toContain("autobio");
+		const okRole = await h.swarm({ action: "add", role, autobio: true });
+		expect(okRole.isError).toBeUndefined();
+		expect(okRole.details.added).toMatchObject([{ name: role, role, autobio: true }]);
+		expect(h.session(role).opts.autobio?.profilePath).toBe(join(h.dir, "profiles", `${role}.md`));
 	}
-	// False-padded autobio does not break role workers.
-	const okMon = await h.swarm({ action: "add", role: "monitor", autobio: false });
-	expect(okMon.isError).toBeUndefined();
+	// Same-generation fork on a system role is still refused (only archived forks are allowed).
+	const badFork = await h.swarm({ action: "add", role: "monitor", fork: "coordinator" });
+	expect(badFork.isError).toBe(true);
+	expect(String(badFork.details.error)).toContain("archived generation");
 
 	const badTransport = await h.swarm({
 		action: "add",
@@ -103,6 +108,15 @@ test("autobio is refused for narrator/monitor and unsupported transports, while 
 	expect(badTransport.isError).toBe(true);
 	expect(String(badTransport.details.error)).toContain("server-side transport");
 	expect(h.rt.members.has("agyw")).toBe(false);
+
+	const badMonTransport = await h.swarm({
+		action: "add",
+		role: "monitor",
+		model: "antigravity-cli/gemini-4-neon",
+		autobio: true,
+	});
+	expect(badMonTransport.isError).toBe(true);
+	expect(String(badMonTransport.details.error)).toMatch(/already live|server-side transport/);
 });
 
 test("autobio worker writes brief to <swarm_dir>/profiles/<name>.md, refers to it in turn 1, and wakes for turn 2", async () => {
@@ -2432,6 +2446,918 @@ test("v0.4.6 Round 2: non-exact revival isolation, SentToolDefinitions standby p
 
 		await factory.dispose(Date.now() + 5000);
 		await parentSm.close();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+function writeExternalProfile(dir: string, filename: string, name: string, body = "Enduring identity body."): string {
+	const file = join(dir, filename);
+	writeFileSync(file, `---\nname: ${name}\ndescription: "Persistent profile for ${name}"\n---\n\n${body}\n`, { mode: 0o600 });
+	return realpathSync(file);
+}
+
+test("v0.8.0: add{profile} binds writable external WHOAMI.md on task and system roles, enforces single-writer and safety guards, and never deletes external files", async () => {
+	harness(true);
+	const profileDir = mkdtempSync(join(tmpdir(), "omp-swarm-ext-profiles-"));
+	try {
+		const asterProfile = writeExternalProfile(profileDir, "aster.md", "aster", "I am Aster.");
+		const watchdogProfile = writeExternalProfile(profileDir, "watchdog.md", "watchdog", "I am The Watchdog.");
+		const narratorProfile = writeExternalProfile(profileDir, "chronicler.md", "chronicler", "I am Chronicler.");
+		const coordProfile = writeExternalProfile(profileDir, "cassini.md", "cassini", "I am Cassini.");
+		const symProfile = join(profileDir, "sym.md");
+		symlinkSync(asterProfile, symProfile);
+		h.binding.autobioProfile = coordProfile;
+
+		// Validation refusals before creating any member.
+		expect((await h.swarm({ action: "add", name: "a", brief: "b", profile: asterProfile, autobio: false })).details.error).toContain("profile requires autobio");
+		expect((await h.swarm({ action: "add", name: "a", brief: "b", profile: asterProfile, n: 2 })).details.error).toContain("cannot be combined with n or tasks");
+		expect((await h.swarm({ action: "add", name: "a", brief: "b", profile: asterProfile, tasks: ["t1"] })).details.error).toContain("cannot be combined with n or tasks");
+		expect((await h.swarm({ action: "add", name: "a", brief: "b", profile: symProfile })).details.error).toContain("not a symlink");
+		expect((await h.swarm({ action: "add", name: "a", brief: "b", profile: coordProfile })).details.error).toContain("coordinator's own profile");
+		expect((await h.swarm({ action: "add", name: "a", brief: "b", profile: "keep" })).details.error).toContain('profile:"keep"');
+
+		// Fresh worker with external profile: implies autobio, regular Turn-1 brief, no swarm-dir profile file.
+		const inputs: string[] = [];
+		h.factory.brains.set("aster", async t => {
+			inputs.push(t.input);
+			await t.call("post_message", { text: "@coordinator [done] READY" });
+		});
+		const addAster = await h.swarm({ action: "add", name: "aster", brief: "Review parser invariants.", profile: asterProfile });
+		expect(addAster.isError).toBeUndefined();
+		expect(addAster.details.added).toMatchObject([{ name: "aster", autobio: true, profile: asterProfile, profile_name: "aster" }]);
+		await until(() => h.member("aster").stats.posts === 1 && h.member("aster").phase === "idle", 2000, "aster idle");
+
+		expect(existsSync(join(h.dir, "profiles", "aster.md"))).toBe(false);
+		expect(h.session("aster").opts.autobio).toEqual({
+			profileName: "aster",
+			profilePath: asterProfile,
+			externalProfile: true,
+		});
+		expect(inputs[0]).toContain("Brief from coordinator (board #1):\n\nReview parser invariants.");
+		expect(h.session("aster").opts.appendSystemPrompt).toContain("writable via `autobio_profile`");
+
+		// System roles (monitor + narrator) both accept external profiles.
+		const addMon = await h.swarm({ action: "add", role: "monitor", profile: watchdogProfile });
+		expect(addMon.isError).toBeUndefined();
+		expect(addMon.details.added).toMatchObject([{ name: "monitor", role: "monitor", autobio: true, profile: watchdogProfile, profile_name: "watchdog" }]);
+		const addNar = await h.swarm({ action: "add", role: "narrator", profile: narratorProfile });
+		expect(addNar.isError).toBeUndefined();
+		expect(addNar.details.added).toMatchObject([{ name: "narrator", role: "narrator", autobio: true, profile: narratorProfile, profile_name: "chronicler" }]);
+
+		// Single active writer per profile file; non-coordinator cannot pass profile; internal profiles/ rejected.
+		const dup = await h.swarm({ action: "add", name: "aster-2", brief: "dup", profile: asterProfile });
+		expect(dup.isError).toBe(true);
+		expect(String(dup.details.error)).toContain("already bound to aster");
+		const workerTried = await h.session("aster").tools.get("swarm")!.execute(
+			"tc-worker-prof",
+			{ action: "add", name: "sub", brief: "sub", profile: asterProfile },
+			undefined,
+			undefined,
+			{ sessionManager: { getSessionId: () => h.member("aster").conversationId, getBranch: () => [] } },
+		);
+		expect(workerTried.isError).toBe(true);
+		expect(String(workerTried.details.error)).toContain("only the coordinator");
+
+		// Startup failure on an external profile MUST NOT delete the user's WHOAMI.md!
+		const rheaProfile = writeExternalProfile(profileDir, "rhea.md", "rhea", "I am Rhea.");
+		h.factory.failCreate.set("rhea", new Error("boom during create"));
+		const failedAdd = await h.swarm({ action: "add", name: "rhea", brief: "check", profile: rheaProfile });
+		expect(failedAdd.details.errors).toMatchObject([{ name: "rhea", error: "boom during create" }]);
+		expect(existsSync(rheaProfile)).toBe(true);
+		expect(readFileSync(rheaProfile, "utf8")).toContain("I am Rhea.");
+
+		// Killing aster preserves aster's external WHOAMI.md and frees it for a replacement member.
+		await h.swarm({ action: "kill", name: "aster" });
+		expect(existsSync(asterProfile)).toBe(true);
+		const addReplacement = await h.swarm({ action: "add", name: "aster-next", brief: "resume", profile: asterProfile });
+		expect(addReplacement.isError).toBeUndefined();
+		expect(addReplacement.details.added).toMatchObject([{ name: "aster-next", profile: asterProfile, profile_name: "aster" }]);
+	} finally {
+		rmSync(profileDir, { recursive: true, force: true });
+	}
+});
+
+test("v0.8.0: in-place swarm{action:'profile'} and /swarm profile work on live idle, forked, stopped, and sleeping monitor members", async () => {
+	harness(true);
+	h.binding.autobioIsActive = true;
+	const profileDir = mkdtempSync(join(tmpdir(), "omp-swarm-inplace-profiles-"));
+	try {
+		const asterProfile = writeExternalProfile(profileDir, "aster.md", "aster", "I am Aster.");
+		const rheaProfile = writeExternalProfile(profileDir, "rhea.md", "rhea", "I am Rhea.");
+		const watchdogProfile = writeExternalProfile(profileDir, "watchdog.md", "watchdog", "I am The Watchdog.");
+
+		// Approval gate classifies `profile` as exec.
+		const approve = swarmApproval(() => h.binding.cwd);
+		expect(approve({ action: "profile", name: "w", profile: asterProfile })).toMatchObject({ tier: "exec" });
+
+		// Start a plain worker, an inherited-prefix forked worker, and a plain monitor.
+		await h.swarm({ action: "add", name: "plain-w", brief: "plain work" });
+		h.binding.file = join(profileDir, "coord.jsonl");
+		writeFileSync(h.binding.file, `${JSON.stringify({ type: "session", version: 3, id: h.binding.sessionId, cwd: h.binding.cwd })}\n`);
+		await h.swarm({ action: "add", name: "forked-w", fork: "coordinator", autobio: true, brief: "forked work" });
+		await h.swarm({ action: "add", role: "monitor", brief: "watch" });
+		await until(
+			() =>
+				h.member("plain-w").phase === "idle" &&
+				h.member("forked-w").phase === "idle" &&
+				h.member("monitor").phase === "idle",
+			2000,
+			"members idle",
+		);
+		const plainConvId = h.member("plain-w").conversationId;
+		const forkedConvId = h.member("forked-w").conversationId;
+		const monConvId = h.member("monitor").conversationId;
+
+		// Seed a fake fork snapshot file for forked-w so we verify cleanup on in-place attach.
+		mkdirSync(join(h.dir, "forks"), { recursive: true });
+		const forkSnap = join(h.dir, "forks", "forked-w.json");
+		writeFileSync(forkSnap, "{}");
+		expect(h.member("forked-w").inheritedPrefix).toBe(true);
+
+		// 1. Live idle non-autobio worker -> reloads in place on the exact same conversationId, stays idle (no unsolicited wake).
+		const plainBefore = h.session("plain-w");
+		const resPlain = await h.swarm({ action: "profile", name: "plain-w", profile: asterProfile });
+		expect(resPlain.isError).toBeUndefined();
+		expect(resPlain.details).toMatchObject({ member: "plain-w", profile_name: "aster", profile: asterProfile, reloaded: true });
+		expect(plainBefore.disposed).toBe(true);
+		expect(h.member("plain-w").conversationId).toBe(plainConvId);
+		expect(h.member("plain-w").phase).toBe("idle");
+		expect(h.member("plain-w").autobio).toBe(true);
+		expect(h.member("plain-w").profilePath).toBe(asterProfile);
+		expect(h.session("plain-w").inputs.length).toBe(0); // no unsolicited LLM turn!
+
+		// Idempotent re-attach returns unchanged: true without reloading.
+		const plainReloaded = h.session("plain-w");
+		const resIdem = await h.swarm({ action: "profile", name: "plain-w", profile: asterProfile });
+		expect(resIdem.isError).toBeUndefined();
+		expect(resIdem.details).toMatchObject({ member: "plain-w", unchanged: true, reloaded: false });
+		expect(h.session("plain-w")).toBe(plainReloaded);
+
+		// 2. Live idle forked worker -> clears inheritedPrefix, removes stale fork snapshot, passes wasInheritedPrefix: true.
+		const resForked = await h.swarm({ action: "profile", name: "forked-w", profile: rheaProfile });
+		expect(resForked.isError).toBeUndefined();
+		expect(resForked.details).toMatchObject({ member: "forked-w", profile_name: "rhea", profile: rheaProfile, reloaded: true });
+		expect(h.member("forked-w").conversationId).toBe(forkedConvId);
+		expect(h.member("forked-w").inheritedPrefix).toBe(false);
+		expect(existsSync(forkSnap)).toBe(false);
+		expect(h.factory.attachedProfiles.find(a => a.name === "forked-w")?.wasInheritedPrefix).toBe(true);
+
+		// 3. Task worker with active background work is refused, whereas monitor with active sleep timer cancels timer & reloads.
+		h.session("plain-w").wakeSources = { jobs: ["build-1"], agents: [], queued: false };
+		const refusedBg = await h.swarm({ action: "profile", name: "plain-w", profile: watchdogProfile });
+		expect(refusedBg.isError).toBe(true);
+		expect(String(refusedBg.details.error)).toContain("background work");
+		h.session("plain-w").wakeSources = undefined;
+
+		const monBefore = h.session("monitor");
+		monBefore.wakeSources = { jobs: ["sleep-180"], agents: [], queued: false };
+		const resMon = await h.swarm({ action: "profile", name: "monitor", profile: watchdogProfile });
+		expect(resMon.isError).toBeUndefined();
+		expect(resMon.details).toMatchObject({ member: "monitor", profile_name: "watchdog", profile: watchdogProfile, reloaded: true });
+		expect(monBefore.teardown).toContain("cancelJobs");
+		expect(h.member("monitor").conversationId).toBe(monConvId);
+		await until(() => h.session("monitor").inputs.length === 1 && h.member("monitor").phase === "idle", 2000, "monitor woken to re-arm");
+		expect(h.session("monitor").inputs[0]).toContain("previous monitor timer was cleared");
+
+		// 4. Stopped member attaches without reviving (reloaded: false), then revives with externalProfile: true.
+		await h.session("plain-w").hostRelease(false);
+		await until(() => h.member("plain-w").phase === "stopped" && !h.member("plain-w").drain?.pending, 2000, "plain-w drained");
+		const asterV2 = writeExternalProfile(profileDir, "aster-v2.md", "aster-v2", "I am Aster v2.");
+		const resStopped = await h.swarm({ action: "profile", name: "plain-w", profile: asterV2 });
+		expect(resStopped.isError).toBeUndefined();
+		expect(resStopped.details).toMatchObject({ member: "plain-w", profile_name: "aster-v2", profile: asterV2, reloaded: false });
+		expect(h.member("plain-w").phase).toBe("stopped");
+		const rev = await h.swarm({ action: "revive", name: "plain-w" });
+		expect(rev.isError).toBeUndefined();
+		await until(() => h.member("plain-w").phase === "idle", 2000, "plain-w revived");
+		expect(h.session("plain-w").opts.autobio).toEqual({ profileName: "aster-v2", profilePath: asterV2, externalProfile: true });
+
+		// 5. Operator slash command `/swarm profile <member> "<path>"` works in TUI/RPC mode.
+		const notices: { text: string; level: string }[] = [];
+		let swarmHandler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+		const fakePi = {
+			registerMessageRenderer: () => {},
+			registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
+				if (name === "swarm") swarmHandler = def.handler;
+			},
+			sendMessage: () => {},
+		};
+		registerCommands(fakePi as never, {
+			runtime: () => h.rt,
+			refusal: () => undefined,
+			bind: () => h.binding as never,
+			env: h.deps.env,
+			packageDir: h.deps.packageDir,
+		});
+		expect(swarmHandler).toBeDefined();
+		const cmdCtx = {
+			agent: { kind: "main" },
+			mode: "tui",
+			cwd: profileDir,
+			ui: { notify: (text: string, level: string) => notices.push({ text, level }) },
+		};
+		await swarmHandler!(`profile plain-w "${asterProfile}"`, cmdCtx);
+		expect(notices.at(-1)).toMatchObject({ level: "info" });
+		expect(notices.at(-1)?.text).toContain('Profile "aster"');
+		expect(h.member("plain-w").profilePath).toBe(asterProfile);
+
+		await swarmHandler!("profile coordinator ./aster.md", cmdCtx);
+		expect(notices.at(-1)?.text).toContain("/autobio attach");
+	} finally {
+		rmSync(profileDir, { recursive: true, force: true });
+	}
+});
+
+test("v0.8.0: cross-generation clean continuation (fork:prev/<name>, profile:keep) carries memories, omits pin, keeps brief as Turn-1, and works for monitor", async () => {
+	harness(true);
+	const profileDir = mkdtempSync(join(tmpdir(), "omp-swarm-cont-profiles-"));
+	try {
+		const asterProfile = writeExternalProfile(profileDir, "aster.md", "aster", "I am Aster.");
+		const watchdogProfile = writeExternalProfile(profileDir, "watchdog.md", "watchdog", "I am Watchdog.");
+
+		// Generation 1: persistent reviewer + persistent monitor.
+		h.factory.brains.set("rev-astra", async t => {
+			await t.call("post_message", { text: "@coordinator [done] GEN1-DONE" });
+		});
+		await h.swarm({ action: "add", role: "reviewer", name: "rev-astra", profile: asterProfile, brief: "Gen 1 review." });
+		await h.swarm({ action: "add", role: "monitor", profile: watchdogProfile, brief: "Gen 1 watch." });
+		await until(() => h.member("rev-astra").stats.posts === 1 && h.member("rev-astra").phase === "idle", 2000, "gen1 rev-astra idle");
+		await until(() => h.member("monitor").phase === "idle", 2000, "gen1 monitor idle");
+		await h.call("read_board", {});
+		expect((await h.swarm({ action: "finish", summary: "gen 1 done" })).isError).toBeUndefined();
+
+		// Rotate to Generation 2.
+		const rot = await h.swarm({ action: "new", title: "Gen 2" });
+		expect(rot.isError).toBeUndefined();
+
+		// status surfaces archived members' recorded profile & profile_name.
+		const st = await h.swarm({ action: "status" });
+		const archivedGens = st.details.archived_generations as Array<{ members: Array<Record<string, unknown>> }>;
+		expect(archivedGens[0]?.members.find(m => m.name === "rev-astra")).toMatchObject({
+			name: "rev-astra",
+			role: "reviewer",
+			profile: asterProfile,
+			profile_name: "aster",
+			forkable: true,
+		});
+		expect(archivedGens[0]?.members.find(m => m.name === "monitor")).toMatchObject({
+			name: "monitor",
+			role: "monitor",
+			profile: watchdogProfile,
+			profile_name: "watchdog",
+			forkable: true,
+		});
+
+		// Continue rev-astra as aster and monitor as monitor using profile:"keep".
+		const gen2Inputs: string[] = [];
+		h.factory.brains.set("aster", async t => {
+			gen2Inputs.push(t.input);
+			await t.call("post_message", { text: "@coordinator [done] GEN2-CONT-DONE" });
+		});
+		const contAster = await h.swarm({
+			action: "add",
+			role: "reviewer",
+			name: "aster",
+			fork: "prev/rev-astra",
+			profile: "keep",
+			brief: "Gen 2 review brief.",
+		});
+		expect(contAster.isError).toBeUndefined();
+		expect(contAster.details.added).toMatchObject([{ name: "aster", role: "reviewer", autobio: true, profile: asterProfile, profile_name: "aster" }]);
+		await until(() => h.member("aster").stats.posts === 1 && h.member("aster").phase === "idle", 2000, "gen2 aster idle");
+
+		// Clean continuation: NO inheritedPrefix, NO forkPinText/forkPinEntryId, mergeFromEntryId set, regular Turn-1 brief!
+		const asterOpts = h.session("aster").opts;
+		expect(asterOpts.autobio?.externalProfile).toBe(true);
+		expect(asterOpts.autobio?.inheritedPrefix).toBeUndefined();
+		expect(asterOpts.autobio?.forkPinText).toBeUndefined();
+		expect(h.member("aster").inheritedPrefix).toBe(false);
+		expect(h.member("aster").forkPinEntryId).toBe("");
+		expect(h.member("aster").mergeFromEntryId).toBeTruthy();
+		expect(gen2Inputs[0]).toContain("Continuing your conversation from `g1/rev-astra` in this new swarm.");
+		expect(gen2Inputs[0]).toContain("Brief from coordinator (board #1):\n\nGen 2 review brief.");
+
+		// merge uses mergeFromEntryId and profileName ("aster")!
+		const merged = await h.swarm({ action: "merge", name: "aster", budget_tokens: 1500 });
+		expect(merged.isError).toBeUndefined();
+		expect(h.session("aster").summaryRequests[0]).toMatchObject({
+			fromEntryId: h.member("aster").mergeFromEntryId,
+			personaName: "aster",
+		});
+
+		// Continue monitor with profile:"keep".
+		const contMon = await h.swarm({
+			action: "add",
+			role: "monitor",
+			fork: "prev/monitor",
+			profile: "keep",
+			brief: "Gen 2 watch brief.",
+		});
+		expect(contMon.isError).toBeUndefined();
+		expect(contMon.details.added).toMatchObject([{ name: "monitor", role: "monitor", autobio: true, profile: watchdogProfile, profile_name: "watchdog" }]);
+	} finally {
+		rmSync(profileDir, { recursive: true, force: true });
+	}
+});
+
+test("v0.8.0: real omp-adapter attachProfile and clean continuation preserve segments/archiveChain, drop pin/readOnly, and keep depth-2 helper forks read-only", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "omp-swarm-v080-real-"));
+	const sessionsDir = join(dir, "sessions");
+	mkdirSync(sessionsDir, { recursive: true });
+	try {
+		const asterProfile = writeExternalProfile(dir, "aster-whoami.md", "aster", "I am Aster (enduring).");
+		expect(resolveExternalAutobioProfile(asterProfile, dir)).toEqual({ name: "aster", path: asterProfile });
+
+		const settings = Settings.isolated({
+			compaction: { enabled: false },
+		});
+		const authStorage = await AuthStorage.create(join(dir, "auth.db"));
+		const modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry.registerProvider("mock", {
+			baseUrl: "http://127.0.0.1:1",
+			apiKey: "k",
+			api: "openai-completions",
+			models: [
+				{
+					id: "m1",
+					name: "m1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 100_000,
+					maxTokens: 4096,
+				},
+			],
+		});
+		const hostM1 = modelRegistry.find("mock", "m1")!;
+		const fakeMainSm = await SessionManager.inMemory(dir).persistCopy({ sessionDir: sessionsDir, suppressBreadcrumb: true });
+		const fakeAutobioPrepared = {
+			path: join(import.meta.dir, "..", "fixtures", "fake-autobio", "index.ts"),
+			resolvedPath: join(import.meta.dir, "..", "fixtures", "fake-autobio", "index.ts"),
+			error: null,
+			factory: fakeAutobioFactory,
+		};
+		const mainLive = await createAgentSession({
+			cwd: dir,
+			authStorage,
+			modelRegistry,
+			settings,
+			sessionManager: fakeMainSm,
+			model: hostM1,
+			restrictToolNames: true,
+			allowRestrictedCustomTools: true,
+			toolNames: ["read"],
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableIrc: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			hasUI: false,
+			preloadedPreparedExtensions: [fakeAutobioPrepared],
+		});
+		await initializeExtensions(mainLive.session, {
+			mode: "print",
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+
+		const regGlobal = AgentRegistry.global();
+		const fakeMainRef = regGlobal.register({
+			id: MAIN_AGENT_ID,
+			displayName: "main",
+			kind: "main",
+			session: mainLive.session,
+			sessionFile: fakeMainSm.getSessionFile(),
+			status: "idle",
+		});
+
+		const events = mainLive.eventBus;
+		const binding = {
+			sessionId: fakeMainSm.getSessionId(),
+			mode: "print" as const,
+			headless: true,
+			cwd: dir,
+			settings,
+			ctx: {
+				modelRegistry,
+				sessionManager: fakeMainSm,
+				models: { list: () => [hostM1] },
+			},
+			sessionFile: () => fakeMainSm.getSessionFile(),
+			hostModel: () => hostM1,
+		};
+		const factory = createSessionFactory(binding as never, events as never, () => {});
+		const noopHostCallbacks = { onHostKill: () => {}, onHostDispose: () => {}, onHostRelease: () => {} };
+
+		try {
+			// Seed a source worker transcript that already has an inherited read-only config, a compiled
+			// segment, an archiveChain entry, and a providerPromptCacheKey in its header.
+			const srcSm = await SessionManager.inMemory(dir).persistCopy({ sessionDir: sessionsDir, suppressBreadcrumb: true });
+			const srcConvId = srcSm.getSessionId();
+			const srcFile = srcSm.getSessionFile()!;
+			const t1 = srcSm.appendMessage({ role: "user", content: [{ type: "text", text: "old turn 1" }], timestamp: Date.now() });
+			srcSm.appendCustomEntry("omp-autobio:config", {
+				version: 1,
+				enabled: true,
+				agentProfile: { name: "old-parent", path: join(dir, "old-parent.md") },
+				overrides: { enableInSubagents: true, profileReadOnly: true, headConversationTokens: 0, personaName: "rev-astra-2" },
+			});
+			srcSm.appendCustomEntry("omp-autobio:state", {
+				version: 1,
+				headEndEntryId: null,
+				segments: [
+					{
+						id: "L1-001",
+						level: 1,
+						startTurn: 1,
+						endTurn: 1,
+						startEntryId: t1,
+						endEntryId: t1,
+						startTimestamp: 1,
+						endTimestamp: 2,
+						rawTokens: 500,
+						summaryTokens: 90,
+						toolsUsed: ["read"],
+						authoredByModel: "mock/m1",
+						summary: "Preserved memory L1-001.",
+						createdAt: 3,
+					},
+				],
+				nextSeq: 2,
+				commitLeafEntryId: t1,
+				prefixCommitLeafEntryId: t1,
+				lastSystemPromptDigest: "old-digest",
+				prefixGeneration: 2,
+				archiveChain: [{ sessionId: "arch-s1", sessionFile: "/tmp/arch-s1.jsonl", startTurn: 1, endTurn: 1, entryCount: 2, archivedAt: 1 }],
+				inheritedCompactionSummary: { summary: "kept compaction", tokens: 20, beforeTurn: 1 },
+				stats: { foldCount: 1, halvingCount: 0, lastFoldAt: 3, lastFoldTokensBefore: 500, lastFoldTokensAfter: 90 },
+			});
+			await srcSm.flush();
+			await srcSm.close();
+
+			// 1. In-place attachProfile on srcFile!
+			await factory.attachProfile!({
+				name: "rev-astra-2",
+				file: srcFile,
+				conversationId: srcConvId,
+				cwd: dir,
+				profileName: "aster",
+				profilePath: asterProfile,
+				wasInheritedPrefix: true,
+			});
+
+			const reopened = await SessionManager.open(srcFile, undefined, undefined, { throwIfMissing: true, initialCwd: dir, suppressBreadcrumb: true });
+			const branchAfterAttach = reopened.getBranch() as unknown as { id?: string; type?: string; customType?: string; data?: Record<string, unknown> }[];
+			const cfgAfterAttach = effectiveAutobioConfig(branchAfterAttach);
+			expect(cfgAfterAttach?.agentProfile).toEqual({ name: "aster", path: asterProfile });
+			expect(cfgAfterAttach?.overrides?.profileReadOnly).toBe(false);
+			expect(cfgAfterAttach?.overrides?.enableInSubagents).toBe(true);
+			expect(cfgAfterAttach?.overrides?.personaName).toBeUndefined();
+			const stateAfterAttach = branchAfterAttach.findLast(e => e.type === "custom" && e.customType === "omp-autobio:state")?.data;
+			expect((stateAfterAttach?.segments as unknown[])?.length).toBe(1);
+			expect((stateAfterAttach?.archiveChain as unknown[])?.length).toBe(1);
+			expect(stateAfterAttach?.inheritedCompactionSummary).toEqual({ summary: "kept compaction", tokens: 20, beforeTurn: 1 });
+			expect(stateAfterAttach?.prefixGeneration).toBe(3);
+
+			// validateRevivedAutobioBinding passes with externalProfile: true, and rejects if profileReadOnly were true.
+			validateRevivedAutobioBinding(branchAfterAttach, {
+				workerName: "rev-astra-2",
+				profileName: "aster",
+				profilePath: asterProfile,
+				externalProfile: true,
+			});
+			expect(() =>
+				validateRevivedAutobioBinding(
+					[
+						...branchAfterAttach,
+						{
+							type: "custom",
+							customType: "omp-autobio:config",
+							data: {
+								version: 1,
+								enabled: true,
+								agentProfile: { name: "aster", path: asterProfile },
+								overrides: { enableInSubagents: true, profileReadOnly: true, headConversationTokens: 0 },
+							},
+						},
+					],
+					{ workerName: "rev-astra-2", profileName: "aster", profilePath: asterProfile, externalProfile: true },
+				),
+			).toThrow(WorkerAutobioError);
+			await reopened.close();
+
+			// 2. Clean continuation (fork + externalProfile: true) into a new generation sessionsDir!
+			const gen2Sessions = join(dir, "gen2-sessions");
+			mkdirSync(gen2Sessions, { recursive: true });
+			const contSession = await factory.create({
+				...noopHostCallbacks,
+				name: "aster",
+				agentId: "swarm~aster-v080",
+				role: "reviewer",
+				brief: "Gen 2 review",
+				cwd: dir,
+				sessionsDir: gen2Sessions,
+				mode: { kind: "fork", sourceFile: srcFile, canonicalSourceFile: realpathSync(srcFile), expectedSourceConversationId: srcConvId },
+				model: { provider: "mock", id: "m1", api: "openai-completions", reasoning: false },
+				effort: undefined,
+				toolNames: ["read"],
+				customTools: [],
+				enableLsp: false,
+				appendSystemPrompt: "GEN2_CLEAN_CONTRACT",
+				autobio: {
+					profileName: "aster",
+					profilePath: asterProfile,
+					externalProfile: true,
+					forkSource: "g1/rev-astra-2",
+				},
+				signal: new AbortController().signal,
+			});
+			const contEntries = contSession.branchEntries() as unknown as { id?: string; type?: string; customType?: string; data?: Record<string, unknown> }[];
+			// ZERO autobio-pin entries!
+			expect(contEntries.filter(e => e.type === "custom_message" && e.customType === "autobio-pin")).toHaveLength(0);
+			expect(contSession.forkPinEntryId).toBeUndefined();
+			expect(contSession.mergeFromEntryId).toBeTruthy();
+			expect(contEntries.find(e => e.id === contSession.mergeFromEntryId)?.customType).toBe("omp-autobio:config");
+			const contCfg = effectiveAutobioConfig(contEntries);
+			expect(contCfg?.agentProfile).toEqual({ name: "aster", path: asterProfile });
+			expect(contCfg?.overrides?.profileReadOnly).toBe(false);
+			expect(contCfg?.overrides?.personaName).toBeUndefined();
+			const contState = contEntries.findLast(e => e.type === "custom" && e.customType === "omp-autobio:state")?.data;
+			expect((contState?.segments as unknown[])?.length).toBe(1);
+			expect((contState?.archiveChain as unknown[])?.length).toBe(1);
+			expect(contState?.inheritedCompactionSummary).toEqual({ summary: "kept compaction", tokens: 20, beforeTurn: 1 });
+			// parentSession points to canonical archived srcFile so cross-gen archiveChain stays valid!
+			const contHeader = readFileSync(contSession.sessionFile!, "utf8")
+				.split("\n")
+				.filter(Boolean)
+				.map(l => JSON.parse(l) as { type?: string; parentSession?: string })
+				.find(e => e.type === "session");
+			expect(contHeader?.parentSession).toBe(realpathSync(srcFile));
+
+			// 3. Depth-2 helper forked from live persistent `aster` (NO externalProfile) inherits `WHOAMI.md` READ-ONLY + pin!
+			const helperSnap = join(dir, "helper-snap.json");
+			const helperSession = await factory.create({
+				...noopHostCallbacks,
+				name: "aster-helper",
+				agentId: "swarm~aster-helper-v080",
+				role: "reviewer",
+				brief: "helper slice",
+				cwd: dir,
+				sessionsDir: gen2Sessions,
+				mode: { kind: "fork", sourceFile: contSession.sessionFile!, expectedSourceConversationId: contSession.sessionId, sourceAgentId: contSession.agentId },
+				model: { provider: "mock", id: "m1", api: "openai-completions", reasoning: false },
+				effort: undefined,
+				toolNames: ["read"],
+				customTools: [],
+				enableLsp: false,
+				appendSystemPrompt: "HELPER_CONTRACT",
+				autobio: {
+					profileName: "aster-helper",
+					profilePath: join(dir, "unused-helper.md"),
+					inheritedPrefix: true,
+					forkSnapshotPath: helperSnap,
+					forkSource: "aster",
+					forkPinText: "HELPER PIN",
+					forkPinLabel: "fork:aster-helper",
+				},
+				signal: new AbortController().signal,
+			});
+			const helperEntries = helperSession.branchEntries() as unknown as { id?: string; type?: string; customType?: string; data?: Record<string, unknown> }[];
+			const helperCfg = effectiveAutobioConfig(helperEntries);
+			expect(helperCfg?.agentProfile).toEqual({ name: "aster", path: asterProfile });
+			expect(helperCfg?.overrides?.profileReadOnly).toBe(true);
+			expect(helperSession.forkPinEntryId).toBeTruthy();
+
+			await helperSession.dispose();
+			await contSession.dispose();
+		} finally {
+			regGlobal.unregister(MAIN_AGENT_ID, fakeMainRef);
+			await factory.dispose(Date.now() + 5000);
+			await mainLive.session.dispose();
+			await fakeMainSm.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("v0.8.0 Round 1 regressions: B1 kill/shutdown disposal, B2 cancel/split, B3 carried brief, B4 concurrent attach, I1-I4", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "omp-swarm-v080-r1-"));
+	try {
+		const mkProf = (name: string) => {
+			const p = join(dir, `${name}-whoami.md`);
+			writeFileSync(p, `---\nname: ${name}\ndescription: "Persistent ${name}"\n---\n\nI am ${name}.\n`, { mode: 0o600 });
+			return realpathSync(p);
+		};
+		const profA = mkProf("aster");
+		const profB = mkProf("rhea");
+
+		// B1: kill during hung old-session disposal waits for op.disposal and retains branch worktree!
+		{
+			const h1 = new Harness({ mode: "print" });
+			h1.binding.autobio = true;
+			execSync("git init -q && git -c user.name=a -c user.email=a@a commit -q --allow-empty -m init", { cwd: h1.binding.cwd });
+			try {
+				await h1.swarm({ action: "add", name: "w", brief: "work", workspace: "branch" });
+				await until(() => h1.member("w").phase === "idle");
+				const wt = h1.member("w").workspace.path;
+				const old = h1.session("w");
+				const gate = Promise.withResolvers<void>();
+				h1.factory.disposeGates.set("w", gate.promise);
+				const attachP = h1.rt.attachProfile(h1.member("w"), profA, h1.binding.cwd);
+				await Bun.sleep(5);
+				// NIT 3: op kind "profile" is reported cleanly by steerMember.
+				const steer = await h1.rt.steerMember("w", "ping");
+				expect(steer.ok).toBe(false);
+				if (!steer.ok) expect(steer.error).toContain("attaching profile");
+				await h1.rt.kill(h1.member("w"), { discardIgnored: false, keepWorkspace: false });
+				expect(old.disposed).toBe(false);
+				expect(h1.member("w").stoppedCleanly).toBe(false);
+				expect(h1.member("w").workspace.state).toBe("retained");
+				expect(existsSync(wt)).toBe(true);
+				gate.resolve();
+				const attachRes = await attachP;
+				expect("error" in attachRes).toBe(true);
+			} finally {
+				await h1.close();
+			}
+		}
+
+		// B2: finish{abandon:true} during attachProfile never leaves zombie idle phase or split roster/transcript binding.
+		{
+			const h2 = new Harness({ mode: "print" });
+			h2.binding.autobio = true;
+			try {
+				await h2.swarm({ action: "add", name: "w", brief: "work", autobio: true });
+				await until(() => h2.member("w").phase === "idle");
+				const gate = Promise.withResolvers<void>();
+				const origAttach = h2.factory.attachProfile.bind(h2.factory);
+				h2.factory.attachProfile = async o => {
+					await origAttach(o);
+					await gate.promise;
+				};
+				const attachP = h2.rt.attachProfile(h2.member("w"), profA, h2.binding.cwd);
+				await Bun.sleep(10);
+				const fin = await h2.rt.finish("abandoning mid-attach", true);
+				expect("error" in fin).toBe(false);
+				if (!("error" in fin)) {
+					expect(fin.abandoned.some(a => a.name === "w" && a.was === "attaching profile")).toBe(true);
+				}
+				gate.resolve();
+				const attachRes = await attachP;
+				expect("error" in attachRes).toBe(true);
+				const m = h2.member("w");
+				expect(m.phase).toBe("stopped");
+				expect(m.op).toBeUndefined();
+				// Transcript bind already succeeded before cancel, so roster MUST match!
+				expect(m.profilePath).toBe(profA);
+				expect(m.profileName).toBe("aster");
+				expect(m.briefInContract).toBe(true);
+				// Member is cleanly revivable (not stuck as zombie "waiting"!).
+				expect(h2.rt.revive(m)).toBeUndefined();
+				await until(() => m.phase === "idle");
+				expect(h2.session("w").opts.autobio?.profilePath).toBe(profA);
+			} finally {
+				await h2.close();
+			}
+		}
+
+		// B3: in-place attach on ordinary autobio:true member carries brief + slice durably in <swarm_brief>.
+		{
+			const h3 = new Harness({ mode: "print" });
+			h3.binding.autobio = true;
+			try {
+				await h3.swarm({ action: "add", name: "w", brief: "STANDING-RULE-99 never touch src/secret", autobio: true });
+				await until(() => h3.member("w").phase === "idle");
+				const res = await h3.swarm({ action: "profile", name: "w", profile: profA });
+				expect(res.details.reloaded).toBe(true);
+				expect(h3.member("w").briefInContract).toBe(true);
+				const prompt = h3.session("w").opts.appendSystemPrompt;
+				expect(prompt).toContain("<swarm_brief");
+				expect(prompt).toContain("STANDING-RULE-99 never touch src/secret");
+				expect(prompt).toContain("Your brief is carried in the `<swarm_brief>` section");
+				// Former prefix fork keeps brief in fork marker and points accurately to it (not "first message").
+				await h3.swarm({ action: "add", name: "f", fork: "w", autobio: true, brief: "FORK-BRIEF-42" });
+				await until(() => h3.member("f").phase === "idle");
+				expect(h3.member("f").forkPinEntryId).toBeTruthy();
+				const fRes = await h3.swarm({ action: "profile", name: "f", profile: profB });
+				expect(fRes.details.reloaded).toBe(true);
+				expect(h3.member("f").briefInContract).toBe(false);
+				expect(h3.session("f").opts.appendSystemPrompt).toContain("Your brief is in your pinned fork identity marker");
+			} finally {
+				await h3.close();
+			}
+		}
+
+		// B4: concurrent same-profile attaches reserve the path synchronously — only one succeeds!
+		{
+			const h4 = new Harness({ mode: "print" });
+			h4.binding.autobio = true;
+			try {
+				await h4.swarm({ action: "add", name: "w1", brief: "b1" });
+				await h4.swarm({ action: "add", name: "w2", brief: "b2" });
+				await until(() => h4.member("w1").phase === "idle" && h4.member("w2").phase === "idle");
+				const [r1, r2] = await Promise.all([
+					h4.rt.attachProfile(h4.member("w1"), profA, h4.binding.cwd),
+					h4.rt.attachProfile(h4.member("w2"), profA, h4.binding.cwd),
+				]);
+				const successes = [r1, r2].filter(r => !("error" in r));
+				const errors = [r1, r2].filter((r): r is { error: string } => "error" in r);
+				expect(successes).toHaveLength(1);
+				expect(errors).toHaveLength(1);
+				expect(errors[0]!.error).toContain("already bound");
+				expect(h4.member("w1").profilePath === h4.member("w2").profilePath).toBe(false);
+			} finally {
+				await h4.close();
+			}
+		}
+
+		// I1: failAttachProfile on live member stops it, records failure, and says "now stopped".
+		{
+			const h5 = new Harness({ mode: "print" });
+			h5.binding.autobio = true;
+			try {
+				await h5.swarm({ action: "add", name: "w", brief: "b" });
+				await until(() => h5.member("w").phase === "idle");
+				h5.factory.failAttachProfile.set("w", "disk full");
+				const r = await h5.swarm({ action: "profile", name: "w", profile: profA });
+				expect(String(r.details.error)).toContain("disk full");
+				expect(String(r.details.error)).toContain("now stopped");
+				expect(h5.member("w").phase).toBe("stopped");
+				expect(h5.member("w").failure?.kind).toBe("error");
+				expect(h5.member("w").failure?.text).toContain("disk full");
+				expect(h5.member("w").profilePath).toBe("");
+				// Clear failure and revive cleanly.
+				h5.factory.failAttachProfile.delete("w");
+				expect(h5.rt.revive(h5.member("w"))).toBeUndefined();
+				await until(() => h5.member("w").phase === "idle");
+			} finally {
+				await h5.close();
+			}
+		}
+
+		// I2: autobio monitor obeys autobio-nudge and gets automatic fold-resume wake!
+		{
+			const h6 = new Harness({ mode: "print" });
+			h6.binding.autobio = true;
+			try {
+				await h6.swarm({ action: "add", role: "monitor", brief: "watch", autobio: true });
+				await until(() => h6.member("monitor").phase === "idle");
+				let turns = 0;
+				h6.factory.brains.set("monitor", async t => {
+					if (++turns === 1) {
+						const message = { role: "custom", customType: "autobio-nudge", content: "pause to fold" };
+						t.session.emit({ type: "message_start", message });
+						t.session.emit({ type: "message_end", message });
+					}
+				});
+				await h6.post("@monitor check now");
+				await until(() => turns >= 2, 3000);
+				expect(turns).toBeGreaterThanOrEqual(2);
+			} finally {
+				await h6.close();
+			}
+		}
+
+		// I3 + NIT 1: archived generation internal profiles/ rejected, plus ..x.md inside profiles/ rejected.
+		{
+			const h7 = new Harness({ mode: "print" });
+			h7.binding.autobio = true;
+			try {
+				await h7.swarm({ action: "add", name: "w", brief: "b", autobio: true });
+				await until(() => h7.member("w").phase === "idle");
+				const gen1Internal = join(h7.dir, "profiles", "w.md");
+				const dotDotInside = join(h7.dir, "profiles", "..tricky.md");
+				writeFileSync(dotDotInside, `---\nname: tricky\ndescription: "d"\n---\n\nbody\n`);
+				expect(h7.rt.externalProfileConflict(realpathSync(dotDotInside))).toContain("internal profiles");
+				await h7.call("read_board", {});
+				await h7.swarm({ action: "new", abandon: true });
+				const r = await h7.swarm({ action: "add", name: "z", brief: "b", profile: gen1Internal });
+				expect(String(r.details.error)).toContain("internal swarm profiles directory");
+			} finally {
+				await h7.close();
+			}
+		}
+
+		// I4: profile + live fork gets "You were forked from" wording (NOT "Continuing your conversation ... in this new swarm").
+		{
+			const h8 = new Harness({ mode: "print" });
+			h8.binding.autobio = true;
+			try {
+				await h8.swarm({ action: "add", name: "w", brief: "b" });
+				await until(() => h8.member("w").phase === "idle");
+				await h8.swarm({ action: "add", name: "x", fork: "w", profile: profA, brief: "b2" });
+				await until(() => h8.session("x").inputs.length >= 1);
+				expect(h8.session("x").inputs[0]).toContain("You were forked from `w`'s conversation");
+				expect(h8.session("x").inputs[0]).not.toContain("in this new swarm");
+			} finally {
+				await h8.close();
+			}
+		}
+
+		// R10 (B4 switch-over): member already owning profA switching to profB reserves profB against concurrent attach on another member.
+		{
+			const h10 = new Harness({ mode: "print" });
+			h10.binding.autobio = true;
+			try {
+				await h10.swarm({ action: "add", name: "w1", brief: "b1" });
+				await h10.swarm({ action: "add", name: "w2", brief: "b2" });
+				await until(() => h10.member("w1").phase === "idle" && h10.member("w2").phase === "idle");
+				const init = await h10.rt.attachProfile(h10.member("w1"), profA, h10.binding.cwd);
+				expect("error" in init).toBe(false);
+				const [r1, r2] = await Promise.all([
+					h10.rt.attachProfile(h10.member("w1"), profB, h10.binding.cwd),
+					h10.rt.attachProfile(h10.member("w2"), profB, h10.binding.cwd),
+				]);
+				const successes = [r1, r2].filter(r => !("error" in r));
+				const errors = [r1, r2].filter((r): r is { error: string } => "error" in r);
+				expect(successes).toHaveLength(1);
+				expect(errors).toHaveLength(1);
+				expect(errors[0]!.error).toContain("already bound");
+				expect(h10.member("w1").profilePath === profB && h10.member("w2").profilePath === profB).toBe(false);
+			} finally {
+				await h10.close();
+			}
+		}
+
+		// R11 (B2 dispose timeout + abandon): cancelled attach whose old session timed out still restores phase:"stopped" (no zombie idle).
+		{
+			const h11 = new Harness({ mode: "print" });
+			h11.binding.autobio = true;
+			try {
+				await h11.swarm({ action: "add", name: "w", brief: "b" });
+				await until(() => h11.member("w").phase === "idle");
+				const gate = Promise.withResolvers<void>();
+				h11.factory.disposeGates.set("w", gate.promise);
+				const attachP = h11.rt.attachProfile(h11.member("w"), profA, h11.binding.cwd);
+				await Bun.sleep(10);
+				await h11.rt.finish("abandon during slow dispose", true);
+				const out = await attachP;
+				expect("error" in out).toBe(true);
+				h11.factory.disposeGates.delete("w");
+				gate.resolve();
+				await until(() => !h11.member("w").drain?.pending);
+				expect(h11.member("w").phase).toBe("stopped");
+				expect(h11.member("w").op).toBeUndefined();
+				expect(h11.rt.revive(h11.member("w"))).toBeUndefined();
+				await until(() => h11.member("w").phase === "idle");
+			} finally {
+				await h11.close();
+			}
+		}
+
+		// R12 (B3 autobio:true fork of non-autobio source): has forkPinEntryId without inheritedPrefix; brief lived in profiles/<name>.md and MUST be carried in <swarm_brief>.
+		{
+			const h12 = new Harness({ mode: "print" });
+			h12.binding.autobio = true;
+			try {
+				await h12.swarm({ action: "add", name: "src", brief: "plain source" });
+				await until(() => h12.member("src").phase === "idle");
+				await h12.swarm({ action: "add", name: "w", fork: "src", autobio: true, brief: "STANDING-NON-INHERITED-XYZ" });
+				await until(() => h12.member("w").phase === "idle");
+				expect(h12.member("w").inheritedPrefix).toBe(false);
+				expect(h12.member("w").forkPinEntryId).toBeTruthy();
+				const r = await h12.swarm({ action: "profile", name: "w", profile: profA });
+				expect(r.details.reloaded).toBe(true);
+				expect(h12.member("w").briefInContract).toBe(true);
+				const prompt = h12.session("w").opts.appendSystemPrompt;
+				expect(prompt).toContain("<swarm_brief");
+				expect(prompt).toContain("STANDING-NON-INHERITED-XYZ");
+				expect(prompt).toContain("Your brief is carried in the `<swarm_brief>` section");
+			} finally {
+				await h12.close();
+			}
+		}
+
+		// R13 (shutdown during transcript write): shutdown awaits in-flight profile op within deadline and persists bound profile to roster.
+		{
+			const h13 = new Harness({ mode: "print" });
+			h13.binding.autobio = true;
+			try {
+				await h13.swarm({ action: "add", name: "w", brief: "b", autobio: true });
+				await until(() => h13.member("w").phase === "idle");
+				const gate = Promise.withResolvers<void>();
+				const origAttach = h13.factory.attachProfile.bind(h13.factory);
+				h13.factory.attachProfile = async o => {
+					await origAttach(o);
+					await gate.promise;
+				};
+				const attachP = h13.rt.attachProfile(h13.member("w"), profA, h13.binding.cwd);
+				await Bun.sleep(10);
+				setTimeout(() => gate.resolve(), 20);
+				await h13.rt.shutdown();
+				await attachP;
+				h13.reopen();
+				const m = h13.member("w");
+				expect(m.profilePath).toBe(profA);
+				expect(m.profileName).toBe("aster");
+				expect(m.briefInContract).toBe(true);
+				expect(m.phase).toBe("stopped");
+			} finally {
+				await h13.close();
+			}
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

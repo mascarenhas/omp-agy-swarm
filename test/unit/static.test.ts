@@ -311,5 +311,59 @@ describe("prompts", () => {
 			"[swarm] You are `branch-a`. Begin work on your brief from coordinator (board #4), which is pinned in your fork identity marker above.",
 		);
 		expect(fmInherited).not.toContain("Investigate parser.");
+
+		const externalContract = workerContract({
+			name: "aster",
+			addedBy: "coordinator",
+			workspace: ws,
+			cwd: ws.path,
+			baseDesc: "commit abc",
+			swarmDir: "/s",
+			autobio: true,
+			externalProfile: true,
+		});
+		expect(externalContract).toContain("Your brief is your first message and is also on the board (your enduring Core Identity Profile lives separately in the Foundation Head above)");
+		expect(externalContract).toContain("writable via `autobio_profile`");
+
+		const fmExternalFresh = firstMessage({
+			name: "aster",
+			addedBy: "coordinator",
+			briefSeq: 5,
+			brief: "Review the new parser.",
+			early: [],
+			autobio: true,
+			externalProfile: true,
+		});
+		expect(fmExternalFresh).toBe("[swarm] You are `aster`. Brief from coordinator (board #5):\n\nReview the new parser.");
+
+		const fmExternalContinued = firstMessage({
+			name: "aster",
+			addedBy: "coordinator",
+			briefSeq: 6,
+			brief: "Continue reviewing parser v2.",
+			forkSource: "g17/rev-astra-2",
+			forkPaths: { inherited: ["/old-repo"], own: ws.path },
+			early: [],
+			autobio: true,
+			externalProfile: true,
+			forkArchived: true,
+		});
+		expect(fmExternalContinued).toContain("Continuing your conversation from `g17/rev-astra-2` in this new swarm.");
+		expect(fmExternalContinued).toContain(`written in \`/old-repo\`, but you work in \`${ws.path}\`.`);
+		expect(fmExternalContinued).toContain("[swarm] You are `aster`. Brief from coordinator (board #6):\n\nContinue reviewing parser v2.");
+
+		const fmExternalLiveFork = firstMessage({
+			name: "aster",
+			addedBy: "coordinator",
+			briefSeq: 7,
+			brief: "Fresh fork from live peer.",
+			forkSource: "peer",
+			early: [],
+			autobio: true,
+			externalProfile: true,
+			forkArchived: false,
+		});
+		expect(fmExternalLiveFork).toContain("You were forked from `peer`'s conversation; everything above is its history, not yours.");
+		expect(fmExternalLiveFork).not.toContain("in this new swarm");
 	});
 });

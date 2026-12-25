@@ -14,6 +14,7 @@ export type Operation =
 	| "revive"
 	| "model"
 	| "scout"
+	| "profile"
 	| "merge"
 	| "new"
 	| "finish"
@@ -73,6 +74,11 @@ export function permitted(op: Operation, actor: Actor, target?: Target): string 
 			return self || ownHelper ? null : deny(`${actor.name} can change only its own model or a helper's, not ${target.name}'s`);
 		case "scout":
 			return coordinator ? null : deny("only the coordinator can configure scouts");
+		case "profile":
+			if (!coordinator) return deny("only the coordinator can bind an agent profile");
+			if (!target) return deny("profile needs a member");
+			if (target.role === "coordinator") return deny("use /autobio attach to bind the coordinator's own profile");
+			return null;
 		case "new":
 			return coordinator ? null : deny("only the coordinator can start a new swarm");
 		case "finish":

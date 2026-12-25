@@ -1,7 +1,7 @@
 // SwarmRuntime: one per coordinator session id. Members, operations, the wake engine, notices,
 // version/changedSince, persistence, metrics and lifecycle (add, kill, revive, finish, channels).
 
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Board, type BoardMember, boardTime } from "../board/board.ts";
 import { effectiveChannels, MAIN } from "../board/channels.ts";
 import { BOARD_TOOLS, isSystemRole, isTaskRole, memberRole } from "../board/roles.ts";
@@ -23,7 +23,7 @@ import type {
 } from "../board/types.ts";
 import { LIMITS, raceTimeout, type SwarmEnv, TIMING } from "../env.ts";
 import { messageText } from "./activity.ts";
-import { acknowledge, cancelRoute, handoffPrompt, reconcile, release, route, settleToolDelivery, wakePendingFor } from "./delivery.ts";
+import { acknowledge, briefFromPost, cancelRoute, handoffPrompt, reconcile, release, route, settleToolDelivery, wakePendingFor } from "./delivery.ts";
 import { completionCurrent, completionLabel, coordinatorStopped, decide, declareIncomplete, doneMarker, evaluateQuiescence, liveTaskWork, liveWorkReason, owed, recordGateCompletion, recordOutcome } from "./gate.ts";
 import { type Member, memberFromRecord, Member as MemberClass, type Op, type OpKind, preferredAgentId } from "./member.ts";
 import { applyCoordinatorSwitch, QuotaCache } from "./models.ts";
@@ -48,7 +48,7 @@ import {
 import { compactedReminder, deliveryIdOf, isTerminalWorkerReport, onWorkerEvent } from "./settle.ts";
 import { addWorktree, cwdInside, type DisposeResult, discardFreshWorktree, disposeWorkspace, type GitRunner, type PreparedGroup, prepareGroup, verifyWorktree, workspaceScope } from "./workspace.ts";
 import { autobioProfileMarkdown, autobioProfileName, directMessageText, type ForkPaths, forkPinMarker, restoredReminder, roleBlock, skillBody, workerContract } from "./prompts.ts";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { describeBase } from "./workspace.ts";
 import { DEFAULT_WORKER_TOOLS, HARD_EXCLUDED_TOOLS, hasKey, MONITOR_TOOLS, NARRATOR_TOOLS } from "../env.ts";
 
@@ -109,12 +109,25 @@ export interface AddGroup {
 			memberName: string;
 			autobio: boolean;
 			inheritedPrefix: boolean;
+			profileName?: string;
+			profilePath?: string;
 			conversationId: string;
 			forkPinEntryId?: string;
 			snapshotPath?: string;
 		};
 	};
 	autobio?: boolean;
+	/** Validated external persistent `omp-autobio` profile (`WHOAMI.md`) owned exclusively by this member. */
+	profile?: { name: string; path: string };
+}
+
+export interface AttachProfileOutcome {
+	member: string;
+	profileName: string;
+	profilePath: string;
+	reloaded: boolean;
+	unchanged?: boolean;
+	note?: string;
 }
 
 export interface AddOutcome {
@@ -851,7 +864,7 @@ export class SwarmRuntime {
 		if (this.closing) return { ok: false, error: `the swarm is shutting down; cannot steer @${m.name}` };
 		if (this.finishing) return { ok: false, error: `finish is in progress; cannot steer @${m.name}` };
 		if (m.killed || m.op?.kind === "kill") return { ok: false, error: `@${m.name} was killed and cannot be steered` };
-		if (m.op) return { ok: false, error: `@${m.name} is ${m.op.kind === "switch" ? "switching model" : m.op.kind === "revive" ? "reviving" : "starting"}; try again in a moment` };
+		if (m.op) return { ok: false, error: `@${m.name} is ${m.op.kind === "switch" ? "switching model" : m.op.kind === "revive" ? "reviving" : m.op.kind === "profile" ? "attaching profile" : m.op.kind === "merge" ? "merging" : "starting"}; try again in a moment` };
 		if (m.phase === "switching") return { ok: false, error: `@${m.name} is switching model; try again in a moment` };
 		if (m.phase === "stopped" || !m.session) {
 			return { ok: false, error: `@${m.name} is stopped; revive it with swarm{action:"revive", name:"${m.name}"} before steering` };
@@ -1047,7 +1060,11 @@ export class SwarmRuntime {
 			m.lastReadSeq = head;
 			m.brief = group.brief;
 			m.task = spec.task ?? "";
-			m.autobio = group.autobio === true;
+			m.autobio = group.autobio === true || !!group.profile;
+			if (group.profile) {
+				m.profileName = group.profile.name;
+				m.profilePath = group.profile.path;
+			}
 			m.fork = group.fork?.source ?? "";
 			m.channels = group.channels ?? null;
 			m.model = modelKey(group.model);
@@ -1139,57 +1156,67 @@ export class SwarmRuntime {
 				group.fork && group.fork.source !== "coordinator" && !group.fork.archived
 					? this.members.get(group.fork.source)
 					: undefined;
+			const hasExternalProfile = !!group.profile;
 			const sourceAutobio =
 				group.fork?.source === "coordinator"
 					? this.binding.autobioActive?.() === true
 					: (forkSourceMember?.autobio ?? group.fork?.archived?.autobio ?? false);
-			const inheritedPrefix = m.autobio && !!group.fork ? sourceAutobio : false;
+			const inheritedPrefix = m.autobio && !!group.fork && !hasExternalProfile ? sourceAutobio : false;
 			m.inheritedPrefix = inheritedPrefix;
 			const contract = this.#appendPrompt(m, ws, instructions);
 			let autobio: CreateWorkerOptions["autobio"];
 			if (m.autobio) {
-				const profilePath = this.#autobioProfilePath(m.name);
-				if (!inheritedPrefix) {
-					const profilesDir = join(this.dir, "profiles");
-					mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
-					if (!lstatSync(profilesDir).isDirectory()) {
-						throw new WorkerAutobioError(`autobio profiles directory is not a regular directory: ${profilesDir}`);
+				if (hasExternalProfile) {
+					autobio = {
+						profileName: group.profile!.name,
+						profilePath: group.profile!.path,
+						externalProfile: true,
+						...(group.fork ? { forkSource: group.fork.source } : {}),
+					};
+				} else {
+					const profilePath = this.#autobioProfilePath(m.name);
+					if (!inheritedPrefix) {
+						const profilesDir = join(this.dir, "profiles");
+						mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
+						if (!lstatSync(profilesDir).isDirectory()) {
+							throw new WorkerAutobioError(`autobio profiles directory is not a regular directory: ${profilesDir}`);
+						}
+						writeFileSync(
+							profilePath,
+							autobioProfileMarkdown({ name: m.name, addedBy: m.addedBy, brief: m.brief, task: m.task || undefined }),
+							{ flag: "wx", mode: 0o600 },
+						);
+						createdProfilePath = profilePath;
 					}
-					writeFileSync(
+					const forkSnapshotPath = inheritedPrefix ? this.#forkSnapshotPath(m.name) : undefined;
+					if (forkSnapshotPath) createdForkSnapshotPath = forkSnapshotPath;
+					autobio = {
+						profileName: autobioProfileName(m.name),
 						profilePath,
-						autobioProfileMarkdown({ name: m.name, addedBy: m.addedBy, brief: m.brief, task: m.task || undefined }),
-						{ flag: "wx", mode: 0o600 },
-					);
-					createdProfilePath = profilePath;
-				}
-				const forkSnapshotPath = inheritedPrefix ? this.#forkSnapshotPath(m.name) : undefined;
-				if (forkSnapshotPath) createdForkSnapshotPath = forkSnapshotPath;
-				autobio = {
-					profileName: autobioProfileName(m.name),
-					profilePath,
-					...(inheritedPrefix ? { inheritedPrefix: true, forkSnapshotPath } : {}),
-					...(group.fork
-						? {
-								forkSource: group.fork.source,
-								forkSourceMemberName: forkSourceMember?.name ?? group.fork.archived?.memberName,
-								forkSourcePinEntryId: forkSourceMember?.forkPinEntryId ?? group.fork.archived?.forkPinEntryId,
-								forkSourceSnapshotPath: forkSourceMember?.inheritedPrefix
-									? this.#forkSnapshotPath(forkSourceMember.name)
-									: group.fork.archived?.snapshotPath,
-								forkPinText: forkPinMarker({
-									name: m.name,
-									role: group.role,
-									addedBy: m.addedBy,
+						...(inheritedPrefix ? { inheritedPrefix: true, forkSnapshotPath } : {}),
+						...(group.fork
+							? {
 									forkSource: group.fork.source,
-									forkPaths: this.forkPaths(m, ws.path),
-									contract,
-									brief: m.brief,
-									task: m.task || undefined,
-									inheritedPrefix,
-								}),
-							}
-						: {}),
-				};
+									forkSourceMemberName: forkSourceMember?.name ?? group.fork.archived?.memberName,
+									forkSourcePinEntryId: forkSourceMember?.forkPinEntryId ?? group.fork.archived?.forkPinEntryId,
+									forkSourceSnapshotPath: forkSourceMember?.inheritedPrefix
+										? this.#forkSnapshotPath(forkSourceMember.name)
+										: group.fork.archived?.snapshotPath,
+									forkPinText: forkPinMarker({
+										name: m.name,
+										role: group.role,
+										addedBy: m.addedBy,
+										forkSource: group.fork.source,
+										forkPaths: this.forkPaths(m, ws.path),
+										contract,
+										brief: m.brief,
+										task: m.task || undefined,
+										inheritedPrefix,
+									}),
+								}
+							: {}),
+					};
+				}
 			}
 			session = await this.factory.create({
 				name: m.name,
@@ -1354,6 +1381,18 @@ export class SwarmRuntime {
 	}
 
 	#appendPrompt(m: Member, ws: WorkspaceRecord, instructions: string): string {
+		let carriedBrief: { brief: string; task?: string; briefSeq: number } | undefined;
+		if (m.briefInContract && m.profilePath) {
+			const stored = m.brief ? undefined : briefFromPost(this.board.messages[m.briefSeq - 1]?.text ?? "", m.name);
+			const text = m.brief || stored || "";
+			if (text) {
+				carriedBrief = {
+					brief: text,
+					task: m.brief && m.task ? m.task : undefined,
+					briefSeq: m.briefSeq,
+				};
+			}
+		}
 		const contract = workerContract({
 			name: m.name,
 			addedBy: m.addedBy,
@@ -1364,6 +1403,9 @@ export class SwarmRuntime {
 			backgroundJobs: m.role !== "narrator",
 			autobio: m.autobio,
 			inheritedPrefix: m.inheritedPrefix,
+			externalProfile: Boolean(m.profilePath),
+			hasForkPin: Boolean(m.forkPinEntryId),
+			carriedBrief,
 		});
 		return instructions ? `${contract}\n${roleBlock(memberRole(m.role), this.dir, this.deps.defaultsDir, instructions)}` : contract;
 	}
@@ -1374,6 +1416,7 @@ export class SwarmRuntime {
 		m.conversationId = session.sessionId;
 		m.sessionFile = session.sessionFile ? basename(session.sessionFile) : null;
 		if (session.forkPinEntryId) m.forkPinEntryId = session.forkPinEntryId;
+		if (session.mergeFromEntryId) m.mergeFromEntryId = session.mergeFromEntryId;
 		if (session.inheritedPrefix !== undefined) m.inheritedPrefix = session.inheritedPrefix;
 		m.model = modelKey(session.model) || m.model;
 		m.effort = session.thinkingLevel ?? "";
@@ -1621,8 +1664,9 @@ export class SwarmRuntime {
 				enableLsp: isTaskRole(role),
 				autobio: m.autobio
 					? {
-							profileName: autobioProfileName(m.name),
-							profilePath: this.#autobioProfilePath(m.name),
+							profileName: m.profilePath ? m.profileName : autobioProfileName(m.name),
+							profilePath: m.profilePath || this.#autobioProfilePath(m.name),
+							...(m.profilePath ? { externalProfile: true } : {}),
 							...(m.inheritedPrefix
 								? {
 										inheritedPrefix: true,
@@ -1663,6 +1707,378 @@ export class SwarmRuntime {
 		}
 		this.flushStructural();
 		handoffPrompt(this, m);
+	}
+
+	// -------------------------------------------------------------------------
+	// profile (in-place persistent Core Identity Profile attachment)
+	// -------------------------------------------------------------------------
+
+	/** Checks whether an external canonical profile path conflicts with internal swarm profiles (current or archived), the coordinator, or another active member / in-flight attach. */
+	externalProfileConflict(canonicalPath: string, excludeMember?: Member): string | undefined {
+		const samePath = (a: string, b: string): boolean => {
+			try {
+				return realpathSync(a) === realpathSync(b);
+			} catch {
+				return resolve(a) === resolve(b);
+			}
+		};
+		const isInsideDir = (dir: string, target: string): boolean => {
+			let dirReal = resolve(dir);
+			try {
+				dirReal = realpathSync(dir);
+			} catch {}
+			const rel = relative(dirReal, target);
+			return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\"));
+		};
+		const currentProfilesDir = join(this.dir, "profiles");
+		if (isInsideDir(currentProfilesDir, canonicalPath)) {
+			return `external profile path cannot live inside the swarm's internal profiles directory (${currentProfilesDir})`;
+		}
+		if (this.baseDir) {
+			let baseReal = resolve(this.baseDir);
+			try {
+				baseReal = realpathSync(this.baseDir);
+			} catch {}
+			const relBase = relative(baseReal, canonicalPath);
+			if (relBase !== "" && !isAbsolute(relBase) && relBase !== ".." && !relBase.startsWith("../") && !relBase.startsWith("..\\")) {
+				const parts = relBase.split(/[\\/]+/);
+				if (parts[0] === "profiles" || (parts[0] === "swarms" && parts.length >= 3 && parts[2] === "profiles")) {
+					return `external profile path cannot live inside an internal swarm profiles directory under ${this.baseDir}`;
+				}
+			}
+		}
+		const coordPath = this.binding.autobioProfilePath?.();
+		if (coordPath && samePath(canonicalPath, coordPath)) {
+			return "cannot bind the coordinator's own profile as a writable member profile; omit profile on a fork to inherit it read-only";
+		}
+		for (const other of this.members.values()) {
+			if (other === excludeMember || other.killed) continue;
+			if (
+				(other.profilePath && samePath(canonicalPath, other.profilePath)) ||
+				(other.op?.reservedProfilePath && samePath(canonicalPath, other.op.reservedProfilePath))
+			) {
+				return `profile ${canonicalPath} is already bound to ${other.name}; at most one active member per swarm may own a writable profile`;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Attaches an external persistent `omp-autobio` profile (`WHOAMI.md`) directly to an existing
+	 * member's current conversation thread (idle or stopped, any non-coordinator role including
+	 * `monitor` and `narrator`). Live idle sessions are cleanly recycled on the same `.jsonl` file
+	 * so `omp-autobio` activates and loads the new Foundation Head without creating a new thread.
+	 */
+	attachProfile(m: Member, profileSpec: string, cwd: string): Promise<AttachProfileOutcome | { error: string }> {
+		if (this.closing) return Promise.resolve({ error: "the swarm is shutting down" });
+		if (this.finishing) return Promise.resolve({ error: "finish is in progress" });
+		if (m.role === "coordinator") return Promise.resolve({ error: "use /autobio attach to bind the coordinator's own profile" });
+		if (m.killed) return Promise.resolve({ error: `${m.name} is killed` });
+		if (m.op) return Promise.resolve({ error: `${m.name} is busy (${m.op.kind}); try again when it is waiting` });
+		if (m.drain?.pending) return Promise.resolve({ error: `${m.name}'s previous session has not finished closing; retry in a moment` });
+		if (m.failure?.kind === "lost") return Promise.resolve({ error: `${m.name} is lost: ${m.failure.text}` });
+		if (m.failure?.kind === "start" || !m.conversationId || !m.sessionFile) {
+			return Promise.resolve({ error: `${m.name} never started: kill it and add a replacement` });
+		}
+		if (!this.binding.autobioAvailable()) {
+			return Promise.resolve({ error: "omp-autobio is not loaded in this omp session; load omp-autobio before attaching a profile" });
+		}
+		const model = m.session?.model ?? this.binding.models().find(x => modelKey(x) === m.model);
+		const transportErr = this.binding.autobioTransportError(model);
+		if (transportErr) return Promise.resolve({ error: transportErr });
+
+		const validated = this.binding.validateAutobioProfile
+			? this.binding.validateAutobioProfile(profileSpec, cwd)
+			: { error: "profile validation is unavailable in this host" };
+		if ("error" in validated) return Promise.resolve({ error: validated.error });
+
+		const conflict = this.externalProfileConflict(validated.path, m);
+		if (conflict) return Promise.resolve({ error: conflict });
+
+		const wasLive = m.phase !== "stopped";
+		if (wasLive) {
+			if (!m.session) return Promise.resolve({ error: `${m.name} has no live session` });
+			if (
+				m.phase !== "idle" ||
+				m.hostWorking ||
+				m.session.isStreaming ||
+				m.session.hasPendingSteering ||
+				m.delivery ||
+				m.pendingSteers > 0
+			) {
+				return Promise.resolve({ error: `${m.name} is working; attach the profile when it is waiting` });
+			}
+			if (m.session.hasBackgroundWork && m.role !== "monitor") {
+				return Promise.resolve({ error: `${m.name} has background work running; attach the profile when it is idle` });
+			}
+		}
+
+		// Idempotent fast path: already bound to this exact canonical profile with matching name.
+		if (m.autobio && !m.inheritedPrefix && m.profilePath && m.profileName === validated.name) {
+			let same = false;
+			try {
+				same = realpathSync(m.profilePath) === realpathSync(validated.path);
+			} catch {
+				same = resolve(m.profilePath) === resolve(validated.path);
+			}
+			if (same) {
+				return Promise.resolve({
+					member: m.name,
+					profileName: validated.name,
+					profilePath: validated.path,
+					reloaded: false,
+					unchanged: true,
+				});
+			}
+		}
+
+		const file = join(this.dir, "sessions", basename(m.sessionFile));
+		if (!existsSync(file)) return Promise.resolve({ error: `${m.name} has no saved transcript` });
+		if (!this.factory.attachProfile) {
+			return Promise.resolve({ error: "in-place profile attachment is not supported by this session factory" });
+		}
+
+		// Reserve the op and canonical profile path synchronously before any await.
+		// beginOp already increments m.gen so the outgoing session's onHostDispose hook ignores teardown.
+		const op = this.beginOp(m, "profile");
+		op.reservedProfilePath = validated.path;
+		const work = this.#runAttachProfile(m, op, validated, file, model, wasLive);
+		m.opSettled = work.then(() => {});
+		return work;
+	}
+
+	async #runAttachProfile(
+		m: Member,
+		op: Op,
+		validated: { name: string; path: string },
+		file: string,
+		model: ModelInfo | undefined,
+		wasLive: boolean,
+	): Promise<AttachProfileOutcome | { error: string }> {
+		const finishCancelled = (): { error: string } => {
+			if (!m.killed && !this.closing && m.gen === op.gen) {
+				if (m.op === op) m.op = undefined;
+				if (wasLive && !m.session) m.phase = "stopped";
+				this.flushStructural();
+				this.changed();
+			}
+			return { error: `attaching profile to ${m.name} was cancelled` };
+		};
+
+		let cancelledMonitorTimer = false;
+		if (wasLive) {
+			const oldSession = m.session!;
+			cancelledMonitorTimer = m.role === "monitor" && oldSession.hasBackgroundWork;
+			m.phase = "switching";
+			m.awaiting = false;
+			m.unsubscribe?.();
+			m.unsubscribe = undefined;
+			cancelRoute(m);
+			m.session = undefined;
+			m.pendingSwitch = undefined;
+			m.autobioNudgeRunId = -1;
+			m.foldPauseRunId = -1;
+			this.changed();
+			if (cancelledMonitorTimer) {
+				try {
+					oldSession.cancelBackgroundWork();
+				} catch {}
+			}
+			const disposal = oldSession.dispose();
+			op.disposal = disposal;
+			const stopped = await settleWithin(disposal, TIMING.killStopMs);
+			if (!stopped) {
+				if (!m.killed && !this.closing) this.#trackDrain(m, disposal);
+				if (this.opValid(m, op, true)) {
+					m.op = undefined;
+					m.phase = "stopped";
+					m.failure = {
+						kind: "error",
+						text: "previous session did not finish closing while attaching profile",
+						at: new Date().toISOString(),
+						at_seq: this.board.head,
+						count: (m.failure?.count ?? 0) + 1,
+					};
+					this.flushStructural();
+					this.changed();
+				} else {
+					finishCancelled();
+				}
+				return { error: `${m.name}'s session did not stop in time; wait a moment and retry` };
+			}
+			op.disposal = undefined;
+			if (!this.opValid(m, op)) return finishCancelled();
+		}
+
+		const prevAutobio = m.autobio;
+		const prevProfilePath = m.profilePath;
+		const prevInherited = m.inheritedPrefix;
+		try {
+			await this.factory.attachProfile!({
+				name: m.name,
+				file,
+				conversationId: m.conversationId,
+				cwd: m.workspace.path,
+				profileName: validated.name,
+				profilePath: validated.path,
+				wasInheritedPrefix: prevInherited,
+			});
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (this.opValid(m, op, true)) {
+				m.op = undefined;
+				if (wasLive) {
+					m.phase = "stopped";
+					m.failure = {
+						kind: "error",
+						text: msg.slice(0, LIMITS.failureTextChars),
+						at: new Date().toISOString(),
+						at_seq: this.board.head,
+						count: (m.failure?.count ?? 0) + 1,
+					};
+				}
+				this.flushStructural();
+				this.changed();
+			} else {
+				finishCancelled();
+			}
+			return {
+				error: wasLive
+					? `could not bind profile to ${m.name}'s transcript (${msg}); ${m.name} is now stopped — revive it after resolving the error`
+					: `could not bind profile to ${m.name}'s transcript: ${msg}`,
+			};
+		}
+
+		// The transcript now holds the new omp-autobio:config entry: ALWAYS persist the matching roster
+		// fields even if this op was cancelled mid-write so the roster and transcript never split.
+		m.autobio = true;
+		m.profileName = validated.name;
+		m.profilePath = validated.path;
+		m.inheritedPrefix = false;
+		if (prevAutobio && !prevProfilePath && !prevInherited) {
+			m.briefInContract = true;
+		}
+		if (prevInherited) {
+			try {
+				rmSync(this.#forkSnapshotPath(m.name), { force: true });
+			} catch {}
+		}
+		if (m.failure?.kind === "error") m.failure = null;
+		if (!this.closing) this.flushStructural();
+
+		if (!this.opValid(m, op)) return finishCancelled();
+
+		if (!wasLive) {
+			m.op = undefined;
+			this.changed();
+			return {
+				member: m.name,
+				profileName: validated.name,
+				profilePath: validated.path,
+				reloaded: false,
+				note: "member is stopped; the profile joins its Foundation Head when revived",
+			};
+		}
+
+		// Reload the live session cleanly on the exact same transcript file.
+		const role = memberRole(m.role);
+		let instructions: string;
+		try {
+			if (!(await verifyWorktree(this.deps.git, m.workspace))) {
+				throw new Error(`workspace ${m.workspace.path} is missing or not the recorded worktree`);
+			}
+			if (!this.opValid(m, op)) return finishCancelled();
+			if (m.model && !model) {
+				throw new Error(`${m.model} is not available; switch model before reviving`);
+			}
+			instructions = this.#roleInstructions(role);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (this.opValid(m, op, true)) {
+				m.op = undefined;
+				m.phase = "stopped";
+				m.failure = { kind: "error", text: msg.slice(0, LIMITS.failureTextChars), at: new Date().toISOString(), at_seq: this.board.head, count: (m.failure?.count ?? 0) + 1 };
+				this.flushStructural();
+				this.changed();
+			} else {
+				finishCancelled();
+			}
+			return { error: `profile bound to ${m.name}, but reloading the live session failed (${msg}); revive ${m.name} to activate it` };
+		}
+
+		let session: WorkerSession;
+		try {
+			session = await this.factory.create({
+				name: m.name,
+				role,
+				agentId: m.agentId,
+				brief: m.task || m.brief,
+				signal: op.abort.signal,
+				...this.#hostHooks(m, op.gen),
+				cwd: m.workspace.path,
+				sessionsDir: join(this.dir, "sessions"),
+				model,
+				effort: m.effort || undefined,
+				scoutOverride: this.scoutOverride,
+				checkSwarmSpend: this.env.maxCostUsd > 0 ? () => this.spendRefusal() : undefined,
+				onOwnedUsage: (bill, kind) => this.#recordMeasuredUsage(m, bill.usage, bill.provider, bill.model, kind),
+				toolNames: this.toolNamesFor(m.role),
+				customTools: this.deps.makeMemberTools(this, m, op.gen),
+				appendSystemPrompt: this.#appendPrompt(m, m.workspace, instructions),
+				mode: { kind: "revive", file, conversationId: m.conversationId },
+				enableLsp: isTaskRole(role),
+				autobio: {
+					profileName: m.profileName,
+					profilePath: m.profilePath,
+					externalProfile: true,
+				},
+			});
+		} catch (err) {
+			if (err instanceof WorkerStartupUnstopped) {
+				op.disposal = err.disposal;
+				if (!m.killed && !this.closing) this.#trackDrain(m, op.disposal);
+			}
+			const msg = err instanceof Error ? err.message : String(err);
+			if (this.opValid(m, op, true)) {
+				m.op = undefined;
+				m.phase = "stopped";
+				m.failure = { kind: "error", text: msg.slice(0, LIMITS.failureTextChars), at: new Date().toISOString(), at_seq: this.board.head, count: (m.failure?.count ?? 0) + 1 };
+				this.flushStructural();
+				this.changed();
+			} else {
+				finishCancelled();
+			}
+			return { error: `profile bound to ${m.name}, but reloading the live session failed (${msg}); revive ${m.name} to activate it` };
+		}
+
+		if (!this.opValid(m, op)) {
+			op.disposal = session.dispose();
+			if (!m.killed && !this.closing && m.gen === op.gen) this.#trackDrain(m, op.disposal);
+			await settleWithin(op.disposal, TIMING.killStopMs);
+			return finishCancelled();
+		}
+
+		this.#attachSession(m, session, op.gen);
+		m.op = undefined;
+		m.phase = "idle";
+		m.failure = null;
+		m.retryToken = false;
+		m.redeliveryExhausted = false;
+		m.redeliveryAttempts = 0;
+		m.notBefore = 0;
+		if (cancelledMonitorTimer) {
+			m.reminders.resume = "Your Core Identity Profile is now attached (your previous monitor timer was cleared during reload). Inspect status and re-arm if active work remains.";
+		}
+		this.flushStructural();
+		this.changed();
+		reconcile(this, m);
+		return {
+			member: m.name,
+			profileName: validated.name,
+			profilePath: validated.path,
+			reloaded: true,
+			...(cancelledMonitorTimer ? { note: "monitor sleep timer was cleared during reload; monitor was woken to re-arm if needed" } : {}),
+		};
 	}
 
 	// -------------------------------------------------------------------------
@@ -1718,10 +2134,10 @@ export class SwarmRuntime {
 		let willKill = false;
 		try {
 			result = await summarizeRange({
-				fromEntryId: m.forkPinEntryId || undefined,
+				fromEntryId: m.forkPinEntryId || m.mergeFromEntryId || undefined,
 				budgetTokens: opts.budgetTokens,
 				focus: opts.focus,
-				personaName: m.name,
+				personaName: m.profileName || m.name,
 				signal: op.abort.signal,
 			});
 			opStillValid = this.opValid(m, op);
@@ -1806,7 +2222,7 @@ export class SwarmRuntime {
 				const asyncWork = m.awaiting || !!session?.hasBackgroundWork;
 				const pendingSteer = m.pendingSteers > 0 || !!session?.hasPendingSteering;
 				let was: string;
-				if (m.op) was = m.op.kind === "start" ? "starting" : m.op.kind === "revive" ? "reviving" : m.op.kind === "merge" ? "merging" : "switching";
+				if (m.op) was = m.op.kind === "start" ? "starting" : m.op.kind === "revive" ? "reviving" : m.op.kind === "merge" ? "merging" : m.op.kind === "profile" ? "attaching profile" : "switching";
 				else if (m.phase === "stopped") was = "stopped";
 				else if (asyncWork) was = m.hostWorking || m.phase === "working" ? "working with pending background work" : "waiting on background work";
 				else if (m.phase === "idle") was = pendingSteer ? "pending direct message" : m.delivery || m.reconcileTimer || m.reminders.resume !== undefined || m.reminders.fold !== undefined ? "about to be woken" : m.nudgePending ? "owed a nudge" : "";
@@ -2159,7 +2575,12 @@ export class SwarmRuntime {
 		if (m.workspace.state === "retained") row.workspace_retained = m.workspace.retained_reason;
 		if (m.autobio) row.autobio = true;
 		if (m.inheritedPrefix) row.inherited_prefix = true;
+		if (m.profilePath) {
+			row.profile = m.profilePath;
+			row.profile_name = m.profileName;
+		}
 		if (m.forkPinEntryId) row.fork_pin_entry_id = m.forkPinEntryId;
+		if (m.mergeFromEntryId) row.merge_from_entry_id = m.mergeFromEntryId;
 		return row;
 	}
 
@@ -2213,8 +2634,15 @@ export class SwarmRuntime {
 		const roster = this.rosterSnapshot();
 		this.#writeRoster(true, roster);
 		this.writeMetrics();
-		const disposals: Promise<void>[] = [];
-		for (const m of this.members.values()) {
+		const disposals: Promise<unknown>[] = [];
+		const profileOps: { name: string; m: Member }[] = [];
+		for (const [name, m] of this.members) {
+			const opDisposal = m.op?.disposal;
+			const profileSettled = m.op?.kind === "profile" ? m.opSettled : undefined;
+			if (profileSettled) {
+				profileOps.push({ name, m });
+				disposals.push(profileSettled);
+			}
 			this.#cancelOp(m);
 			m.awaiting = false;
 			cancelRoute(m);
@@ -2225,6 +2653,7 @@ export class SwarmRuntime {
 			const session = m.session;
 			m.session = undefined;
 			if (session) disposals.push(session.dispose());
+			else if (opDisposal) disposals.push(opDisposal);
 			else if (m.drain?.pending) disposals.push(m.drain.promise);
 		}
 		for (const w of [...this.#versionWaiters]) w();
@@ -2238,6 +2667,20 @@ export class SwarmRuntime {
 			await raceTimeout(Promise.allSettled(disposals), Math.max(0, deadlineAt - Date.now()), undefined, { unref: true });
 			await this.factory.dispose(deadlineAt);
 		} finally {
+			let profileChanged = false;
+			for (const { name, m } of profileOps) {
+				const saved = roster.members[name];
+				if (!saved) continue;
+				if (m.profilePath && (saved.profile_path !== m.profilePath || saved.profile_name !== m.profileName || saved.autobio !== m.autobio || Boolean(saved.inherited_prefix) !== m.inheritedPrefix || Boolean(saved.brief_in_contract) !== m.briefInContract)) {
+					if (m.autobio) saved.autobio = true;
+					saved.profile_name = m.profileName;
+					saved.profile_path = m.profilePath;
+					if (m.inheritedPrefix) saved.inherited_prefix = true;
+					else delete saved.inherited_prefix;
+					if (m.briefInContract) saved.brief_in_contract = true;
+					profileChanged = true;
+				}
+			}
 			if (this.#lateUsage) {
 				// Drain can finish a real request. Update only totals in the
 				// pre-fence checkpoint, not states or cursors.
@@ -2249,8 +2692,10 @@ export class SwarmRuntime {
 					}
 				}
 				roster.spend_unknown = this.spendUnknown;
+			}
+			if (this.#lateUsage || profileChanged) {
 				this.#writeRoster(true, roster);
-				this.writeMetrics();
+				if (this.#lateUsage) this.writeMetrics();
 			}
 			this.store.close();
 		}

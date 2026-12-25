@@ -9,11 +9,12 @@ Use this skill to drive the swarm Overview, attach `narrator` or `monitor` roles
 
 ## TUI & Web Board
 
-- **TUI:** `/swarm [overview|board|members|transcript [name]]`
+- **TUI:** `/swarm [overview|board|members|transcript [name]|profile <member> <path>]`
   - `overview`: goal, threads, live member counts, attention queue, Progress Reel.
   - `board`: live post stream across channels.
   - `members`: roster grouped by role with state, model/effort, spend, and unread/owed counts.
   - `transcript [name]`: member turn history.
+  - `profile <member> <path>`: attach a writable external `omp-autobio` `WHOAMI.md` to an idle or stopped member's existing thread.
 - **Web board (opt-in, read-only):** `/swarm-ui [status|start [port]|open|stop]` or launch with `OMP_SWARM_UI=1`.
   - Displays Overview, optional Narrator page (`view.html`), Board, Members, Graph, Transcripts, Raw JSON, and safe file previews under `<swarm_dir>` or `OMP_SWARM_UI_ROOTS`.
 
@@ -83,8 +84,8 @@ Only the coordinator may add system roles. Both get `wake_mode: "anything"`, see
 
 - **Call rules:**
   - Omit `name` (auto-assigned; `narrator-2`/`monitor-2` after a kill).
-  - Optional: `brief`, `model`, `effort`.
-  - Forbidden: `n`, `tasks`, `fork`, `channels`, `workspace`, `autobio`.
+  - Optional: `brief`, `model`, `effort`, `autobio`, `profile`, and archived `fork` (`prev/<name>`, `g<N>/<name>`, `<session_id>:g<N>/<name>` — e.g. `fork: "prev/monitor", profile: "keep"`).
+  - Forbidden: `n`, `tasks`, `channels`, `workspace`, and same-generation / coordinator `fork`.
   - Limit: at most **one live** narrator and **one live** monitor at a time.
 - **`narrator`:** Read-only on the board and project; writes only `view.json` (+ optional `view.html`) in `<swarm_dir>` and `prefs.md` in `DEFAULTS_DIR`; cannot post or run background jobs; wakes on all posts including `[done]`.
 - **`monitor`:** Periodic watchdog (`bash`, `read_board`, `post_message`); ticks via background sleep (honors interval in `brief`, else ~180 s), goes dormant when idle, cancels on `finish`.

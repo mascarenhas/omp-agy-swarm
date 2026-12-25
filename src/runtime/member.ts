@@ -16,7 +16,7 @@ import { ActivityTracker } from "./activity.ts";
 import type { PendingSwitch, WorkerSession } from "./ports.ts";
 
 export type Phase = "stopped" | "starting" | "working" | "switching" | "idle" | "killed";
-export type OpKind = "start" | "revive" | "switch" | "kill" | "merge";
+export type OpKind = "start" | "revive" | "switch" | "kill" | "merge" | "profile";
 
 /** One asynchronous lifecycle step; at most one per member (§3.4). */
 export interface Op {
@@ -24,6 +24,8 @@ export interface Op {
 	readonly gen: number;
 	cancelled: boolean;
 	disposal?: Promise<void>;
+	/** Canonical external profile path reserved synchronously while an attach op is in flight. */
+	reservedProfilePath?: string;
 	readonly abort: AbortController;
 }
 
@@ -113,7 +115,11 @@ export class Member {
 	briefPresented = false;
 	autobio = false;
 	inheritedPrefix = false;
+	profileName = "";
+	profilePath = "";
+	briefInContract = false;
 	forkPinEntryId = "";
+	mergeFromEntryId = "";
 	channels: StoredSet = null;
 	sessionFile: string | null = null;
 	workspace: WorkspaceRecord;
@@ -318,7 +324,13 @@ export class Member {
 			if (this.task) r.task = this.task;
 			if (this.autobio) r.autobio = true;
 			if (this.inheritedPrefix) r.inherited_prefix = true;
+			if (this.profileName && this.profilePath) {
+				r.profile_name = this.profileName;
+				r.profile_path = this.profilePath;
+			}
+			if (this.briefInContract) r.brief_in_contract = true;
 			if (this.forkPinEntryId) r.fork_pin_entry_id = this.forkPinEntryId;
+			if (this.mergeFromEntryId) r.merge_from_entry_id = this.mergeFromEntryId;
 			r.killed_at = this.killedAt;
 			r.failure = this.failure;
 		}
@@ -354,7 +366,20 @@ export function memberFromRecord(name: string, rec: MemberRecord): Member {
 	m.briefPresented = rec.brief_presented === true;
 	m.autobio = rec.autobio === true;
 	m.inheritedPrefix = rec.inherited_prefix === true;
+	if (
+		m.autobio &&
+		!m.inheritedPrefix &&
+		typeof rec.profile_name === "string" &&
+		rec.profile_name.trim().length > 0 &&
+		typeof rec.profile_path === "string" &&
+		rec.profile_path.trim().length > 0
+	) {
+		m.profileName = rec.profile_name.trim();
+		m.profilePath = rec.profile_path.trim();
+	}
+	m.briefInContract = rec.brief_in_contract === true;
 	m.forkPinEntryId = typeof rec.fork_pin_entry_id === "string" ? rec.fork_pin_entry_id : "";
+	m.mergeFromEntryId = typeof rec.merge_from_entry_id === "string" ? rec.merge_from_entry_id : "";
 	m.channels = Array.isArray(rec.channels) ? rec.channels : null;
 	m.sessionFile = typeof rec.session_file === "string" ? rec.session_file : null;
 	m.restoreReadState(rec);

@@ -80,6 +80,10 @@ When available, pass `autobio: true` on `lead`s, `reviewer`s, and forked helpers
   - Returns a compressed first-person post-fork (or full) trajectory summary to the caller only; **moves no files** (integrate via `inherit` or `git cherry-pick <base>..<branch>`).
   - `kill: true` kills the member only after a non-empty summary (also accepts `keep_workspace: true` or `discard_ignored: true`).
   - If refused with `"still working"` right after `[done]`, run `sleep 10 &`, end your turn, and retry on wake.
+- **Persistent identity profiles (`profile`, coordinator-only):**
+  - Bind an external writable `WHOAMI.md` on `add` (`profile: "~/.<name>/WHOAMI.md"`, implies `autobio: true`; works on any role including `narrator` and `monitor`; cannot combine with `n`/`tasks`; at most one active member per swarm per profile file). The member keeps `autobio_profile` write access and receives the swarm brief as a regular Turn-1 message.
+  - Attach in place to an existing idle or stopped member's current thread with `swarm{action:"profile", name:"<member>", profile:"~/.<name>/WHOAMI.md"}` (or operator `/swarm profile <member> <path>`). Existing memories stay intact; live idle sessions reload cleanly on the same transcript.
+  - **Clean continuation across swarms:** combine `fork: "prev/<name>"` (or `g<N>/<name>`) with `profile: "keep"` (carries forward the archived member's recorded `profile`) or an explicit `profile` path to start a new thread continuing the original with all prior memories intact, writable `WHOAMI.md`, **no** pinned `autobio-pin` barrier, and the new brief as a regular Turn-1 message. (Omitting `profile` on `fork` remains a read-only braided-vine helper fork.)
 - **Multi-phase swarms:** `swarm{action:"new", title?, abandon?}` archives the swarm in place (keeping logs, transcripts, worktrees) and opens a clean board.
   Coordinator-only archived forks: `prev/<name>`, `g<N>/<name>`, `<session_id>:g<N>/<name>` (see `archived_generations` in `status`).
 

@@ -21,12 +21,11 @@ export function isTerminalWorkerReport(text: string): boolean {
 	return TERMINAL_WORKER_REPORT_RE.test(text.trimStart());
 }
 
-/** Whether an autobio worker stopped cleanly to obey a mid-loop `autobio-nudge` pause aside. */
+/** Whether an autobio member stopped cleanly to obey a mid-loop `autobio-nudge` pause aside. */
 function isFoldPauseEligible(m: Member, runId: number, stop: string | undefined, nudged: boolean): boolean {
 	return (
 		nudged &&
 		m.autobio &&
-		m.isTask &&
 		stop === "stop" &&
 		m.stats.posts === m.postsAtAutobioNudge &&
 		!(m.terminalReportRunId === runId && m.terminalReportEpoch === m.workEpoch)
@@ -64,7 +63,7 @@ export function onWorkerEvent(rt: SwarmRuntime, m: Member, gen: number, ev: Work
 		return;
 	}
 	if (msg?.role === "custom" && msg.customType === "autobio-nudge") {
-		if (ev.type === "message_end" && m.autobio && m.isTask) {
+		if (ev.type === "message_end" && m.autobio) {
 			m.autobioNudgeRunId = m.runId;
 			m.postsAtAutobioNudge = m.stats.posts;
 		}

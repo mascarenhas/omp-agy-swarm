@@ -1851,4 +1851,322 @@ const D20: Scenario = {
 	},
 };
 
-export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19, D20];
+// D21 — v0.8.0: in-place `swarm{action:"profile"}` on an existing forked reviewer and a plain
+// non-autobio `monitor`, followed by `swarm{action:"new"}` + clean continuation (`fork:"prev/..."`,
+// `profile:"keep"`) with zero new `autobio-pin`, writable `readOnly=false`, brief as Turn-1, and
+// `merge` scoped to the new generation via `merge_from_entry_id`.
+const D21: Scenario = {
+	id: "D21",
+	title: "in-place profile attach on forked reviewer & monitor + clean cross-gen continuation (profile:keep)",
+	setup: c => {
+		const mainProfile = join(c.T, "main-whoami.md");
+		const asterProfile = join(c.T, "aster-whoami.md");
+		const watchdogProfile = join(c.T, "watchdog-whoami.md");
+		writeFileSync(mainProfile, '---\nname: cassini\ndescription: "Coordinator Cassini"\n---\n\nI am Cassini.\n', { mode: 0o600 });
+		writeFileSync(asterProfile, '---\nname: aster\ndescription: "Persistent reviewer Aster"\n---\n\nI am Aster. CORE-BRIEF-MARKER-42\n', { mode: 0o600 });
+		writeFileSync(watchdogProfile, '---\nname: watchdog\ndescription: "Persistent monitor Watchdog"\n---\n\nI am Watchdog. CORE-BRIEF-MARKER-42\n', { mode: 0o600 });
+	},
+	script: c => {
+		const asterProfile = join(c.T, "aster-whoami.md");
+		const watchdogProfile = join(c.T, "watchdog-whoami.md");
+		const NOT_WORKER = "You are `(rev-astra|monitor|aster)`";
+		return {
+			coord: {
+				rules: [
+					// Gen 2 aster: call autobio_fold, then post done.
+					{
+						when: "Continuing your conversation from `g1/rev-astra`",
+						whenAny: "You are `aster`",
+						times: 1,
+						reply: { tools: [tool("autobio_fold", { force: true })] },
+					},
+					{
+						when: "FAKE-FOLD-OK.*readOnly=false.*profile=aster",
+						whenAny: "You are `aster`",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D21-GEN2-ASTER-OK" })] },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "You are `aster`",
+						reply: { text: "Gen 2 aster standing by." },
+					},
+					// Gen 1 rev-astra: turn 1 post initial ready; turn 2 (after in-place profile attach) call autobio_fold and report!
+					{
+						when: "pinned in your fork identity marker",
+						whenAny: "You are `rev-astra`",
+						whenNot: "You are `aster`",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator D21-GEN1-READY" })] },
+					},
+					{
+						when: "New on the board for you \\(rev-astra\\)[\\s\\S]*D21-CHECK-PROFILE",
+						whenAny: "You are `rev-astra`",
+						whenNot: "You are `aster`",
+						times: 1,
+						reply: { tools: [tool("autobio_fold", { force: true })] },
+					},
+					{
+						when: "FAKE-FOLD-OK.*readOnly=false.*profile=aster",
+						whenAny: "You are `rev-astra`",
+						whenNot: "You are `aster`",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator [done] D21-GEN1-ASTER-ATTACHED" })] },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "You are `rev-astra`",
+						whenNot: "You are `aster`",
+						reply: { text: "Gen 1 rev-astra standing by." },
+					},
+					// Gen 2 monitor: call autobio_fold and post confirmation.
+					{
+						when: "Continuing your conversation from `g1/monitor`",
+						whenAny: "You are `monitor`",
+						times: 1,
+						reply: { tools: [tool("autobio_fold", { force: true })] },
+					},
+					{
+						when: "FAKE-FOLD-OK.*readOnly=false.*profile=watchdog",
+						whenAny: "D21-GEN2-MON-BRIEF[\\s\\S]*You are `monitor`|You are `monitor`[\\s\\S]*D21-GEN2-MON-BRIEF",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator D21-GEN2-MON-OK" })] },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "You are `monitor`[\\s\\S]*D21-GEN2-MON-BRIEF",
+						reply: { text: "Gen 2 monitor standing by." },
+					},
+					// Gen 1 monitor: turn 1 idle silently; after profile attach + mention, call autobio_fold and post!
+					{
+						when: "New on the board for you \\(monitor\\)[\\s\\S]*D21-MON-CHECK",
+						whenAny: "You are `monitor`",
+						whenNot: "D21-GEN2-MON-BRIEF",
+						times: 1,
+						reply: { tools: [tool("autobio_fold", { force: true })] },
+					},
+					{
+						when: "FAKE-FOLD-OK.*readOnly=false.*profile=watchdog",
+						whenAny: "You are `monitor`",
+						whenNot: "D21-GEN2-MON-BRIEF",
+						times: 1,
+						reply: { tools: [tool("post_message", { text: "@coordinator D21-GEN1-MON-ATTACHED" })] },
+					},
+					{
+						when: "You are `monitor`",
+						whenNot: "D21-GEN2-MON-BRIEF",
+						reply: { text: "Gen 1 monitor dormant." },
+					},
+					{
+						when: '"channel":"main"',
+						whenAny: "You are `monitor`",
+						reply: { text: "Monitor standing by." },
+					},
+					{
+						when: "New on the board for you \\(monitor\\)",
+						reply: { text: "Monitor idle." },
+					},
+					// Coordinator rules (strictly guarded against matching worker turns):
+					{
+						when: '^tool: \\{"completion":"accepted"',
+						whenAny: '"merged":"aster"',
+						reply: { text: "D21 complete." },
+					},
+					{
+						when: '^tool: \\{"merged":"aster"',
+						whenAny: '"generation":2',
+						times: 1,
+						reply: finish("d21 gen 2 complete"),
+					},
+					// Retry merge if aster was still settling when Gen 2 posts arrived.
+					{
+						when: '"error":"aster is still working',
+						whenNot: NOT_WORKER,
+						reply: { text: "WAITING" },
+					},
+					{
+						when: LATER,
+						whenAny: "D21-GEN2-ASTER-OK[\\s\\S]*D21-GEN2-MON-OK|D21-GEN2-MON-OK[\\s\\S]*D21-GEN2-ASTER-OK",
+						whenNot: `"merged":"aster"|"error":"Cannot finish:|${NOT_WORKER}`,
+						reply: { tools: [tool("swarm", { action: "merge", name: "aster", budget_tokens: 1500 })] },
+					},
+					{
+						when: '^tool: \\{"generation":2',
+						whenNot: `D21-GEN2-ASTER-BRIEF|${NOT_WORKER}`,
+						times: 1,
+						reply: {
+							tools: [
+								tool("swarm", {
+									action: "add",
+									role: "reviewer",
+									name: "aster",
+									fork: "prev/rev-astra",
+									profile: "keep",
+									brief: "D21-GEN2-ASTER-BRIEF: verify clean continuation.",
+								}),
+								tool("swarm", {
+									action: "add",
+									role: "monitor",
+									fork: "prev/monitor",
+									profile: "keep",
+									brief: "D21-GEN2-MON-BRIEF: verify monitor continuation.",
+								}),
+							],
+						},
+					},
+					{
+						when: '^tool: \\{"completion":"accepted"',
+						whenNot: `"generation":2|${NOT_WORKER}`,
+						times: 1,
+						reply: { tools: [tool("swarm", { action: "new", title: "D21 Gen 2" })] },
+					},
+					{
+						when: "New on the board for you \\(coordinator\\)",
+						whenAny: "D21-GEN1-ASTER-ATTACHED[\\s\\S]*D21-GEN1-MON-ATTACHED|D21-GEN1-MON-ATTACHED[\\s\\S]*D21-GEN1-ASTER-ATTACHED",
+						whenNot: `"generation":2|D21-GEN2-ASTER-BRIEF|"error":"Cannot finish:|${NOT_WORKER}`,
+						reply: finish("d21 gen 1 attached"),
+					},
+					// Step 3 (Gen 1): once both profiles attached, wake rev-astra and monitor to verify autobio_fold.
+					{
+						when: '"profile_name":"watchdog"',
+						whenAny: '"profile_name":"aster"',
+						whenNot: `D21-CHECK-PROFILE|${NOT_WORKER}`,
+						times: 1,
+						reply: {
+							tools: [
+								tool("post_message", { text: "@rev-astra D21-CHECK-PROFILE call autobio_fold" }),
+								tool("post_message", { text: "@monitor D21-MON-CHECK call autobio_fold" }),
+							],
+						},
+					},
+					// Retry monitor profile attach if monitor was still finishing its wake on #3.
+					{
+						when: '"error":"monitor is working; attach the profile',
+						whenNot: NOT_WORKER,
+						reply: { tools: [tool("swarm", { action: "profile", name: "monitor", profile: watchdogProfile })] },
+					},
+					// Step 2 (Gen 1): after rev-astra profile attached (and reloaded), attach monitor profile in place.
+					{
+						when: '"profile_name":"aster"',
+						whenNot: `"profile_name":"watchdog"|"generation":2|${NOT_WORKER}`,
+						times: 1,
+						reply: {
+							tools: [tool("swarm", { action: "profile", name: "monitor", profile: watchdogProfile })],
+						},
+					},
+					// Retry rev-astra profile attach if rev-astra was still closing its turn.
+					{
+						when: '"error":"rev-astra is working; attach the profile',
+						whenNot: NOT_WORKER,
+						reply: { tools: [tool("swarm", { action: "profile", name: "rev-astra", profile: asterProfile })] },
+					},
+					// Step 1 (Gen 1): once rev-astra posts D21-GEN1-READY, attach aster's profile in place.
+					{
+						when: LATER,
+						whenAny: "D21-GEN1-READY",
+						whenNot: `"profile_name":"aster"|"generation":2|${NOT_WORKER}`,
+						times: 1,
+						reply: {
+							tools: [tool("swarm", { action: "profile", name: "rev-astra", profile: asterProfile })],
+						},
+					},
+					{
+						when: REFUSED,
+						whenNot: NOT_WORKER,
+						reply: { text: "WAITING" },
+					},
+					{
+						when: '^tool:.*"autobio_active":true',
+						whenNot: NOT_WORKER,
+						times: 1,
+						reply: {
+							tools: [
+								tool("swarm", {
+									action: "add",
+									role: "reviewer",
+									name: "rev-astra",
+									fork: "coordinator",
+									autobio: true,
+									brief: "D21-GEN1-ASTER-TASK: report initial readiness.",
+								}),
+								tool("swarm", {
+									action: "add",
+									role: "monitor",
+									brief: "D21-GEN1-MON-TASK: stay dormant until pinged.",
+								}),
+							],
+						},
+					},
+					rest,
+				],
+				default: { tools: [tool("swarm", { action: "status" })] },
+			},
+		};
+	},
+	runs: [
+		{
+			prompt: "attach persistent profiles in place and continue cleanly into generation 2",
+			pluginArgs: ["--no-extensions", "-e", REPO, "-e", FAKE_AUTOBIO],
+			env: c => ({ FAKE_AUTOBIO_MAIN_PROFILE: join(c.T, "main-whoami.md") }),
+		},
+	],
+	check: (c, k) => {
+		const asterProfile = realpathSync(join(c.T, "aster-whoami.md"));
+		const watchdogProfile = realpathSync(join(c.T, "watchdog-whoami.md"));
+		k.ok(existsSync(asterProfile), "external aster WHOAMI.md preserved on disk");
+		k.ok(existsSync(watchdogProfile), "external watchdog WHOAMI.md preserved on disk");
+
+		const g1Roster = roster(c);
+		k.eq(g1Roster["rev-astra"]?.profile_name, "aster", "Gen 1 rev-astra bound to aster profile");
+		k.eq(g1Roster["rev-astra"]?.profile_path, asterProfile, "Gen 1 rev-astra profile_path persisted");
+		k.eq(g1Roster["rev-astra"]?.inherited_prefix, undefined, "Gen 1 rev-astra cleared inherited_prefix");
+		k.eq(g1Roster.monitor?.autobio, true, "Gen 1 monitor enabled autobio in place");
+		k.eq(g1Roster.monitor?.profile_name, "watchdog", "Gen 1 monitor bound to watchdog profile");
+		k.ok(!existsSync(join(c.swarm, "forks", "rev-astra.json")), "stale Gen 1 fork snapshot removed after in-place profile attach");
+
+		const gen2Dir = join(c.swarm, "swarms", "2");
+		k.ok(existsSync(gen2Dir), "Gen 2 directory exists");
+		const board2 = readFileSync(join(gen2Dir, "board.jsonl"), "utf8");
+		k.ok(board2.includes("D21-GEN2-ASTER-OK"), "Gen 2 aster verified readOnly=false and profile=aster");
+		k.ok(board2.includes("D21-GEN2-MON-OK"), "Gen 2 monitor verified readOnly=false and profile=watchdog");
+
+		const g2Roster = (JSON.parse(readFileSync(join(gen2Dir, "members.json"), "utf8")) as { members: Record<string, Record<string, unknown>> }).members;
+		k.eq(g2Roster.aster?.profile_name, "aster", "Gen 2 aster kept profile_name");
+		k.eq(g2Roster.aster?.profile_path, asterProfile, "Gen 2 aster kept profile_path");
+		k.eq(g2Roster.aster?.inherited_prefix, undefined, "Gen 2 aster is not an inherited-prefix fork");
+		k.eq(g2Roster.aster?.fork_pin_entry_id, undefined, "Gen 2 aster has no new fork_pin_entry_id");
+		k.ok(typeof g2Roster.aster?.merge_from_entry_id === "string" && g2Roster.aster.merge_from_entry_id.length > 0, "Gen 2 aster recorded merge_from_entry_id");
+		k.eq(g2Roster.monitor?.profile_name, "watchdog", "Gen 2 monitor kept watchdog profile");
+
+		// Verify zero new `autobio-pin` appended after `merge_from_entry_id` on Gen 2 aster's transcript!
+		const g2AsterFile = join(gen2Dir, "sessions", String(g2Roster.aster?.session_file ?? ""));
+		const entries = readFileSync(g2AsterFile, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l) as { id?: string; type?: string; customType?: string });
+		const mergeIdx = entries.findIndex(e => e.id === g2Roster.aster?.merge_from_entry_id);
+		k.ok(mergeIdx > 0, "merge_from_entry_id present in Gen 2 aster transcript");
+		const pinsAfterCont = entries.slice(mergeIdx + 1).filter(e => e.type === "custom_message" && e.customType === "autobio-pin");
+		k.eq(pinsAfterCont.length, 0, "zero autobio-pin barriers added on clean continuation");
+
+		// Verify Gen 2 finished cleanly and merge summary was bounded to Gen 2 via merge_from_entry_id.
+		const gen2Metrics = readJson<{ outcome?: { value?: string } }>(join(gen2Dir, "metrics.json"));
+		k.eq(gen2Metrics?.outcome?.value, "complete", "Gen 2 completed cleanly");
+		const coordFile = readdirSync(c.sessions).find(f => f.endsWith(".jsonl"));
+		k.ok(!!coordFile, "coordinator session transcript exists");
+		type Entry = { message?: { role?: string; toolName?: string; content?: { text?: string }[] } };
+		const mergeResult = coordFile
+			? readFileSync(join(c.sessions, coordFile), "utf8")
+					.split("\n")
+					.filter(Boolean)
+					.map(l => JSON.parse(l) as Entry)
+					.filter(e => e.message?.role === "toolResult" && e.message.toolName === "swarm")
+					.map(e => JSON.parse(e.message?.content?.[0]?.text ?? "{}") as { merged?: string; from_entry_id?: string; summary?: string })
+					.find(x => x.merged === "aster")
+			: undefined;
+		k.ok(!!mergeResult, "coordinator received merge result for Gen 2 aster");
+		k.eq(mergeResult?.from_entry_id, g2Roster.aster?.merge_from_entry_id, "Gen 2 merge starts at merge_from_entry_id");
+		k.ok(mergeResult?.summary?.includes("D21-GEN2-ASTER-BRIEF") ?? false, "Gen 2 merge includes Gen 2 brief");
+		k.ok(mergeResult?.summary?.includes("D21-GEN2-ASTER-OK") ?? false, "Gen 2 merge includes Gen 2 work");
+		k.ok(!(mergeResult?.summary?.includes("D21-GEN1-READY") ?? true), "Gen 2 merge excludes Gen 1 pre-continuation turns");
+	},
+};
+
+export const DETERMINISTIC: Scenario[] = [D0a, D0b, D0c, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19, D20, D21];

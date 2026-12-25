@@ -47,7 +47,7 @@ export interface MainToolHost {
 	refusal(sid: string): string | undefined;
 }
 
-const EXEC_ACTIONS: Readonly<Record<string, true>> = { add: true, revive: true, kill: true, new: true, finish: true };
+const EXEC_ACTIONS: Readonly<Record<string, true>> = { add: true, revive: true, kill: true, new: true, finish: true, profile: true };
 const READ_ACTIONS: Readonly<Record<string, true>> = { status: true, models: true };
 
 export function swarmApproval(cwd: () => string) {
@@ -66,9 +66,11 @@ export function swarmApproval(cwd: () => string) {
 					? `starts unattended agents that run with all their tools auto-approved in ${cwd()}`
 					: action === "kill"
 						? "stops a member permanently and may remove its git worktree"
-						: action === "new"
-							? "archives the current swarm and starts a fresh empty board and roster"
-							: "ends the swarm's work and may cancel running members";
+						: action === "profile"
+							? "binds a writable external omp-autobio identity profile to a member (reloading an idle session)"
+							: action === "new"
+								? "archives the current swarm and starts a fresh empty board and roster"
+								: "ends the swarm's work and may cancel running members";
 			return { tier: "exec", reason };
 		}
 		return "write";

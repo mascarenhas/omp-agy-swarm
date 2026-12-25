@@ -1,9 +1,9 @@
 // Integration harness: a real SwarmRuntime over scripted worker sessions and a fake main binding.
 // Coordinator tool calls go through the real ops with the main-session receipts emulated.
 
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
 import { readEnv, type SwarmEnv, TIMING } from "../../src/env.ts";
 import type {
@@ -101,6 +101,7 @@ export class FakeBinding implements CoordinatorPort {
 	onWake: ((m: CustomWakeMessage) => void) | undefined;
 	autobio = false;
 	autobioIsActive = false;
+	autobioProfile: string | undefined;
 
 	constructor(sid: string, mode: "tui" | "rpc" | "print" | "json", cwd: string) {
 		this.sessionId = sid;
@@ -137,6 +138,40 @@ export class FakeBinding implements CoordinatorPort {
 	}
 	autobioActive(): boolean {
 		return this.autobio && this.autobioIsActive;
+	}
+	autobioProfilePath(): string | undefined {
+		return this.autobioProfile;
+	}
+	validateAutobioProfile(spec: string, cwd: string): { name: string; path: string } | { error: string } {
+		const trimmed = spec.trim();
+		if (!trimmed) return { error: "profile path is required" };
+		const expanded = trimmed === "~" || trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(1)) : trimmed;
+		const candidate = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
+		let canonical: string;
+		try {
+			const st = lstatSync(candidate);
+			if (st.isSymbolicLink()) return { error: `autobio profile must be a regular file, not a symlink: ${candidate}` };
+			if (!st.isFile()) return { error: `autobio profile is not a regular file: ${candidate}` };
+			canonical = realpathSync(candidate);
+		} catch (err) {
+			return { error: `autobio profile unavailable (${candidate}): ${err instanceof Error ? err.message : String(err)}` };
+		}
+		const raw = readFileSync(canonical, "utf8").replace(/\r\n?/g, "\n");
+		const end = raw.startsWith("---\n") ? raw.indexOf("\n---", 3) : -1;
+		if (end < 0) return { error: `autobio profile invalid (${canonical}): missing YAML frontmatter` };
+		const fm = raw.slice(4, end);
+		const body = raw.slice(end + 4).trim();
+		const nameM = /^name:\s*"?([^"\n]+)"?\s*$/m.exec(fm);
+		const descM = /^description:\s*"?([^"\n]+)"?\s*$/m.exec(fm);
+		const name = nameM?.[1]?.trim() ?? "";
+		const desc = descM?.[1]?.trim() ?? "";
+		if (!name || !desc || !body) {
+			return { error: `autobio profile invalid (${canonical}): frontmatter requires non-empty name, description, and body` };
+		}
+		if (name.toLowerCase() === "main" || name.toLowerCase() === "sub") {
+			return { error: `autobio profile invalid (${canonical}): unsupported profile name "${name}"` };
+		}
+		return { name, path: canonical };
 	}
 	autobioTransportError(model: ModelInfo | undefined): string | undefined {
 		if (!model) return undefined;

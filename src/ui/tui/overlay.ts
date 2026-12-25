@@ -110,8 +110,13 @@ export class SwarmOverlay implements ViewHost {
 			() => tabs(TABS, active(), view => {
 				if (view !== this.#active) this.interact(this.#views[this.#active], () => this.#show(view));
 			}),
-			// The host focuses this page. TSP focuses its first input without changing program focus.
-			() => field()?.native(),
+			// The host marks custom overlays `ownsKeys = true` (omp 19.8.14+); yield key ownership
+			// while a transient Capture input is active so Tern focuses the field and draws its caret.
+			() => {
+				const current = field();
+				content.ownsKeys = !current;
+				return current?.native();
+			},
 			() => !nativeSupports("overlay") && help()
 				? text("inline-help", `Swarm keys\n${NATIVE_HELP}`, undefined, "omp.swarm.help")
 				: this.#views[active()].native(revision),
