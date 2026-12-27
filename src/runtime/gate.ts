@@ -1,7 +1,7 @@
 // Completion, the headless stop-gate, the one quiescence wake and the progress budgets (§7,
 // SW-03). Completion is derived from the board each time; nothing is stored separately.
 
-import { channelMentions, mentionsOf } from "../board/channels.ts";
+import { mentionsNobody } from "../board/channels.ts";
 import { LIMITS, TIMING } from "../env.ts";
 import { pageFloor, reconcile, release } from "./delivery.ts";
 import { type Delivery, type Member, nextDeliveryId, type ReminderKey } from "./member.ts";
@@ -66,11 +66,6 @@ export function doneMarker(rt: SwarmRuntime): DoneMarker | undefined {
 		if (mentionsNobody(msg.text, names)) return { seq: msg.seq, abandoned: msg.finish?.abandon === true };
 	}
 	return undefined;
-}
-
-export function mentionsNobody(text: string, names: readonly string[]): boolean {
-	const m = mentionsOf(text, names);
-	return m.mentions.length === 0 && !m.all && channelMentions(text).length === 0;
 }
 
 export function completionCurrent(rt: SwarmRuntime): boolean {

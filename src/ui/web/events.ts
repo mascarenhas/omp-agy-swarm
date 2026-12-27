@@ -25,6 +25,11 @@ export class EventStreams {
 		this.#state = state;
 	}
 
+	/** Streams open now. */
+	get size(): number {
+		return this.#clients.size;
+	}
+
 	/** A stream that starts with the current tick, or undefined when too many are open. */
 	open(): ReadableStream<Uint8Array> | undefined {
 		if (this.#clients.size >= LIMITS.webStreams) return undefined;

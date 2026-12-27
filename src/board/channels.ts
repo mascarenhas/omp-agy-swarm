@@ -65,6 +65,12 @@ export function channelMentions(text: string): string[] {
 	return [...out];
 }
 
+/** Whether `text` calls none of `names`, nor everyone, nor a channel. A `[done]` that does ends the work. */
+export function mentionsNobody(text: string, names: readonly string[]): boolean {
+	const m = mentionsOf(text, names);
+	return m.mentions.length === 0 && !m.all && channelMentions(text).length === 0;
+}
+
 export function channelOf(m: { channel?: unknown }): string {
 	return typeof m.channel === "string" && m.channel ? m.channel : MAIN;
 }

@@ -1,9 +1,10 @@
 {
   "name": "omp-agy-swarm",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "Multi-agent swarm extension for omp: parallel worker sessions collaborating on a shared message board, with a native TUI board and an opt-in web board.",
+  "bin": { "omp-swarm-ui": "./bin/omp-swarm-ui.ts" },
   "omp": { "extensions": ["./src/index.ts"] },
   "pi": { "extensions": ["./src/index.ts"] },
   "peerDependencies": { "@oh-my-pi/pi-coding-agent": "19.8.14" },

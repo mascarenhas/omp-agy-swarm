@@ -1,0 +1,132 @@
+/* The catalog of swarms. Tokens and shared parts come from base.css. */
+
+/* The board is a fixed frame with its own scrollers; the catalog is an ordinary page. */
+body.catalog { display: block; height: auto; min-height: 100dvh; padding-bottom: 0; overflow: visible; }
+.catalog .bar, .catalog main { max-width: 1180px; margin: 0 auto; }
+.catalog .bar { grid-template-columns: auto minmax(0, 1fr) auto; padding: .8rem 1.2rem .5rem; }
+.catalog .heading h1 { font-size: 1.35rem; }
+.catalog .heading p { font-size: .9rem; }
+.catalog main { padding: .4rem 1.2rem 3rem; border: 0; }
+.shore {
+	height: 18px;
+	background: linear-gradient(var(--water), var(--page));
+	mask: url("/assets/wave.svg") 0 0 / 48px 8px repeat-x, linear-gradient(#000 0 0) 0 7px / 100% 100% no-repeat;
+}
+
+/* --- Filters --------------------------------------------------------------------------------- */
+
+.catalog-filters { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem .7rem; padding: .7rem 0; font-size: .92rem; }
+/* Wide enough that only the two menus share its line. */
+.catalog-filters input[type="search"] { flex: 1 1 calc(100% - 28rem); min-width: 0; }
+.catalog-filters select { max-width: 15rem; }
+.catalog-filters button { white-space: nowrap; }
+.catalog-filters .check { margin-left: auto; }
+.showing { min-height: 1.5rem; margin-bottom: .4rem; color: var(--faint); font-size: .88rem; font-variant-numeric: tabular-nums; }
+.problem { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; margin: .3rem 0 .8rem; padding: .7rem 1rem; border-radius: 12px; background: var(--alarm-wash); color: var(--alarm); }
+.problem button { color: var(--ink); }
+
+/* --- Cards ----------------------------------------------------------------------------------- */
+
+.swarms { display: grid; gap: .8rem; }
+.swarms[aria-busy="true"] { opacity: .55; }
+.swarm {
+	position: relative;
+	isolation: isolate;
+	display: grid;
+	grid-template-columns: 44px minmax(0, 1fr) auto;
+	gap: .3rem 1rem;
+	padding: 1rem 1.1rem;
+	border-radius: 14px;
+	background: var(--paper);
+	box-shadow: var(--shadow);
+}
+.swarm:has(.swarm-link:hover) { box-shadow: 0 0 0 1px var(--water-ink), var(--shadow); }
+.swarm > .avatar { width: 44px; height: 44px; }
+.swarm-title { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .6rem; }
+.swarm h2 { min-width: 0; font-size: 1.1rem; overflow-wrap: anywhere; }
+.swarm-link { color: inherit; text-decoration: none; }
+/* The whole card opens the swarm; controls inside it sit above this. */
+.swarm-link::after { content: ""; position: absolute; inset: 0; border-radius: 14px; }
+.swarm-link:focus-visible { outline: none; }
+.swarm-link:focus-visible::after { outline: 2px solid var(--water-ink); outline-offset: 2px; }
+.swarm .badge { white-space: nowrap; }
+.badge.live { background: var(--water-ink); color: var(--on-water); }
+.badge.partial { background: var(--alarm-wash); color: var(--alarm); }
+.swarm-summary {
+	margin-top: .2rem;
+	max-width: 78ch;
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+}
+.swarm-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .9rem; margin-top: .45rem; color: var(--faint); font-size: .88rem; }
+.swarm-facts > * { min-width: 0; overflow-wrap: anywhere; }
+.swarm-project { color: var(--water-ink); font-weight: 650; }
+.figures { display: grid; grid-template-columns: repeat(3, minmax(4.2rem, auto)); gap: 0 1.1rem; align-content: start; text-align: right; font-variant-numeric: tabular-nums; }
+.figures > div { display: flex; flex-direction: column-reverse; }
+.figures dt { color: var(--faint); font-size: .78rem; }
+.figures dd { font-size: 1.05rem; font-weight: 650; }
+
+/* --- Generations ----------------------------------------------------------------------------- */
+
+.swarm-gens { grid-column: 2 / -1; position: relative; z-index: 1; justify-self: start; max-width: 100%; }
+.swarm-gens[data-open] { justify-self: stretch; }
+.gens-toggle { margin: .3rem 0 0 -.7rem; font-size: .9rem; font-weight: 650; }
+.gens-toggle::before { content: "▸ "; }
+.gens-toggle[aria-expanded="true"]::before { content: "▾ "; }
+.gens { margin-top: .3rem; border-top: 1px solid var(--rule); }
+.gens li + li { border-top: 1px solid var(--rule); }
+.gen {
+	display: grid;
+	grid-template-columns: 2.6rem 7.5rem minmax(0, 1fr) 5.5rem 6.5rem;
+	align-items: center;
+	gap: .1rem .8rem;
+	padding: .5rem .6rem;
+	color: inherit;
+	font-size: .93rem;
+	font-variant-numeric: tabular-nums;
+	text-decoration: none;
+}
+.gen:hover { background: color-mix(in srgb, var(--water) 14%, transparent); }
+.gen:focus-visible { outline-offset: -2px; }
+.gen b { font-family: var(--mono); font-size: .92em; }
+.gen .badge { justify-self: start; }
+.gen-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gen-title small { margin-left: .5rem; color: var(--faint); }
+.gen-posts, .gen time { color: var(--faint); text-align: right; }
+/* Set only when older generations are why the group is listed. */
+.gen[data-hit] { background: color-mix(in srgb, var(--yuzu-c) 20%, transparent); }
+
+.nothing { padding: 2rem 1rem; text-align: center; color: var(--faint); }
+.nothing img { width: min(320px, 80%); height: auto; border-radius: 16px; }
+.nothing h2 { margin: 1rem 0 .3rem; color: var(--ink); }
+.nothing p { overflow-wrap: anywhere; }
+.nothing button { margin-top: 1rem; }
+
+@media (max-width: 860px) {
+	.catalog .bar { padding: .6rem .5rem .4rem max(.9rem, env(safe-area-inset-left)); }
+	.catalog .tools button { min-width: 44px; font-size: 1.1rem; }
+	.catalog .heading h1 { font-size: 1.15rem; }
+	.catalog .heading p { font-size: .82rem; white-space: normal; }
+	.catalog main { padding: .2rem .9rem calc(2rem + env(safe-area-inset-bottom)); }
+	.catalog-filters { gap: .5rem; }
+	.catalog-filters input[type="search"], .catalog-filters .segmented { flex: 1 1 100%; }
+	.catalog-filters select { flex: 1 1 8rem; min-width: 0; max-width: none; }
+	.catalog-filters .check { margin-left: 0; }
+	.catalog-filters .segmented button { flex: 1 1 auto; padding-inline: .4rem; }
+
+	.swarm { grid-template-columns: 40px minmax(0, 1fr); gap: .3rem .8rem; padding: .9rem; }
+	.swarm > .avatar { width: 40px; height: 40px; }
+	.swarm-summary { -webkit-line-clamp: 3; }
+	.figures { grid-column: 2; grid-template-columns: none; display: flex; flex-wrap: wrap; gap: .1rem .7rem; margin-top: .2rem; text-align: left; }
+	.figures > div { flex-direction: row-reverse; align-items: baseline; gap: .3rem; }
+	.figures dt { font-size: .82rem; text-transform: lowercase; }
+	.figures dd { font-size: .95rem; }
+	.swarm-gens { grid-column: 1 / -1; }
+	.gens-toggle { margin: .2rem 0 0 0; }
+	.gen { grid-template-columns: 2.4rem auto minmax(0, 1fr) auto; padding: .55rem .3rem; }
+	.gen-title { grid-row: 2; grid-column: 2 / -1; white-space: normal; overflow-wrap: anywhere; }
+	.gen-posts { text-align: left; }
+}

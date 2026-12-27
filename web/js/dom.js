@@ -81,6 +81,18 @@ export function refreshAgo() {
 	for (const el of document.querySelectorAll("time[data-ago]")) el.textContent = agoText(Number(el.dataset.ago));
 }
 
+/** Makes `el` step through the themes and name the current one. */
+export function bindTheme(el) {
+	const show = () => {
+		el.lastElementChild.textContent = `Theme: ${window.boardTheme.choice}`;
+	};
+	el.addEventListener("click", () => {
+		window.boardTheme.next();
+		show();
+	});
+	show();
+}
+
 /** Runs `change`, then puts `anchor` back where it was inside its scroller. */
 export function holdStill(scroller, anchor, change) {
 	const before = anchor?.getBoundingClientRect().top;

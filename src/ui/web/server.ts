@@ -1,9 +1,11 @@
-// The opt-in, read-only web board: loopback listener, with Host and Origin checks for
-// direct access, SSH port forwarding, and a Tailscale Serve HTTPS reverse proxy.
+// The read-only web board: loopback listener, with Host and Origin checks for direct access, SSH
+// port forwarding, and a Tailscale Serve HTTPS reverse proxy. `WebBoard` serves a session's own
+// swarm; the standalone viewer serves others through the same listener and `BoardHandler`.
 
 import { extname } from "node:path";
 import type { BoardMessage } from "../../board/types.ts";
 import { LIMITS, TIMING } from "../../env.ts";
+import type { BoardContext } from "../catalog.ts";
 import type { SwarmReadModel } from "../model.ts";
 import { canonicalRoots, safeRead } from "../view-files.ts";
 import { type Asset, loadAssets } from "./assets.ts";
@@ -15,9 +17,9 @@ const HTML = "text/html; charset=utf-8";
 const TEXT = "text/plain; charset=utf-8";
 const FRAME_TYPES: Readonly<Record<string, string>> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
 
-const NO_FRAMING = "frame-ancestors 'none'";
+export const NO_FRAMING = "frame-ancestors 'none'";
 /** Trusted Types with no policy: the browser itself refuses to turn a string into markup or script. */
-const BOARD_CSP = [
+export const BOARD_CSP = [
 	"default-src 'none'",
 	"script-src 'self'",
 	"style-src 'self'",
@@ -31,7 +33,7 @@ const BOARD_CSP = [
 	"require-trusted-types-for 'script'",
 	"trusted-types 'none'",
 ].join("; ");
-const NARRATOR_CSP = [
+export const NARRATOR_CSP = [
 	"sandbox allow-scripts",
 	"default-src 'none'",
 	"script-src 'unsafe-inline'",
@@ -86,51 +88,63 @@ function headersFor(type: string, csp = NO_FRAMING): Headers {
 	});
 }
 
-function refuse(status: number): Response {
+export function refuse(status: number): Response {
 	const headers = headersFor(TEXT);
 	if (status === 405) headers.set("Allow", "GET");
 	return new Response("request refused", { status, headers });
 }
 
-function json(body: string): Response {
+export function json(body: string): Response {
 	return new Response(body, { headers: headersFor("application/json; charset=utf-8") });
 }
 
 /** Cached but revalidated on every use, so an upgraded plugin never runs a stale script. */
-function serveAsset(req: Request, asset: Asset, csp: string): Response {
+export function serveAsset(req: Request, asset: Asset, csp: string): Response {
 	const headers = headersFor(asset.type, csp);
 	headers.set("Cache-Control", "no-cache");
 	headers.set("ETag", asset.etag);
 	return req.headers.get("if-none-match") === asset.etag ? new Response(null, { status: 304, headers }) : new Response(asset.body, { headers });
 }
 
-export interface WebBoardOptions {
-	webDir: string;
-	swarmDir: string;
-	extraRoots: readonly string[];
+/** Refuses what no route may answer: other methods, public Funnel traffic, foreign hosts and origins. */
+export function checkRequest(req: Request, port: number | undefined): Response | undefined {
+	if (req.method !== "GET") return refuse(405);
+	// Tailscale's proxy sets this header for public Funnel traffic, not tailnet Serve.
+	if (req.headers.has("tailscale-funnel-request")) return refuse(403);
+	const authority = req.headers.get("host") ?? "";
+	let scheme: Scheme = req.headers.get("x-forwarded-proto")?.toLowerCase() === "https" ? "https" : "http";
+	if (port === undefined || !isLoopbackAuthority(authority, port, scheme)) {
+		if (!isMagicDns(authority)) return refuse(421);
+		scheme = "https";
+	}
+	const origin = req.headers.get("origin");
+	return origin !== null && !matchesOrigin(origin, scheme, authority) ? refuse(403) : undefined;
 }
 
-export class WebBoard {
-	readonly #model: SwarmReadModel;
-	readonly #assets: ReadonlyMap<string, Asset>;
-	readonly #narratorHead: string;
-	readonly #roots: string[];
-	readonly #state: WebState;
-	readonly #events: EventStreams;
+/** A listener on 127.0.0.1 that serves `web/` and leaves every other request that passed the checks to `route`. */
+export abstract class LoopbackServer {
+	protected readonly assets: ReadonlyMap<string, Asset>;
+	/** What the narrator's page starts with: its `window.narrator`. */
+	protected readonly narratorHead: string;
 	#server: Bun.Server<undefined> | undefined;
 
-	constructor(model: SwarmReadModel, opts: WebBoardOptions) {
-		this.#model = model;
-		this.#assets = loadAssets(opts.webDir);
-		const bridge = this.#assets.get(NARRATOR_BRIDGE);
-		if (!bridge) throw new Error(`${NARRATOR_BRIDGE.slice(1)} not found in ${opts.webDir}`);
+	constructor(webDir: string) {
+		this.assets = loadAssets(webDir);
+		const bridge = this.assets.get(NARRATOR_BRIDGE);
+		if (!bridge) throw new Error(`${NARRATOR_BRIDGE.slice(1)} not found in ${webDir}`);
 		const script = new TextDecoder().decode(bridge.body);
 		if (/<\/script|<!--/i.test(script)) throw new Error(`${NARRATOR_BRIDGE.slice(1)} contains "</script" or "<!--" and cannot be inlined`);
-		this.#narratorHead = `<!doctype html><meta charset="utf-8"><script>${script}</script>\n`;
-		this.#roots = canonicalRoots([opts.swarmDir, ...opts.extraRoots]);
-		this.#state = new WebState(model, this.#roots);
-		this.#events = new EventStreams(model, this.#state);
+		this.narratorHead = `<!doctype html><meta charset="utf-8"><script>${script}</script>\n`;
 	}
+
+	/** The page at `/`. */
+	protected get home(): Asset {
+		return this.assets.get("/")!; // loadAssets requires it.
+	}
+
+	protected abstract route(req: Request, server: Bun.Server<undefined>, url: URL): Response;
+	/** Ends every open event stream and whatever feeds it. */
+	protected abstract closeBoards(): void;
 
 	get running(): boolean {
 		return !!this.#server;
@@ -145,14 +159,22 @@ export class WebBoard {
 			hostname: "127.0.0.1",
 			port,
 			development: false,
-			fetch: (req, server) => this.#handle(req, server),
+			reusePort: false, // Bun turns it on outside development: two boards would share a port and its requests.
+			fetch: (req, server) => {
+				const refusal = checkRequest(req, this.port);
+				if (refusal) return refusal;
+				const url = new URL(req.url);
+				if (url.pathname === "/") return serveAsset(req, this.home, BOARD_CSP);
+				const asset = this.assets.get(url.pathname);
+				return asset ? serveAsset(req, asset, NO_FRAMING) : this.route(req, server, url);
+			},
 			error: () => refuse(500),
 		});
 		return this.#server.port!; // An IP listener always has a bound port.
 	}
 
 	stop(): void {
-		this.#events.close();
+		this.closeBoards();
 		this.#server?.stop(true);
 		this.#server = undefined;
 	}
@@ -161,46 +183,63 @@ export class WebBoard {
 		const port = this.port;
 		return port === undefined ? undefined : `http://127.0.0.1:${port}/`;
 	}
+}
 
-	#handle(req: Request, server: Bun.Server<undefined>): Response {
-		if (req.method !== "GET") return refuse(405);
-		// Tailscale's proxy sets this header for public Funnel traffic, not tailnet Serve.
-		if (req.headers.has("tailscale-funnel-request")) return refuse(403);
-		const authority = req.headers.get("host") ?? "";
-		const port = this.port;
-		let scheme: Scheme = req.headers.get("x-forwarded-proto")?.toLowerCase() === "https" ? "https" : "http";
-		if (port === undefined || !isLoopbackAuthority(authority, port, scheme)) {
-			if (!isMagicDns(authority)) return refuse(421);
-			scheme = "https";
+export interface BoardHandlerOptions {
+	/** Directories whose files the board may show. */
+	roots: readonly string[];
+	narratorHead: string;
+	/** Changes whenever `/api/context` would answer differently; the event stream then says so. */
+	contextKey?: () => string;
+}
+
+/** The API and the narrator's page of one swarm. */
+export class BoardHandler {
+	readonly #model: SwarmReadModel;
+	readonly #narratorHead: string;
+	readonly #roots: string[];
+	readonly #state: WebState;
+	readonly #events: EventStreams;
+
+	constructor(model: SwarmReadModel, opts: BoardHandlerOptions) {
+		this.#model = model;
+		this.#narratorHead = opts.narratorHead;
+		this.#roots = canonicalRoots(opts.roots);
+		this.#state = new WebState(model, this.#roots, opts.contextKey);
+		this.#events = new EventStreams(model, this.#state);
+	}
+
+	/** Event streams open now. */
+	get streams(): number {
+		return this.#events.size;
+	}
+
+	close(): void {
+		this.#events.close();
+	}
+
+	/** Answers `path`, which starts at this board (`/api/state`), whatever the request's own URL. */
+	handle(req: Request, server: Bun.Server<undefined>, path: string, params: URLSearchParams): Response {
+		if (path === "/api/events") {
+			const stream = this.#events.open();
+			if (!stream) return refuse(503);
+			server.timeout(req, (4 * TIMING.webHeartbeatMs) / 1000); // The default closes a quiet stream after 10 s.
+			return new Response(stream, { headers: headersFor("text/event-stream; charset=utf-8") });
 		}
-		const origin = req.headers.get("origin");
-		if (origin !== null && !matchesOrigin(origin, scheme, authority)) return refuse(403);
-		const url = new URL(req.url);
-		const asset = this.#assets.get(url.pathname);
-		if (asset) return serveAsset(req, asset, url.pathname === "/" ? BOARD_CSP : NO_FRAMING);
-		const params = url.searchParams;
-		switch (url.pathname) {
+		this.#state.sync();
+		switch (path) {
 			case "/narrator-page":
 				return this.#narratorPage();
-			case "/api/events": {
-				const stream = this.#events.open();
-				if (!stream) return refuse(503);
-				server.timeout(req, (4 * TIMING.webHeartbeatMs) / 1000); // The default closes a quiet stream after 10 s.
-				return new Response(stream, { headers: headersFor("text/event-stream; charset=utf-8") });
-			}
 			case "/api/state":
 			case "/api/graph": {
 				const since = params.get("since");
 				if (since !== null && !/^\d{1,15}$/.test(since)) return refuse(400);
-				this.#state.sync();
 				const rev = since === null ? undefined : Number(since);
-				return json(url.pathname === "/api/state" ? this.#state.stateJson(rev) : this.#state.graphJson(rev));
+				return json(path === "/api/state" ? this.#state.stateJson(rev) : this.#state.graphJson(rev));
 			}
 			case "/api/overview":
-				this.#state.sync();
 				return json(this.#state.overviewJson());
 			case "/api/reel":
-				this.#state.sync();
 				return json(this.#state.reelJson());
 			case "/api/messages":
 				return this.#page(params, "items", m => messageView(this.#model, m));
@@ -209,12 +248,10 @@ export class WebBoard {
 			case "/api/transcript":
 				return this.#transcript(params);
 			case "/api/frame": {
-				this.#state.sync();
-				const path = params.get("path") ?? "";
-				return this.#file(path, this.#state.frames, LIMITS.frameBytes, FRAME_TYPES[extname(path).toLowerCase()]);
+				const target = params.get("path") ?? "";
+				return this.#file(target, this.#state.frames, LIMITS.frameBytes, FRAME_TYPES[extname(target).toLowerCase()]);
 			}
 			case "/api/file":
-				this.#state.sync();
 				return this.#file(params.get("path") ?? "", this.#state.files, LIMITS.webFileBytes, TEXT);
 			default:
 				return refuse(404);
@@ -223,7 +260,6 @@ export class WebBoard {
 
 	/** The narrator's own page, in an origin of its own: the policy sandboxes it even when opened directly. */
 	#narratorPage(): Response {
-		this.#state.sync();
 		const html = this.#state.narratorHtml;
 		return html === undefined ? refuse(404) : new Response(this.#narratorHead + html, { headers: headersFor(HTML, NARRATOR_CSP) });
 	}
@@ -272,5 +308,31 @@ export class WebBoard {
 		const r = safeRead(path, this.#roots, maxBytes);
 		if (!r.ok) return refuse(r.reason === "too_large" ? 413 : 404);
 		return new Response(new Uint8Array(r.buf), { headers: headersFor(type) });
+	}
+}
+
+export interface WebBoardOptions {
+	webDir: string;
+	swarmDir: string;
+	extraRoots: readonly string[];
+}
+
+/** The board of the session's own swarm. */
+export class WebBoard extends LoopbackServer {
+	static readonly #context: BoardContext = { catalog: false, readonly: false, live: true, generations: [] };
+	readonly #board: BoardHandler;
+
+	constructor(model: SwarmReadModel, opts: WebBoardOptions) {
+		super(opts.webDir);
+		this.#board = new BoardHandler(model, { roots: [opts.swarmDir, ...opts.extraRoots], narratorHead: this.narratorHead });
+	}
+
+	protected override route(req: Request, server: Bun.Server<undefined>, url: URL): Response {
+		if (url.pathname === "/api/context") return json(JSON.stringify(WebBoard.#context));
+		return this.#board.handle(req, server, url.pathname, url.searchParams);
+	}
+
+	protected override closeBoards(): void {
+		this.#board.close();
 	}
 }

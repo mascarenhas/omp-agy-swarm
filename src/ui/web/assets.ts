@@ -23,9 +23,14 @@ function load(path: string, type: string): Asset {
 	return { body, type, etag: `"${Bun.hash(body).toString(36)}"` };
 }
 
+/** One of the HTML pages in `dir`; throws when it is missing. */
+export function loadPage(dir: string, name: string): Asset {
+	return load(join(dir, name), "text/html; charset=utf-8");
+}
+
 /** `/` is index.html (required); every script, style and image below `dir` is at its relative path. */
 export function loadAssets(dir: string): Map<string, Asset> {
-	const out = new Map([["/", load(join(dir, "index.html"), "text/html; charset=utf-8")]]);
+	const out = new Map([["/", loadPage(dir, "index.html")]]);
 	// Not `recursive: true`: Bun follows links to directories there, out of `dir`.
 	const walk = (path: string, route: string): void => {
 		for (const entry of readdirSync(path, { withFileTypes: true })) {

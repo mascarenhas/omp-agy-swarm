@@ -164,6 +164,28 @@ input[type="checkbox"] { accent-color: var(--water-ink); }
 #link[data-link="offline"]::before { background: var(--alarm); }
 #theme { min-width: 8.2rem; }
 
+/* Only the standalone viewer shows this bar. It takes a row of its own above the header. */
+body:has(> #archive-bar:not([hidden])) { grid-template-rows: auto auto auto minmax(0, 1fr); }
+/* The last row whatever is above it: a short window has no spring. */
+#archive-bar:not([hidden]) ~ main { grid-row: -2 / -1; }
+#archive-bar {
+	display: flex;
+	align-items: center;
+	gap: .4rem .9rem;
+	min-width: 0;
+	padding: .3rem 1.1rem;
+	border-bottom: 1px solid var(--rule);
+	background: var(--sunk);
+	font-size: .88rem;
+}
+.archive-home { flex: none; font-weight: 650; text-decoration: none; }
+.archive-home:hover { text-decoration: underline; }
+.archive-project { min-width: 0; padding: .05rem .6rem; border-radius: 99px; background: var(--paper); font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#archive-bar select { flex: 0 1 auto; min-width: 0; max-width: 26rem; padding-block: .1rem; text-overflow: ellipsis; }
+/* The header says the same in words, except on a phone. */
+#archive-bar .badge { display: none; }
+#link[data-archive]:not([data-link="offline"])::before { background: var(--yuzu-c); }
+
 /* --- The capybara ---------------------------------------------------------------------------- */
 
 .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
@@ -390,6 +412,12 @@ dialog::backdrop { background: rgb(8 28 30 / 55%); }
 	.tools .wide { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 	#link::before { margin: 0; }
 	#theme { min-width: 44px; font-size: 1.1rem; }
+
+	#archive-bar { gap: .5rem; padding: 0 .6rem 0 max(.8rem, env(safe-area-inset-left)); }
+	.archive-home { display: inline-flex; align-items: center; min-height: 44px; }
+	.archive-project { flex: 0 1 auto; }
+	#archive-bar select { flex: 1 1 5rem; }
+	#archive-bar .badge { display: inline-block; flex: none; margin-left: auto; background: var(--paper); }
 
 	.tabs {
 		position: fixed;

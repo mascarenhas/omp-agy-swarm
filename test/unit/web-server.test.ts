@@ -75,6 +75,7 @@ beforeAll(() => {
 	writeFileSync(join(web, "assets", "mark.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>");
 	writeFileSync(join(web, "notes.md"), "not served");
 	writeFileSync(join(web, "other.html"), "not served");
+	writeFileSync(join(web, "catalog.html"), "not served by a session's own board");
 	writeFileSync(join(outside, "secret.js"), "secret");
 	symlinkSync(join(outside, "secret.js"), join(web, "linked.js"));
 	symlinkSync(outside, join(web, "linked-dir"));
@@ -348,7 +349,7 @@ describe("static files", () => {
 			const again = await req(b, path, { headers: { "if-none-match": r.headers.get("etag") ?? "" } });
 			expect(again.status).toBe(304);
 		}
-		for (const path of ["/index.html", "/other.html", "/notes.md", "/linked.js", "/linked-dir/secret.js", "/assets", "/assets/", "/app.js/"]) expect([path, (await req(b, path)).status]).toEqual([path, 404]);
+		for (const path of ["/index.html", "/catalog.html", "/api/catalog", "/other.html", "/notes.md", "/linked.js", "/linked-dir/secret.js", "/assets", "/assets/", "/app.js/"]) expect([path, (await req(b, path)).status]).toEqual([path, 404]);
 		for (const target of ["/../secret.js", "/assets/../../secret.js", "/..%2fsecret.js", "/%2e%2e/secret.js", "//secret.js", "/assets/..%5c..%5csecret.js"]) expect([target, await rawStatus(b, target)]).toEqual([target, 404]);
 	});
 
@@ -370,6 +371,12 @@ describe("static files", () => {
 });
 
 describe("state, graph and epoch", () => {
+	test("the context says that this is a session's own board, not an archive", async () => {
+		const b = serve(harness());
+		expect(await get<unknown>(b, "/api/context")).toEqual({ catalog: false, readonly: false, live: true, generations: [] });
+		expect((await get<State>(b, "/api/state")).revs).not.toHaveProperty("context");
+	});
+
 	test("state lists the roster without paths to session files, and `since` returns only changed members", async () => {
 		const { h, b } = await board();
 		const full = await get<State>(b, "/api/state");

@@ -3,9 +3,10 @@
 import type { Accessor, KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { createHash } from "node:crypto";
 import { project } from "../../model.ts";
-import { fit, pad, sanitizeLine } from "../../sanitize.ts";
+import { sanitizeLine } from "../../sanitize.ts";
 import { button, card, col, id, item, list, section, span, stateTone, text } from "../native.ts";
 import { GLYPH, type OpenTarget, type View, type ViewHost } from "../view.ts";
+import { fit, pad } from "../width.ts";
 
 interface Line {
 	key: string;

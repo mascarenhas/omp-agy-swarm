@@ -3,7 +3,7 @@
 import { avatar, condition } from "./capy.js";
 import { atBottom, button, clock, h, holdStill, section } from "./dom.js";
 import { markdown } from "./markdown.js";
-import { HttpError, StaleBoard } from "./store.js";
+import { BASE, HttpError, StaleBoard } from "./store.js";
 
 const PAGE = 100;
 const LABELS = { user: "Prompt", wake: "Board wake-up", assistant: "Reply", thinking: "Thinking", system: "System" };
@@ -189,7 +189,7 @@ export class Drawer {
 		const run = this.#open(name);
 		section(this.head, path, () => h("div", null, h("h2", null, name), h("p", { class: "path" }, path)));
 		try {
-			const res = await fetch(`/api/file?${new URLSearchParams({ path })}`);
+			const res = await fetch(`${BASE}/api/file?${new URLSearchParams({ path })}`);
 			if (!res.ok) throw new HttpError(res.status);
 			const type = IMAGES[name.slice(name.lastIndexOf(".") + 1).toLowerCase()];
 			const blob = await res.blob();

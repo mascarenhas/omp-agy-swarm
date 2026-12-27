@@ -396,7 +396,7 @@ export function parseRosterFile(text: string): RosterFile {
 	};
 }
 
-function validRecord(v: unknown, seq: number): v is BoardRecord {
+export function validRecord(v: unknown, seq: number): v is BoardRecord {
 	if (!v || typeof v !== "object") return false;
 	const r = v as Partial<BoardRecord>;
 	return r.seq === seq && typeof r.agent === "string" && typeof r.text === "string" && typeof r.time === "string";

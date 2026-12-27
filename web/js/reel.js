@@ -3,8 +3,9 @@
 
 import { button, clock, h } from "./dom.js";
 import { markdown, memberLink, seqLink } from "./markdown.js";
+import { BASE } from "./store.js";
 
-const frameUrl = f => `/api/frame?${new URLSearchParams({ path: f.path, v: f.seq })}`;
+const frameUrl = f => `${BASE}/api/frame?${new URLSearchParams({ path: f.path, v: f.seq })}`;
 
 class Stage {
 	#key = "";

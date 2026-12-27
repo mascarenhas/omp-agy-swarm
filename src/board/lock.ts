@@ -10,7 +10,7 @@
 // closed: the session has no swarm. PURE: node builtins and bun:ffi only.
 
 import { dlopen, FFIType } from "bun:ffi";
-import { closeSync, constants, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
@@ -91,6 +91,9 @@ function readOwner(dir: string): OwnerInfo | null {
 
 let tmpCounter = 0;
 
+const PROBE_RETRIES = 5;
+const PROBE_RETRY_MS = 2;
+
 /**
  * Takes the exclusive lease on `dir` for session `sid`. Throws `LeaseError` when another live
  * process holds it or the lock cannot be established. Does not inspect the directory's
@@ -106,7 +109,13 @@ export function acquireLease(dir: string, sid: string): Lease {
 	} catch (err) {
 		throw new LeaseError(`cannot open ${join(dir, "owner.lock")}: ${(err as Error).message}`);
 	}
-	if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+	let won = flock(fd, LOCK_EX | LOCK_NB) === 0;
+	// Where isLeaseHeld has to ask with a shared lock, it is gone again within moments.
+	for (let retry = 0; !won && retry < PROBE_RETRIES; retry++) {
+		Bun.sleepSync(PROBE_RETRY_MS);
+		won = flock(fd, LOCK_EX | LOCK_NB) === 0;
+	}
+	if (!won) {
 		closeSync(fd);
 		const o = readOwner(dir);
 		throw new LeaseError(
@@ -153,9 +162,67 @@ export function leaseOwner(dir: string): OwnerInfo | null {
 	return readOwner(dir);
 }
 
+/** Filesystems whose flocks /proc/locks lists under the device mountinfo names and the inode stat reports. */
+const LISTED_FILESYSTEMS: ReadonlySet<string> = new Set(["btrfs", "ext2", "ext3", "ext4", "xfs", "tmpfs", "f2fs", "bcachefs"]);
+/** The kernel's fixed name for the first PID namespace. Any other one is not shown the locks held outside of it. */
+const FIRST_PID_NAMESPACE = "pid:[4026531836]";
+/** One read of a /proc list is at most a page; a longer list can shift between two of them. */
+const PROC_PAGE = 4096;
+
 /**
- * Non-intrusive read-only check whether a live process currently holds the exclusive flock on `dir`.
- * Never creates `owner.lock`. Reports `missingLock: true` when `owner.lock` is absent so callers
+ * Whether anyone holds an exclusive flock on the open file, from Linux's own list of locks and so
+ * without taking one. Undefined where that list cannot tell.
+ */
+function listedExclusiveLock(fd: number): boolean | undefined {
+	if (process.platform !== "linux") return undefined;
+	try {
+		const mount = /^mnt_id:\s*(\d+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
+		const line = readFileSync("/proc/self/mountinfo", "utf8").split("\n").find(l => l.startsWith(`${mount} `));
+		// `id parent major:minor root target options [tags] - type source options`
+		const device = /^\d+ \d+ (\d+):(\d+) .*? - (\S+) /.exec(line ?? "");
+		if (!device || !LISTED_FILESYSTEMS.has(device[3]!)) return undefined;
+		const hex = (n: string): string => Number(n).toString(16).padStart(2, "0");
+		const file = `${hex(device[1]!)}:${hex(device[2]!)}:${fstatSync(fd, { bigint: true }).ino}`;
+		for (let look = 0; look < 2; look++) {
+			const locks = readFileSync("/proc/locks", "utf8");
+			// `1: FLOCK  ADVISORY  WRITE 4242 00:25:991 0 EOF`; a waiter's line has `->` before FLOCK.
+			for (const lock of locks.split("\n")) {
+				const [, kind, , access, , target] = lock.trim().split(/\s+/);
+				if (kind === "FLOCK" && access === "WRITE" && target === file) return true;
+			}
+			if (locks.length < PROC_PAGE) break;
+		}
+		return readlinkSync("/proc/self/ns/pid") === FIRST_PID_NAMESPACE ? false : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether `isLeaseHeld(dir)` can inspect an unlocked `owner.lock` via `/proc/locks` without taking a lock. */
+export function canProbeLocksWithoutLocking(dir: string): boolean {
+	if (process.platform !== "linux") return false;
+	const lockPath = join(dir, "owner.lock");
+	let fd: number;
+	try {
+		const st = lstatSync(lockPath);
+		if (st.isSymbolicLink() || !st.isFile()) return false;
+		fd = openSync(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+	} catch {
+		return false;
+	}
+	try {
+		return listedExclusiveLock(fd) !== undefined;
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {}
+	}
+}
+
+/**
+ * Read-only check whether a live process currently holds the exclusive flock on `dir`. On Linux it
+ * reads the kernel's list of locks and takes none; where that cannot tell, it tries a shared lock
+ * for a moment, which `acquireLease` waits out. Never creates `owner.lock`. Reports `missingLock: true` when `owner.lock` is absent so callers
  * do not advertise an unlockable archive as forkable. Fails closed (`held: true`) if `owner.lock`
  * is a symlink/unreadable or flock is unavailable while `owner.lock` exists.
  */
@@ -169,8 +236,6 @@ export function isLeaseHeld(dir: string): { held: boolean; owner: OwnerInfo | nu
 		return { held: true, owner: readOwner(dir), missingLock: false };
 	}
 	if (st.isSymbolicLink() || !st.isFile()) return { held: true, owner: null, missingLock: false };
-	const flock = loadFlock();
-	if (!flock) return { held: true, owner: readOwner(dir), missingLock: false };
 	let fd: number;
 	try {
 		fd = openSync(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -178,6 +243,10 @@ export function isLeaseHeld(dir: string): { held: boolean; owner: OwnerInfo | nu
 		return { held: true, owner: readOwner(dir), missingLock: false };
 	}
 	try {
+		const listed = listedExclusiveLock(fd);
+		if (listed !== undefined) return { held: listed, owner: listed ? readOwner(dir) : null, missingLock: false };
+		const flock = loadFlock();
+		if (!flock) return { held: true, owner: readOwner(dir), missingLock: false };
 		if (flock(fd, LOCK_SH | LOCK_NB) !== 0) {
 			return { held: true, owner: readOwner(dir), missingLock: false };
 		}

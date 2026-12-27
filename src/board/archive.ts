@@ -535,7 +535,7 @@ export function resolveOwnSwarmBase(opts: {
 	return { baseDir: join(defaultBaseReal, BY_SESSION_DIR, opts.sid), isolatedForkBase: true };
 }
 
-function resolveRegularFileInside(dir: string, subDir: string, fileName: string): string | undefined {
+export function resolveRegularFileInside(dir: string, subDir: string, fileName: string): string | undefined {
 	if (!fileName || fileName !== basename(fileName) || fileName === "." || fileName === "..") return undefined;
 	try {
 		const dirReal = realpathSync(dir);
@@ -552,6 +552,43 @@ function resolveRegularFileInside(dir: string, subDir: string, fileName: string)
 	} catch {
 		return undefined;
 	}
+}
+
+/** The base swarm directory a generation directory belongs to, and its path inside that base. */
+export function generationLocation(dir: string): { baseDir: string; rel: string } {
+	const parent = dirname(dir);
+	const name = basename(dir);
+	return basename(parent) === "swarms" && /^[1-9]\d*$/.test(name) ? { baseDir: dirname(parent), rel: `swarms/${name}` } : { baseDir: dir, rel: "." };
+}
+
+/**
+ * Whether a running session is still writing this generation. Of a rotated base only the active
+ * generation can be: the session keeps the lock of the base, and so of generation 1, for itself.
+ */
+export function isGenerationLive(dir: string): boolean {
+	const { baseDir, rel } = generationLocation(dir);
+	try {
+		const pointer = readCurrentPointer(baseDir);
+		if (pointer && pointer.active !== rel) return false;
+		if (!lstatSync(join(dir, "owner.lock")).isFile()) return false;
+	} catch {
+		return false; // No lock file, or a pointer that names no active generation.
+	}
+	return isLeaseHeld(dir).held;
+}
+
+/** The session artifacts directory that holds a base swarm directory, unless OMP_SWARM_DIR put it elsewhere. */
+export function swarmArtifactsDir(baseDir: string): string | undefined {
+	const parent = dirname(baseDir);
+	const swarm = basename(parent) === BY_SESSION_DIR ? dirname(parent) : baseDir;
+	return basename(swarm) === "swarm" ? dirname(swarm) : undefined;
+}
+
+/** The transcript of session `sid` next to the artifacts that hold `dir`; undefined when it is another session's, or none. */
+export function coordinatorSessionFile(dir: string, sid: string): string | undefined {
+	const artifacts = swarmArtifactsDir(generationLocation(dir).baseDir);
+	const file = `${artifacts}.jsonl`;
+	return artifacts && readBoundedSessionHeaderMeta(file)?.id === sid ? file : undefined;
 }
 
 function readRosterReadOnly(dir: string): RosterFile | null {
