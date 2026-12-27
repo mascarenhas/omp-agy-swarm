@@ -2,18 +2,21 @@
 
 import { assignTowels, forgetTowels } from "./capy.js";
 import { Drawer } from "./drawer.js";
-import { money, num, refreshAgo } from "./dom.js";
+import { bindTheme, h, money, num, refreshAgo, section } from "./dom.js";
 import { Feed } from "./feed.js";
 import { Graph } from "./graph.js";
 import { Members } from "./members.js";
 import { attentionCount, actionControl, Overview } from "./overview.js";
 import { Raw } from "./raw.js";
 import { Spring } from "./spring.js";
-import { Store } from "./store.js";
+import { BASE, Store } from "./store.js";
 
 const $ = id => document.getElementById(id);
 const store = new Store();
 let toastTimer;
+/** What the standalone viewer says about this board; undefined on the live board. */
+let viewer;
+let viewerRun = 0;
 
 const nav = {
 	go(tab, arg) {
@@ -120,27 +123,63 @@ store.on("overview", () => nav.badge("overview", attentionCount(store.overview))
 
 const LINK_TEXT = { connecting: "Connecting", live: "Live", polling: "Live (polling)", offline: "Offline" };
 function showLink(link) {
-	$("link").firstElementChild.textContent = LINK_TEXT[link];
+	const connected = link === "live" || link === "polling";
+	$("link").firstElementChild.textContent = viewer && connected ? (viewer.live ? "Live (read-only)" : "Archive") : LINK_TEXT[link];
 	$("link").dataset.link = link;
 	$("offline").hidden = link !== "offline";
-	if (link === "offline") $("offline-text").textContent = store.state ? "The board stopped or the connection dropped. What's on screen is the last state it sent." : "The board isn't answering. It may have been stopped in omp.";
+	if (link === "offline") $("offline-text").textContent = store.state ? "The board stopped or the connection dropped. What's on screen is the last state it sent." : `The board isn't answering. It may have been stopped${viewer ? "" : " in omp"}.`;
 }
-store.on("link", showLink);
+store.on("link", link => {
+	const back = $("link").dataset.link === "offline";
+	showLink(link);
+	if (back) refreshViewer();
+});
 showLink(store.link);
 $("retry").addEventListener("click", () => store.connect());
 
-const themeButton = $("theme");
-const showTheme = () => {
-	const { choice } = window.boardTheme;
-	themeButton.lastElementChild.textContent = `Theme: ${choice}`;
-};
-themeButton.addEventListener("click", () => {
-	window.boardTheme.next();
-	showTheme();
-});
-showTheme();
+/** The other generations of this swarm; choosing one opens it on the same tab. */
+function generationPicker({ id, generations }) {
+	const pick = h("select", { "aria-label": "Generation", "data-focus": "generation" }, generations.map(g => h("option", { value: g.id, selected: g.id === id }, `g${g.generation} · ${g.title || "Untitled swarm"}${g.live ? " (live)" : ""}`)));
+	pick.addEventListener("change", () => {
+		const to = pick.value;
+		pick.value = id; // Coming back to this page must not show the other one's name.
+		location.href = `/s/${encodeURIComponent(to)}/#/${location.hash.split("/")[1] ?? ""}`;
+	});
+	return pick;
+}
+
+/**
+ * In the standalone viewer: where this board came from, whether it still runs, and the way to the
+ * others. Asked again whenever that may have changed; only the latest question's answer counts.
+ */
+async function refreshViewer() {
+	const run = ++viewerRun;
+	let body;
+	try {
+		const res = await fetch(`${BASE}/api/context`);
+		if (!res.ok) return;
+		body = await res.json();
+	} catch {
+		return; // The store reports a dead server.
+	}
+	if (run !== viewerRun || !body.readonly) return;
+	viewer = body;
+	section($("archive-bar"), body, () => [
+		body.catalog && h("a", { class: "archive-home", href: "/", "data-focus": "home" }, "← All swarms"),
+		body.project && h("span", { class: "archive-project" }, body.project),
+		body.generations.length > 1 && generationPicker(body),
+		h("span", { class: `badge archive-badge${body.live ? " done" : ""}` }, body.live ? "Live" : "Archive"),
+	]);
+	$("link").toggleAttribute("data-archive", !body.live);
+	showLink(store.link);
+}
+store.on("context", refreshViewer);
+store.on("restart", refreshViewer);
+
+bindTheme($("theme"));
 
 addEventListener("hashchange", route);
 setInterval(refreshAgo, 30_000);
 route();
 store.start();
+refreshViewer();

@@ -3,6 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { channelOf, MAIN, mentionsOf } from "../../board/channels.ts";
+import type { BoardMessage } from "../../board/types.ts";
 import { type MemberView, project, type ReelFrame, type SwarmReadModel, type ViewFiles } from "../model.ts";
 import { validTargetPath } from "../view-files.ts";
 import { buildOverview, openableFiles } from "./overview.ts";
@@ -14,6 +15,8 @@ export interface Revs {
 	reel: number;
 	graph: number;
 	view: number;
+	/** Of `/api/context`; only for a board whose context can change. */
+	context?: number;
 }
 
 /** Posts by `from` that call on `to`. */
@@ -35,8 +38,9 @@ interface Row {
 }
 
 export class WebState {
-	/** Changes with the board: a client holding another epoch's data must drop it. */
-	readonly epoch = randomUUID().slice(0, 8);
+	#epoch = randomUUID().slice(0, 8);
+	/** The log this epoch counts; a model that had to read its board anew has another one. */
+	#messages: readonly BoardMessage[];
 	readonly #model: SwarmReadModel;
 	readonly #roots: readonly string[];
 	readonly #revs: Revs = { state: 0, overview: 0, reel: 0, graph: 0, view: 0 };
@@ -57,9 +61,19 @@ export class WebState {
 	#view: Pick<ViewFiles, "view" | "viewRaw" | "viewError"> | undefined;
 	#page: { html: string; key: string } | undefined;
 
-	constructor(model: SwarmReadModel, roots: readonly string[]) {
+	readonly #contextKey: (() => string) | undefined;
+	#context = "";
+
+	constructor(model: SwarmReadModel, roots: readonly string[], contextKey?: () => string) {
+		this.#contextKey = contextKey;
 		this.#model = model;
 		this.#roots = roots;
+		this.#messages = model.messages();
+	}
+
+	/** Changes with the board: a client holding another epoch's data must drop it. */
+	get epoch(): string {
+		return this.#epoch;
 	}
 
 	/** Paths `/api/frame` may read: the image frames of the reel in force. */
@@ -79,10 +93,14 @@ export class WebState {
 	sync(): void {
 		const model = this.#model;
 		const files = model.files();
-		const key = `${model.version}|${files.key}`;
+		const context = this.#contextKey?.() ?? "";
+		const key = `${model.version}|${files.key}|${context}`;
 		if (key === this.#key) return;
+		if (model.messages() !== this.#messages) this.#restart();
 		const rev = ++this.#rev;
 		const revs = this.#revs;
+		if (this.#contextKey && context !== this.#context) revs.context = rev;
+		this.#context = context;
 		if (this.#indexPosts(rev)) revs.graph = rev;
 
 		if (files.view !== this.#view?.view || files.viewRaw !== this.#view.viewRaw || files.viewError !== this.#view.viewError) {
@@ -119,6 +137,15 @@ export class WebState {
 		if (reel !== this.#reel) revs.reel = rev;
 		this.#reel = reel;
 		this.#key = key;
+	}
+
+	/** Posts already counted may have changed; revisions go on, so none is ever used twice. */
+	#restart(): void {
+		this.#epoch = randomUUID().slice(0, 8);
+		this.#messages = this.#model.messages();
+		this.#indexed = 0;
+		this.#channelPosts.clear();
+		this.#edges.clear();
 	}
 
 	#indexPosts(rev: number): boolean {
@@ -184,7 +211,7 @@ export class WebState {
 
 	/** The fields every response starts with, without the closing brace. */
 	#open(): string {
-		return `{"epoch":"${this.epoch}","head":${this.#model.head},"revs":${JSON.stringify(this.#revs)}`;
+		return `{"epoch":"${this.#epoch}","head":${this.#model.head},"revs":${JSON.stringify(this.#revs)}`;
 	}
 
 	tick(): string {

@@ -3,8 +3,9 @@
 import type { ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import { nativeRendering, onCleanup, signal, type Signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { countMembers, type SwarmReadModel } from "../model.ts";
-import { fit, sanitizeLine, width } from "../sanitize.ts";
+import { sanitizeLine } from "../sanitize.ts";
 import { col, node, span, text } from "./native.ts";
+import { fit, width } from "./width.ts";
 
 export interface WebLinks {
 	local: string;

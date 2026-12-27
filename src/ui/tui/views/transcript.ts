@@ -3,10 +3,11 @@
 
 import { structural, type Accessor, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { MemberView, TranscriptItem, TranscriptPage, TranscriptSource } from "../../model.ts";
-import { fit, sanitize, sanitizeLine, wrap } from "../../sanitize.ts";
+import { sanitize, sanitizeLine } from "../../sanitize.ts";
 import { printable } from "../keys.ts";
 import { button, col, id, row, section, span, text } from "../native.ts";
 import { Capture, type OpenTarget, type View, type ViewHost } from "../view.ts";
+import { fit, wrap } from "../width.ts";
 
 const LABEL: Record<TranscriptItem["kind"], [string, string]> = {
 	user: ["user", "accent"],

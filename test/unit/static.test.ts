@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, relative } from "node:path";
+import { dirname, extname, join, relative } from "node:path";
 import { YAML } from "bun";
 import { Board } from "../../src/board/board.ts";
 import { MEMBER_ROLES } from "../../src/board/roles.ts";
@@ -72,7 +72,7 @@ describe("dependency rules (§2)", () => {
 				} else if (i.spec.startsWith("@oh-my-pi/pi-coding-agent") || i.spec.startsWith("@oh-my-pi/pi-catalog")) {
 					expect(file).toBe("runtime/omp-adapter.ts");
 				} else if (i.spec.startsWith("@oh-my-pi/pi-tui")) {
-					expect(file.startsWith("ui/tui/") || file === "ui/sanitize.ts").toBe(true);
+					expect(file.startsWith("ui/tui/")).toBe(true);
 				}
 			}
 		}
@@ -101,6 +101,23 @@ describe("dependency rules (§2)", () => {
 		}
 	});
 
+	test("the standalone viewer runs without omp: nothing it loads imports the host or the runtime", () => {
+		const loaded = new Set<string>();
+		const load = (file: string): void => {
+			if (loaded.has(file)) return;
+			loaded.add(file);
+			for (const i of imports(file)) {
+				if (i.typeOnly || isBuiltin(i.spec)) continue;
+				expect([relative(REPO, file), i.spec]).toEqual([relative(REPO, file), expect.stringMatching(/^\./)]);
+				load(join(dirname(file), i.spec));
+			}
+		};
+		load(join(REPO, "bin", "omp-swarm-ui.ts"));
+		const names = [...loaded].map(rel);
+		expect(names).toContain("ui/disk-model.ts");
+		expect(names.filter(n => n.startsWith("runtime/") || n.startsWith("tools/") || n.startsWith("ui/tui/"))).toEqual([]);
+	});
+
 	test("no dynamic host imports and no `as any` anywhere in src", () => {
 		for (const f of all) {
 			const text = readFileSync(f, "utf8");
@@ -122,7 +139,7 @@ describe("web files", () => {
 			expect([relative(web, f), Object.hasOwn(served, extname(f))]).toEqual([relative(web, f), true]);
 			expect(relative(web, f)).not.toMatch(/(?:^|\/)(?:vendor|node_modules)\//);
 		}
-		expect(all.filter(f => f.endsWith(".html")).map(f => relative(web, f))).toEqual(["index.html"]);
+		expect(all.filter(f => f.endsWith(".html")).map(f => relative(web, f)).sort()).toEqual(["catalog.html", "index.html"]);
 		// Images are preloaded into memory with the scripts.
 		expect(all.reduce((bytes, f) => bytes + statSync(f).size, 0)).toBeLessThan(1024 * 1024);
 	});
@@ -137,8 +154,8 @@ describe("web files", () => {
 		}
 	});
 
-	test("index.html has no inline script, style or handler, and every file it names exists", () => {
-		const html = readFileSync(join(web, "index.html"), "utf8");
+	test.each(["index.html", "catalog.html"])("%s has no inline script, style or handler, and every file it names exists", page => {
+		const html = readFileSync(join(web, page), "utf8");
 		expect(html).not.toMatch(/<style|\sstyle=|\son[a-z]+=|javascript:/i);
 		for (const [tag] of html.matchAll(/<script\b[^>]*>/g)) expect(tag).toMatch(/\ssrc="\//);
 		const named = [...html.matchAll(/\s(?:src|href)="(\/[^"#?]+)/g)].map(m => m[1]!);
@@ -160,6 +177,7 @@ describe("package", () => {
 		expect(pkg.private).toBe(true);
 		expect(pkg.omp.extensions).toEqual(["./src/index.ts"]);
 		expect(pkg.pi.extensions).toEqual(["./src/index.ts"]);
+		expect(pkg.bin).toEqual({ "omp-swarm-ui": "./bin/omp-swarm-ui.ts" });
 	});
 
 	test("package.json @oh-my-pi/* pins agree with each other and src/env.ts SUPPORTED_HOST", () => {

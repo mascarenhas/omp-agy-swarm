@@ -1,7 +1,5 @@
-// Untrusted text → terminal-safe text, and width helpers (SW-12). Every title, post, activity
-// line, tool output, model id and file content passes sanitize() before any styling.
-
-import { truncate, visibleWidth, wrap as wrapText } from "@oh-my-pi/pi-tui/text/width";
+// Untrusted text → terminal-safe text (SW-12). Every title, post, activity line, tool output,
+// model id and file content passes sanitize() before any styling. PURE: no imports.
 
 // ESC/CSI/OSC/DCS sequences, C0/C1 controls (except \n and \t handled separately), bidi overrides
 // and isolates, and other invisible format characters that can reorder or hide text.
@@ -25,31 +23,4 @@ export function sanitize(text: unknown): string {
 /** sanitize() and fold to one line. */
 export function sanitizeLine(text: unknown): string {
 	return sanitize(text).replace(/\s*\n\s*/g, " ").trim();
-}
-
-export function width(text: string): number {
-	return visibleWidth(text);
-}
-
-/** Cuts to `cols` visible columns (ellipsis when cut). */
-export function fit(text: string, cols: number): string {
-	if (cols <= 0) return "";
-	return truncate(text, cols);
-}
-
-/** Cuts and pads to exactly `cols` visible columns. */
-export function pad(text: string, cols: number): string {
-	const t = fit(text, cols);
-	const w = visibleWidth(t);
-	return w < cols ? t + " ".repeat(cols - w) : t;
-}
-
-export function wrap(text: string, cols: number): string[] {
-	if (cols <= 0) return [];
-	const out: string[] = [];
-	for (const line of text.split("\n")) {
-		if (line === "") out.push("");
-		else out.push(...wrapText(line, cols));
-	}
-	return out;
 }

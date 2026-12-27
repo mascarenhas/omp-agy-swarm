@@ -1,7 +1,8 @@
 // One-line renderCall/renderResult for the main-session tools (§10.3).
 
 import type { ExtensionRows } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
-import { fit, sanitizeLine } from "../ui/sanitize.ts";
+import { sanitizeLine } from "../ui/sanitize.ts";
+import { fit } from "../ui/tui/width.ts";
 
 export function lineComponent(text: string): ExtensionRows | undefined {
 	const line = sanitizeLine(text);

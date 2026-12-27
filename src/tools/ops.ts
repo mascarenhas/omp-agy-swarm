@@ -10,7 +10,7 @@ import {
 	shortSessionId,
 	stageArchivedForkSource,
 } from "../board/archive.ts";
-import { addressWords, answersTo, channelMentions, effectiveChannels, MAIN } from "../board/channels.ts";
+import { addressWords, answersTo, channelMentions, effectiveChannels, MAIN, mentionsNobody } from "../board/channels.ts";
 import { isSystemRole, isTaskRole, MEMBER_ROLES } from "../board/roles.ts";
 import type { WakeMode, WorkspaceMode } from "../board/types.ts";
 import {
@@ -29,7 +29,7 @@ import {
 	type SwarmEnv,
 } from "../env.ts";
 import { pageFloor, registerReadDelivery, toPageMessage, wakePendingFor } from "../runtime/delivery.ts";
-import { completionLabel, mentionsNobody } from "../runtime/gate.ts";
+import { completionLabel } from "../runtime/gate.ts";
 import type { Member } from "../runtime/member.ts";
 import { effortsOf, resolveEffort, resolveSpec, type SwitchEntry, switchMember } from "../runtime/models.ts";
 import { type CoordinatorPort, type ModelInfo, modelKey, type ThinkingCaps } from "../runtime/ports.ts";

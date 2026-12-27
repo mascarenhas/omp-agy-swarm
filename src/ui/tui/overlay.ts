@@ -5,7 +5,7 @@ import { createRoot, nativeRendering, nativeSupports, signal, structural, type K
 import { basename } from "node:path";
 import { TIMING } from "../../env.ts";
 import { project, type SwarmReadModel, type ViewFiles } from "../model.ts";
-import { fit, pad, sanitizeLine, width } from "../sanitize.ts";
+import { sanitizeLine } from "../sanitize.ts";
 import { type KeybindingMatcher, Keys, printable, type ThemeLike } from "./keys.ts";
 import { badge, button, col, facts, node, overlay, row, span, tabs, text } from "./native.ts";
 import type { OpenTarget, View, ViewHost, ViewId } from "./view.ts";
@@ -13,6 +13,7 @@ import { BoardView } from "./views/board.ts";
 import { MembersView } from "./views/members.ts";
 import { OverviewView } from "./views/overview.ts";
 import { TranscriptView } from "./views/transcript.ts";
+import { fit, pad, width } from "./width.ts";
 
 type ViewSize = Pick<ExtensionUiHost, "size">;
 

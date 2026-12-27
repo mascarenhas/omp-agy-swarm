@@ -1,11 +1,15 @@
 // Live state. The server only announces what changed; every resource is then fetched on its own,
 // so streaming, polling and reconnecting share this one path. All revs belong to one epoch: a
-// response from another epoch means the board was replaced, and everything starts over.
+// response from another epoch means the board was replaced, and everything starts over. Whatever
+// was asked before that is dropped when it lands, even if its epoch was the right one then.
 
 const POLL_MS = 2000;
 const STREAM_RETRY_MS = 60_000;
 const HIDE_GRACE_MS = 10_000;
 const OFFLINE_AFTER = 2;
+
+/** Where this board's API lives: the standalone viewer serves many boards, each under /s/<id>. */
+export const BASE = /^\/s\/[0-9a-f]{12}(?=\/|$)/.exec(location.pathname)?.[0] ?? "";
 
 export class HttpError extends Error {
 	constructor(status) {
@@ -36,6 +40,8 @@ export class Store extends EventTarget {
 	#retryStream = 0;
 	#hide;
 	#misses = 0;
+	/** How often everything started over. */
+	#restarts = 0;
 
 	constructor() {
 		super();
@@ -88,14 +94,16 @@ export class Store extends EventTarget {
 
 	/** GET that rejects answers from another board. Throws HttpError, StaleBoard or TypeError. */
 	async get(path, params = {}) {
-		const url = new URL(path, location.origin);
+		const url = new URL(BASE + path, location.origin);
 		for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "" && v !== false) url.searchParams.set(k, v === true ? "1" : String(v));
-		const epoch = this.epoch;
+		const run = this.#restarts;
 		const res = await fetch(url);
+		if (run !== this.#restarts) throw new StaleBoard();
 		if (!res.ok) throw new HttpError(res.status);
 		const body = await res.json();
-		if (epoch !== undefined && body.epoch !== epoch) {
-			if (epoch === this.epoch) this.#restart();
+		if (run !== this.#restarts) throw new StaleBoard();
+		if (this.epoch !== undefined && body.epoch !== this.epoch) {
+			this.#restart();
 			throw new StaleBoard();
 		}
 		this.epoch ??= body.epoch;
@@ -121,7 +129,7 @@ export class Store extends EventTarget {
 
 	connect() {
 		this.#pause();
-		const stream = new EventSource("/api/events");
+		const stream = new EventSource(`${BASE}/api/events`);
 		this.#stream = stream;
 		stream.addEventListener("tick", e => {
 			this.#setLink("live");
@@ -165,6 +173,7 @@ export class Store extends EventTarget {
 	}
 
 	#restart() {
+		this.#restarts++;
 		this.epoch = undefined;
 		this.head = 0;
 		this.revs = {};
@@ -182,7 +191,10 @@ export class Store extends EventTarget {
 		if (this.epoch !== undefined && t.epoch !== this.epoch) return this.#restart();
 		this.epoch = t.epoch;
 		// Answers and announcements travel separately, so an older one can land last.
+		const { context } = this.revs;
 		for (const [name, rev] of Object.entries(t.revs)) this.revs[name] = Math.max(rev, this.revs[name] ?? 0);
+		// Only the standalone viewer has one: whether the swarm runs, and its other generations.
+		if (this.revs.context !== context) this.#emit("context");
 		if (t.head > this.head) {
 			this.head = t.head;
 			this.#emit("head", t.head);
@@ -193,8 +205,10 @@ export class Store extends EventTarget {
 	async #load(r) {
 		r.busy = true;
 		const asked = this.revs[r.name];
+		const run = this.#restarts;
 		try {
 			const body = await this.get(r.path, r.delta ? { since: r.have } : {});
+			if (run !== this.#restarts) throw new StaleBoard(); // Another answer started over in between.
 			// Without a rev of its own, an answer is at least as new as what was asked for.
 			r.have = body.revs?.[r.name] ?? asked;
 			this.#emit(r.name, r.apply(body));

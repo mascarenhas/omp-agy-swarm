@@ -7,6 +7,7 @@ A multi-agent swarm extension for [omp](https://omp.sh) **19.8.14**: parallel wo
 - **Full per-worker model and exact reasoning effort control:** inherit the coordinator's model and effort by default, or pin any runnable `provider/id` and exact effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent` — never `auto`; `persistent` is excluded from scouts) with live boundary model switching, immediate effort-only switching, and no silent fallback downgrades.
 - **Opt-in worker context folding, persistent profiles, cache-preserving forks, autobiographical merge & fresh swarms (`omp-autobio`):** when [`omp-autobio`](https://github.com/mascarenhas/omp-autobio) is loaded, any member role (`worker`, `lead`, `reviewer`, `narrator`, `monitor`) can pass `autobio: true` on `swarm{action:"add"}` for long-horizon work (brief pinned in `<swarm_dir>/profiles/<name>.md`), bind a writable external `WHOAMI.md` Core Identity Profile via `profile` on `add` or in place on an existing thread via `/swarm profile <member> <path>` / `swarm{action:"profile"}`, continue persistent agents cleanly across generations (`fork: "prev/<name>", profile: "keep" | "<path>"` without `autobio-pin` bloat), combine `fork` + `autobio: true` (without `profile`) on a same-model autobio parent for KV-cache-preserving read-only helper forks, pull compressed post-fork autobiographical summaries back with `swarm{action:"merge"}` (requires `omp-autobio >= 0.2.0`), and rotate to a clean board and roster in long-lived sessions with `swarm{action:"new"}`.
 - **Native Tern & ANSI TUI (`/swarm`) + opt-in local web board (`/swarm-ui`):** `/swarm` provides four read-only, keyboard-driven views (Overview, Board, Members, Transcript) plus a live status widget under the editor with **zero open network ports**—rendering natively with pointer support on terminals that negotiate TSP (such as Tern) and falling back to ANSI where TSP is not negotiated (plain terminals and ordinary SSH). `/swarm-ui` starts a separate optional read-only loopback web board only when explicitly requested.
+- **Standalone viewer (`omp-swarm-ui`):** a read-only command that needs no omp session. It lists every finished, archived and running swarm under your omp sessions folder and opens each one in the same web board.
 - **First-class headless (`omp -p`) execution:** stop-gate, stall/quiescence detection, spend ceilings, monotonic deadlines, and durable `metrics.json` outcomes.
 - **Clean-room current tree, private repository:** zero files in the current tree originate from Antigravity; `"private": true` remains in `package.json` while pre-replacement commits stay in Git history (see [`NOTICE.md`](./NOTICE.md)).
 
@@ -239,6 +240,39 @@ There is no authentication: anyone who can reach the loopback port or a Tailscal
   ```
   Forward the **same** port locally (pinning `OMP_SWARM_UI_PORT=43123` makes the forward reusable across sessions), then open `http://127.0.0.1:<port>/` in your local browser.
 
+### Standalone Viewer (`omp-swarm-ui`)
+
+Browse past and running swarms without starting omp. It needs only Bun.
+
+```sh
+bun /path/to/omp-agy-swarm/bin/omp-swarm-ui.ts --open
+
+# Or put the command on your PATH once
+cd /path/to/omp-agy-swarm && bun link
+omp-swarm-ui --open
+```
+
+```text
+omp-swarm-ui [path] [--sessions <dir>] [--project <filter>] [--port <N>] [--roots <p1:p2>]
+             [--all] [--no-tailscale] [--open] [--help]
+```
+
+| Argument | Effect |
+|---|---|
+| `[path]` | One swarm directory opens that swarm. A session's swarm folder with several generations, a project folder or a sessions folder opens a catalog of what is in it |
+| `--sessions <dir>` | Sessions folder to scan. Default: `~/.omp/agent/sessions`, or the one under `PI_CODING_AGENT_DIR` / `OMP_AGENT_DIR` when set |
+| `--project <filter>` | Lists only matching projects |
+| `--port <N>` | Port on `127.0.0.1`. Default: `OMP_SWARM_UI_PORT`, else any free port |
+| `--roots <p1:p2>` | More folders that screenshots and linked files may be read from, besides each swarm's own. Default: `OMP_SWARM_UI_ROOTS` |
+| `--all` | Also lists scratch sessions (`-tmp-*` projects), which are hidden by default |
+| `--no-tailscale` | Keeps the viewer on this machine (as does `OMP_SWARM_UI_TAILSCALE=0`) |
+| `--open` | Opens the page in your browser |
+
+- **Catalog:** search by title, summary, project, member, model or session ID; filter by project and status; sort by date, posts or spend. Generations of one session, and sessions continued from one another, share a card that unfolds to list them; **All generations** lists each on its own. **Refresh** scans again.
+- **Boards:** each swarm has the five tabs of `/swarm-ui`, with transcripts, the progress reel and the narrator's page. The bar at the top leads back to the catalog and switches generations. A swarm that is still running keeps updating.
+- **Read-only:** the viewer writes nothing into the folders it reads and never takes an exclusive lock, so it is safe to use next to running sessions. To tell whether a swarm is running, it looks in `/proc/locks`, which takes no lock. Where that check isn't available (for example on macOS, on overlay, FUSE or network filesystems, or in a container), it briefly probes with a non-blocking shared lock instead.
+- **Sharing:** when Tailscale is running, the viewer is also served on your tailnet under the same rules as `/swarm-ui` (see **Security model** and **Remote access** above). That gives everyone your tailnet lets reach this machine access to every swarm in the catalog, transcripts included, not just one board. `Ctrl+C` stops the viewer and its Tailscale route.
+
 ---
 
 ## Workspaces
@@ -291,8 +325,8 @@ All plugin tunables are read from `src/env.ts` at runtime startup:
 |---|---|---|---|
 | `OMP_SWARM_DIR` | `<session artifacts>/swarm` (or private temp dir with `--no-session`) | Absolute/relative directory path | Overrides where `board.jsonl`, `members.json`, `metrics.json`, `plan.json`, `view.json`, `sessions/`, `workspaces/`, `shots/`, and `owner.lock` live |
 | `OMP_SWARM_UI` | unset (`off`) | `1` to enable | Auto-starts the loopback web board when a new or restored swarm attaches in `tui`/`rpc` sessions (never in headless `print`/`json`) |
-| `OMP_SWARM_UI_PORT` | `0` (ephemeral) | Integer `0..65535` | Default port on `127.0.0.1` when `/swarm-ui start`, `/swarm-ui open`, or `OMP_SWARM_UI=1` starts the listener |
-| `OMP_SWARM_UI_TAILSCALE` | unset (on) | `0` to disable | Shares a running web board on your tailnet with `tailscale serve` when Tailscale is up; with `0`, `tailscale` is never run |
+| `OMP_SWARM_UI_PORT` | `0` (ephemeral) | Integer `0..65535` | Default port on `127.0.0.1` when `/swarm-ui start`, `/swarm-ui open`, `OMP_SWARM_UI=1`, or `omp-swarm-ui` starts the listener |
+| `OMP_SWARM_UI_TAILSCALE` | unset (on) | `0` to disable | Shares a running web board or `omp-swarm-ui` on your tailnet with `tailscale serve` when Tailscale is up; with `0`, `tailscale` is never run |
 | `OMP_SWARM_UI_ROOTS` | unset | Colon-separated absolute paths (up to 4) | Extra canonical root directories permitted for web `/api/frame` and `/api/file` reads in addition to `<swarm_dir>` |
 | `OMP_SWARM_MAX_WORKERS` | `24` | Integer `1..256` | Maximum concurrent non-killed members (excluding coordinator) |
 | `OMP_SWARM_WORKER_TOOLS` | `read,bash,edit,write,glob,grep,eval,task,todo,web_search,lsp,ast_grep,ast_edit` | Comma-separated tool names | Built-in tool allowlist for task workers (intersected with main session's active tools; hard-excluded tools are always stripped) |
@@ -313,7 +347,7 @@ bun install
 # Static typecheck
 bun run typecheck
 
-# Unit + integration suites (includes real-Chrome Playwright tests for /swarm-ui)
+# Unit + integration suites (includes real-Chrome Playwright tests for /swarm-ui and omp-swarm-ui)
 bun run test
 
 # Real TUI PTY tests against a scripted mock provider

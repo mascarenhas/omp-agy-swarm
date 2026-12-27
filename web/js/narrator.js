@@ -2,6 +2,7 @@
 // each one is checked here before anything happens.
 
 import { button, h } from "./dom.js";
+import { BASE } from "./store.js";
 
 const TOKENS = {
 	"--background": "--page",
@@ -72,7 +73,7 @@ export class NarratorPage {
 			this.#drop();
 			this.hint.textContent = "";
 			this.#key = state.narratorPage;
-			this.#frame = h("iframe", { title: "Narrator's page", sandbox: "allow-scripts", referrerpolicy: "no-referrer", name: JSON.stringify({ ...payload, theme: theme() }), src: `/narrator-page?${new URLSearchParams({ key: this.#key })}` });
+			this.#frame = h("iframe", { title: "Narrator's page", sandbox: "allow-scripts", referrerpolicy: "no-referrer", name: JSON.stringify({ ...payload, theme: theme() }), src: `${BASE}/narrator-page?${new URLSearchParams({ key: this.#key })}` });
 			// Changes that land while the page is loading are sent again once it can hear them.
 			this.#frame.addEventListener("load", () => this.#send({ type: "data", ...JSON.parse(this.#sent) }));
 			this.holder.replaceChildren(this.#frame);

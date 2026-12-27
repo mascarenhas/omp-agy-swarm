@@ -3,10 +3,11 @@
 
 import type { Accessor, KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { BoardMessage } from "../../../board/types.ts";
-import { fit, pad, sanitize, sanitizeLine, wrap } from "../../sanitize.ts";
+import { sanitize, sanitizeLine } from "../../sanitize.ts";
 import { printable } from "../keys.ts";
 import { button, card, col, item, list, postSummary, postText, row, span, text } from "../native.ts";
 import { Capture, type OpenTarget, type View, type ViewHost } from "../view.ts";
+import { fit, pad, wrap } from "../width.ts";
 
 interface Filters {
 	search: string;

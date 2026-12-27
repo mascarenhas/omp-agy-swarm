@@ -3,9 +3,10 @@
 
 import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import { nativeRendering, type JSXNode } from "@oh-my-pi/pi-tui";
-import { fit, pad, sanitize, wrap } from "../sanitize.ts";
+import { sanitize } from "../sanitize.ts";
 import { textOf } from "../transcript.ts";
 import { col, node, text } from "./native.ts";
+import { fit, pad, wrap } from "./width.ts";
 
 function notice(role: string, heading: string, label: (theme: ExtensionTheme) => string) {
 	return (message: { content: unknown }, _options: { expanded: boolean }, theme: ExtensionTheme): JSXNode => {

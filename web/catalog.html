@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Swarm archive</title>
+<link rel="icon" href="/assets/mascot.png" type="image/png">
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/catalog.css">
+<script src="/js/theme.js"></script>
+<script type="module" src="/js/catalog.js"></script>
+</head>
+<body class="catalog">
+<!-- The parts of index.html's capybara that js/capy.js needs for a head in a round window. -->
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="capy-body" viewBox="0 0 64 48">
+    <path class="fur" d="M24 48V27c3-7 13-10.500 22-10C57 17.700 63 26 63 37v11z"/>
+    <path class="fur-shade" d="M63 37v11H40c12-1 19-8 20.500-19.500C62.200 31 63 34 63 37z"/>
+    <path class="fur" d="M9 17.500c-3 .8-5 3-5 6.200V29c0 3 2 4.800 5.500 4.800H20c2 4.500 6 8 11 9.200l8-13c0-11-5-19-14.500-19C17.500 11 14 16.200 9 17.500z"/>
+    <path class="fur-shade" d="M9 17.500c-3 .8-5 3-5 6.200V29c0 3 2 4.800 5.500 4.800H12c1.300-5.500 1-12-.6-17.200-.8.400-1.600.7-2.400.9z"/>
+    <path class="fur-dark" d="M26.300 13.500c-.4-3.600 1.300-5.700 3.600-5.300 2.400.4 3.300 3.300 2 6.300-1.500 1.700-4.300 1.300-5.600-1z"/>
+    <path class="fur-dark" d="M5.300 21.300c.6-1.200 2.300-1.500 3-.7.500.8-.4 2.100-1.600 2.300-1.100.2-1.900-.6-1.400-1.600z"/>
+    <path class="line" d="M5.500 29.300c2.400 1 5 .9 7.500-.5"/>
+  </symbol>
+  <symbol id="capy-awake" viewBox="0 0 64 48"><circle class="ink" cx="18" cy="19.500" r="1.900"/><circle class="glint" cx="17.400" cy="18.900" r=".6"/></symbol>
+  <symbol id="capy-calm" viewBox="0 0 64 48"><path class="ink" d="M16 19.600h4.200a2.100 2.100 0 0 1-4.200 0z"/><path class="line" d="M15.300 19.400h5.600"/></symbol>
+  <symbol id="capy-asleep" viewBox="0 0 64 48"><path class="line" d="M15.600 19.300c1.300 1.500 3.600 1.500 5 0"/></symbol>
+  <symbol id="capy-towel" viewBox="0 0 64 48">
+    <path class="towel" d="M14.500 9.200c-.4-2.300.8-3.900 3-4.300l8-1.300c2.300-.4 3.800.8 4.100 3l.2 1.400c.2 1.300-.6 2.300-2 2.500l-10.600 1.700c-1.500.2-2.500-.5-2.700-1.900z"/>
+    <path class="towel-fold" d="M14.600 9.600l15.200-2.400"/>
+  </symbol>
+</svg>
+
+<header class="bar">
+  <a class="brand" href="/" aria-label="Swarm archive"><img src="/assets/mascot.png" width="36" height="36" alt=""></a>
+  <div class="heading">
+    <h1>Swarm archive</h1>
+    <p id="totals"></p>
+  </div>
+  <div class="tools">
+    <button type="button" id="refresh" class="quiet"><span aria-hidden="true">↻ </span><span class="wide">Refresh</span></button>
+    <button type="button" id="theme" class="quiet"><span aria-hidden="true">◐ </span><span class="wide"></span></button>
+  </div>
+</header>
+<div class="shore" aria-hidden="true"></div>
+
+<main>
+  <form id="filters" class="catalog-filters" role="search" aria-label="Find a swarm">
+    <input type="search" id="q" placeholder="Search titles, members, models…" aria-label="Search swarms" autocomplete="off" spellcheck="false">
+    <select id="project" aria-label="Project"></select>
+    <select id="sort" aria-label="Sort by">
+      <option value="newest">Newest</option>
+      <option value="posts">Most posts</option>
+      <option value="spend">Highest spend</option>
+    </select>
+    <div id="status" class="segmented" role="group" aria-label="Status">
+      <button type="button" data-value="all">All</button>
+      <button type="button" data-value="live">Live</button>
+      <button type="button" data-value="complete">Complete</button>
+      <button type="button" data-value="stopped">Stopped</button>
+    </div>
+    <div id="view" class="segmented" role="group" aria-label="View">
+      <button type="button" data-value="grouped">Grouped</button>
+      <button type="button" data-value="all">All generations</button>
+    </div>
+    <label id="scratch" class="check" hidden><input type="checkbox"> <span></span></label>
+  </form>
+  <div id="problem" class="problem" role="alert" hidden>
+    <p></p>
+    <button type="button" id="retry">Try again</button>
+  </div>
+  <p id="showing" class="showing" role="status"></p>
+  <div id="swarms" class="swarms"></div>
+  <section id="empty" class="nothing" hidden></section>
+</main>
+<noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

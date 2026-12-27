@@ -4,10 +4,11 @@
 import type { Accessor, KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { isSystemRole, isTaskRole } from "../../../board/roles.ts";
 import { type MemberView, spendText } from "../../model.ts";
-import { fit, pad, sanitizeLine } from "../../sanitize.ts";
+import { sanitizeLine } from "../../sanitize.ts";
 import { printable } from "../keys.ts";
 import { button, card, col, id, item, list, memberFacts, row, span, stateTone } from "../native.ts";
 import { GLYPH, type OpenTarget, type View, type ViewHost } from "../view.ts";
+import { fit, pad } from "../width.ts";
 
 interface Row {
 	member?: MemberView;
